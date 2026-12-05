@@ -21,12 +21,17 @@
   outline_alpha 200/255 相当）
 - areas: エリア名 -> {"enabled": 真偽値, "color": "#RRGGBB"} の上書き。
   enabled が false のエリアは描かない
+- photoframe: フォトフレーム設定の節（enabled / source_folder / images /
+  order / interval / transition / transition_seconds / fit / per_image。
+  詳細は photoframe モジュール）
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+
+from .photoframe import default_photoframe, normalize_photoframe
 
 CONFIG_FILENAME = "areamarker.json"
 DEFAULT_OUTPUT = "areamarker-wallpaper.png"
@@ -61,6 +66,7 @@ def default_config() -> dict:
         "border_width": DEFAULT_BORDER_WIDTH,
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "areas": {},
+        "photoframe": default_photoframe(),
     }
 
 
@@ -192,6 +198,7 @@ def load_config(path=None) -> dict:
     if border_opacity is not None:
         cfg["border_opacity"] = border_opacity
     cfg["areas"] = _area_overrides(data)
+    cfg["photoframe"] = normalize_photoframe(data.get("photoframe"))
     return cfg
 
 
@@ -343,3 +350,13 @@ def area_enabled(cfg: dict, name: str) -> bool:
         if enabled is not None:
             return enabled
     return True
+
+
+def photoframe_config(cfg: dict) -> dict:
+    """設定からフォトフレームの節を取り出し、正規化して返す。"""
+    return normalize_photoframe(cfg.get("photoframe"))
+
+
+def photoframe_enabled(cfg: dict) -> bool:
+    """フォトフレームが有効かどうかを返す。"""
+    return bool(photoframe_config(cfg)["enabled"])

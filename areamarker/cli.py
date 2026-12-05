@@ -6,6 +6,10 @@
   あったら再生成してフェードアニメーションつきで壁紙に設定する。
   背景に動画が指定されている場合は、動く壁紙の再生を見張りに連動させる
 - ``python -m areamarker live``: 背景の動画を動く壁紙として再生する
+
+フォトフレーム（photoframe 節）が有効な場合は、watch / live /
+tray のいずれでも動画や静止画の監視よりフォトフレームの再生を
+優先する。
 - ``python -m areamarker settings``: 設定画面を開く
 - ``python -m areamarker tray``: タスクトレイに常駐し、メニューから
   作り直し・設定・監視の開始／停止ができるようにする
@@ -22,6 +26,7 @@ import argparse
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from .apply import screen_size, set_wallpaper
@@ -41,6 +46,8 @@ from .config import (
     fill_enabled,
     load_config,
     output_path,
+    photoframe_config,
+    photoframe_enabled,
     resolution,
     video_fps,
     watch_interval,
@@ -244,6 +251,77 @@ def build_wallpaper(config: dict | None = None) -> Path:
     return Path(image)
 
 
+def _render_slide(slide, cfg: dict):
+    """フォトフレームの Slide 1 枚分の壁紙画像を作る。
+
+    Slide の画像を fit に合わせて画面いっぱいに敷き、その上に
+    現在のデスクトップ状態のエリアを描く。エリアは呼び出すたびに
+    作り直すため、デスクトップの変化は次のスライドから反映される。
+    背景の設定（画像・動画）より Slide の画像が優先される。
+    """
+    from .photoframe_player import load_slide_image
+    from .render import render_wallpaper
+
+    size = resolution(cfg, screen_size())
+    style = _style_config(cfg)
+    style["background_image"] = load_slide_image(slide, size)
+    return render_wallpaper(_current_groups(cfg), size[0], size[1], style)
+
+
+def _apply_slide(image, frames, cfg: dict):
+    """スライドの壁紙を、演出フレームを挟んで設定する。
+
+    演出フレームは出力先と同じフォルダの <名前>-frames に書き出し、
+    順に壁紙へ設定してから最後に本物の壁紙を設定する。設定で
+    アニメーションが無効な場合はフレームを挟まずそのまま設定する。
+    返り値は最後の set_wallpaper の結果（ApplyResult）。
+    """
+    out = output_path(cfg)
+    if out.parent != Path(""):
+        out.parent.mkdir(parents=True, exist_ok=True)
+    image.save(out)
+    if frames and animation_enabled(cfg):
+        frames_dir = out.parent / (out.stem + "-frames")
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        for index, frame in enumerate(frames):
+            frame_path = frames_dir / f"frame_{index:03d}.png"
+            frame.save(frame_path)
+            set_wallpaper(frame_path)
+            time.sleep(1 / 30)
+    result = set_wallpaper(out)
+    previous = out.parent / (out.stem + "-previous.png")
+    _remember_previous(out, previous)
+    return result
+
+
+def _run_photoframe(cfg: dict, stop_event=None) -> int:
+    """フォトフレームの再生を回し、表示した枚数を返す。
+
+    対象画像が無ければ、その旨を出して 0 を返す。stop_event を
+    渡すと、立った時点で待機の途中でも止まる（トレイ用）。
+    """
+    from .photoframe import collect_images
+    from .photoframe_player import run_photoframe_cycle
+
+    section = photoframe_config(cfg)
+    if not collect_images(section):
+        print(
+            "フォトフレームの対象画像がありません"
+            "（対象フォルダや画像の設定を確認してください）"
+        )
+        return 0
+
+    def render_slide(slide):
+        return _render_slide(slide, cfg)
+
+    def apply_slide(image, frames):
+        _apply_slide(image, frames, cfg)
+
+    return run_photoframe_cycle(
+        section, render_slide, apply_slide, stop_event=stop_event
+    )
+
+
 def _start_live(cfg: dict):
     """背景の動画で動く壁紙を始める。
 
@@ -337,6 +415,16 @@ def _cmd_watch(args) -> int:
     cfg = load_config(args.config)
     interval = watch_interval(cfg)
 
+    if photoframe_enabled(cfg):
+        # フォトフレームが有効なら、動画・静止画の監視より優先する
+        print("フォトフレームが有効なため、フォトフレームの再生を優先します")
+        try:
+            shown = _run_photoframe(cfg)
+        except KeyboardInterrupt:
+            print("フォトフレームを止めました")
+            return 0
+        return 0 if shown > 0 else 1
+
     live = None
     if background_video(cfg) is not None:
         from .livewall import LiveResult
@@ -403,6 +491,18 @@ def _cmd_live(args) -> int:
     from .livewall import LiveWallpaper
 
     cfg = load_config(args.config)
+    if photoframe_enabled(cfg):
+        # フォトフレームが有効なら、動画の再生より優先する
+        print(
+            "フォトフレームが有効なため、動画よりフォトフレームの"
+            "再生を優先します"
+        )
+        try:
+            shown = _run_photoframe(cfg)
+        except KeyboardInterrupt:
+            print("フォトフレームを止めました")
+            return 0
+        return 0 if shown > 0 else 1
     video = background_video(cfg)
     if video is None:
         print(
@@ -444,6 +544,10 @@ class _TrayController:
     背景に動画が指定されている場合は、「作り直し」が動く壁紙の
     始し直しになり、「監視の開始／停止」が動く壁紙の再生の
     開始／停止になる (静止画の監視スレッドは使わない)。
+
+    フォトフレームが有効な場合はそれより優先し、「作り直し」が
+    フォトフレーム再生の始し直し、「監視の開始／停止」が再生の
+    開始／停止になる (再生は別スレッドで回す)。
     """
 
     def __init__(self, config_path=None):
@@ -452,6 +556,8 @@ class _TrayController:
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._live = None
+        self._pf_stop: threading.Event | None = None
+        self._pf_thread: threading.Thread | None = None
 
     def handlers(self) -> dict:
         from .tray import (
@@ -472,7 +578,28 @@ class _TrayController:
     def watching(self) -> bool:
         if self._live is not None:
             return True
+        if self._pf_thread is not None and self._pf_thread.is_alive():
+            return True
         return self._thread is not None and self._thread.is_alive()
+
+    def _stop_photoframe(self):
+        if self._pf_stop is not None:
+            self._pf_stop.set()
+        self._pf_thread = None
+        self._pf_stop = None
+
+    def _start_photoframe(self):
+        """フォトフレームの再生を別スレッドで始める。"""
+        self._stop_photoframe()
+        self._pf_stop = threading.Event()
+        stop_event = self._pf_stop
+        cfg = self._cfg
+
+        def run():
+            _run_photoframe(cfg, stop_event=stop_event)
+
+        self._pf_thread = threading.Thread(target=run, daemon=True)
+        self._pf_thread.start()
 
     def _stop_live(self):
         if self._live is not None:
@@ -489,6 +616,10 @@ class _TrayController:
             self._live = started
 
     def rebuild(self):
+        if photoframe_enabled(self._cfg):
+            self._stop_live()
+            self._start_photoframe()
+            return
         if background_video(self._cfg) is not None:
             self._restart_live()
             return
@@ -500,9 +631,18 @@ class _TrayController:
         from .settings import open_settings
 
         live_was_running = self._live is not None
+        pf_was_running = (
+            self._pf_thread is not None and self._pf_thread.is_alive()
+        )
         open_settings(self._config_path)
         # 設定が変わっているかもしれないので読み直す
         self._cfg = load_config(self._config_path)
+        if pf_was_running:
+            # フォトフレームの設定が変わった可能性があるので、
+            # 有効なままなら新しい設定で始し直し、無効になったら止める
+            self._stop_photoframe()
+            if photoframe_enabled(self._cfg):
+                self._start_photoframe()
         if live_was_running:
             # 背景の設定が変わった可能性があるので、動画の背景が
             # 続いている場合だけ新しい設定で始し直す
@@ -511,6 +651,12 @@ class _TrayController:
                 self._restart_live()
 
     def toggle_watch(self):
+        if photoframe_enabled(self._cfg):
+            if self._pf_thread is not None and self._pf_thread.is_alive():
+                self._stop_photoframe()
+            else:
+                self._start_photoframe()
+            return
         if background_video(self._cfg) is not None:
             if self._live is not None:
                 self._stop_live()
@@ -541,6 +687,7 @@ class _TrayController:
         self._thread.start()
 
     def quit(self):
+        self._stop_photoframe()
         self._stop_live()
         if self._stop_event is not None:
             self._stop_event.set()

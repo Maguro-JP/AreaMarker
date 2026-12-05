@@ -11,6 +11,9 @@
   色の選択ダイアログで変更）、枠の太さ（border_width）、
   枠の不透明度（border_opacity、0〜100 のスライダー）
 - 背景（background。画像または動画ファイルを選ぶ。無しも選べる）
+- フォトフレーム（photoframe 節。対象フォルダと画像の一覧を、
+  スクリーンセーバーのように順番・ランダム・おまかせで切り替える。
+  間隔・演出・写り方（fit）は全体と画像ごとに設定できる）
 - 解像度（幅・高さ。空欄なら自動）
 - 出力先
 - 監視の間隔（秒）
@@ -50,6 +53,34 @@ DEFAULT_BORDER_WIDTH = 3
 DEFAULT_BORDER_OPACITY = 78
 DEFAULT_BACKGROUND = None
 DEFAULT_AREA_ENABLED = True
+
+# フォトフレームの既定値。areamarker.json では photoframe 節に
+# まとめて保存する（実行側＝班Lと共通の形）。
+# order は sequential（順番どおり）/ random（ランダム）/
+# omakase（おまかせ）。transition は演出の名前で、random は毎回
+# 抽選、omakase は自動で選ぶ。fit は cover（全面、はみ出しは
+# 切り取る）/ contain（全体を表示、余白あり）/ stretch（引き伸ばす）。
+DEFAULT_PHOTOFRAME_ENABLED = False
+DEFAULT_PHOTOFRAME_SOURCE_FOLDER = None
+PHOTOFRAME_ORDERS = ("sequential", "random", "omakase")
+DEFAULT_PHOTOFRAME_ORDER = "sequential"
+DEFAULT_PHOTOFRAME_INTERVAL = 30.0
+PHOTOFRAME_TRANSITIONS = (
+    "fade",
+    "slide_left",
+    "slide_right",
+    "slide_up",
+    "slide_down",
+    "zoom",
+    "none",
+    "random",
+    "omakase",
+)
+DEFAULT_PHOTOFRAME_TRANSITION = "fade"
+DEFAULT_PHOTOFRAME_TRANSITION_SECONDS = 1.0
+PHOTOFRAME_FITS = ("cover", "contain", "stretch")
+DEFAULT_PHOTOFRAME_FIT = "cover"
+DEFAULT_PHOTOFRAME_IMAGE_ENABLED = True
 
 
 # ---------------------------------------------------------------- 色の変換
@@ -210,6 +241,480 @@ def format_background(value) -> str:
     return str(value)
 
 
+# ------------------------------------------------- フォトフレームの変換
+
+
+def parse_order(value) -> str:
+    """フォトフレームの順番を解釈する。PHOTOFRAME_ORDERS の
+    いずれかでなければ ValueError。"""
+    body = str(value).strip() if value is not None else ""
+    if body not in PHOTOFRAME_ORDERS:
+        raise ValueError(
+            f"順番は {' / '.join(PHOTOFRAME_ORDERS)} のいずれかに"
+            f"してください: {value!r}"
+        )
+    return body
+
+
+def parse_transition(value) -> str:
+    """フォトフレームの演出を解釈する。PHOTOFRAME_TRANSITIONS の
+    いずれかでなければ ValueError。"""
+    body = str(value).strip() if value is not None else ""
+    if body not in PHOTOFRAME_TRANSITIONS:
+        raise ValueError(
+            f"演出は {' / '.join(PHOTOFRAME_TRANSITIONS)} のいずれかに"
+            f"してください: {value!r}"
+        )
+    return body
+
+
+def parse_fit(value) -> str:
+    """フォトフレームの写り方（fit）を解釈する。PHOTOFRAME_FITS の
+    いずれかでなければ ValueError。"""
+    body = str(value).strip() if value is not None else ""
+    if body not in PHOTOFRAME_FITS:
+        raise ValueError(
+            f"写り方は {' / '.join(PHOTOFRAME_FITS)} のいずれかに"
+            f"してください: {value!r}"
+        )
+    return body
+
+
+def parse_seconds(text, label="間隔") -> float:
+    """秒数の入力欄を解釈する。正の数以外は ValueError。"""
+    body = str(text).strip() if text is not None else ""
+    try:
+        value = float(body)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label}は秒数で入力してください: {text!r}"
+        ) from exc
+    if value <= 0:
+        raise ValueError(f"{label}は正の数にしてください: {text!r}")
+    return value
+
+
+def parse_transition_seconds(text) -> float:
+    """演出の長さ（秒）を解釈する。0（即座に切り替え）は許し、
+    負の数と数でない物は ValueError。"""
+    body = str(text).strip() if text is not None else ""
+    try:
+        value = float(body)
+    except ValueError as exc:
+        raise ValueError(
+            f"演出の長さは秒数で入力してください: {text!r}"
+        ) from exc
+    if value < 0:
+        raise ValueError(f"演出の長さは 0 以上にしてください: {text!r}")
+    return value
+
+
+def normalize_images(images) -> list:
+    """画像のパスの並びを整える。前後の空白を取り除き、空の物は
+    落とし、重複は最初の物だけ残す。文字列でない物があれば
+    ValueError。"""
+    if images is None:
+        return []
+    if isinstance(images, (str, bytes)) or not isinstance(
+        images, (list, tuple)
+    ):
+        raise ValueError(f"画像の一覧はパスの並びにしてください: {images!r}")
+    result = []
+    seen = set()
+    for entry in images:
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"画像のパスは文字列にしてください: {entry!r}"
+            )
+        body = entry.strip()
+        if body and body not in seen:
+            seen.add(body)
+            result.append(body)
+    return result
+
+
+def _override_or_none(value, parser):
+    """画像ごとの上書きの1項目を解釈する。None（未設定）は None の
+    まま、それ以外は parser で検証する。"""
+    if value is None:
+        return None
+    return parser(value)
+
+
+def normalize_image_override(entry) -> dict:
+    """画像ごとの上書きを内部の形にそろえる。
+
+    内部の形は {"interval": float|None, "transition": str|None,
+    "transition_seconds": float|None, "fit": str|None,
+    "enabled": bool}。None は「全体の設定を使う」。dict でない物や
+    型のおかしい値は ValueError。
+    """
+    if entry is None:
+        entry = {}
+    if not isinstance(entry, dict):
+        raise ValueError(f"画像ごとの設定は dict にしてください: {entry!r}")
+    interval = entry.get("interval")
+    if interval is not None:
+        if isinstance(interval, bool) or not isinstance(
+            interval, (int, float)
+        ):
+            raise ValueError(
+                f"画像ごとの間隔は秒数にしてください: {interval!r}"
+            )
+        if interval <= 0:
+            raise ValueError(
+                f"画像ごとの間隔は正の数にしてください: {interval!r}"
+            )
+        interval = float(interval)
+    seconds = entry.get("transition_seconds")
+    if seconds is not None:
+        if isinstance(seconds, bool) or not isinstance(
+            seconds, (int, float)
+        ):
+            raise ValueError(
+                f"画像ごとの演出の長さは秒数にしてください: {seconds!r}"
+            )
+        if seconds < 0:
+            raise ValueError(
+                f"画像ごとの演出の長さは 0 以上にしてください: {seconds!r}"
+            )
+        seconds = float(seconds)
+    transition = entry.get("transition")
+    if transition is not None:
+        transition = parse_transition(transition)
+    fit = entry.get("fit")
+    if fit is not None:
+        fit = parse_fit(fit)
+    enabled = entry.get("enabled", DEFAULT_PHOTOFRAME_IMAGE_ENABLED)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"画像ごとの有効は真偽値にしてください: {enabled!r}"
+        )
+    return {
+        "interval": interval,
+        "transition": transition,
+        "transition_seconds": seconds,
+        "fit": fit,
+        "enabled": enabled,
+    }
+
+
+def image_override_to_config(entry) -> dict:
+    """画像ごとの上書きを areamarker.json に書く形にする。
+
+    未設定（None）の項目は書かず、enabled は既定（オン）のときは
+    書かない。上書きが何も無ければ空の dict になる。
+    """
+    normalized = normalize_image_override(entry)
+    result = {}
+    if normalized["interval"] is not None:
+        result["interval"] = normalized["interval"]
+    if normalized["transition"] is not None:
+        result["transition"] = normalized["transition"]
+    if normalized["transition_seconds"] is not None:
+        result["transition_seconds"] = normalized["transition_seconds"]
+    if normalized["fit"] is not None:
+        result["fit"] = normalized["fit"]
+    if normalized["enabled"] != DEFAULT_PHOTOFRAME_IMAGE_ENABLED:
+        result["enabled"] = normalized["enabled"]
+    return result
+
+
+def default_photoframe() -> dict:
+    """フォトフレームの設定を既定値で返す（設定画面の内部の形）。"""
+    return {
+        "enabled": DEFAULT_PHOTOFRAME_ENABLED,
+        "source_folder": DEFAULT_PHOTOFRAME_SOURCE_FOLDER,
+        "images": [],
+        "order": DEFAULT_PHOTOFRAME_ORDER,
+        "interval": DEFAULT_PHOTOFRAME_INTERVAL,
+        "transition": DEFAULT_PHOTOFRAME_TRANSITION,
+        "transition_seconds": DEFAULT_PHOTOFRAME_TRANSITION_SECONDS,
+        "fit": DEFAULT_PHOTOFRAME_FIT,
+        "per_image": {},
+    }
+
+
+def photoframe_to_config(photoframe) -> dict:
+    """フォトフレームの設定を areamarker.json の photoframe 節の
+    形にする。値がおかしければ ValueError。
+
+    per_image は上書きのある画像だけを残し、各項目は
+    image_override_to_config の形（未設定の項目は書かない）にする。
+    """
+    pf = default_photoframe()
+    if photoframe is not None:
+        if not isinstance(photoframe, dict):
+            raise ValueError(
+                f"フォトフレームの設定は dict にしてください: {photoframe!r}"
+            )
+        pf.update(photoframe)
+    interval = pf.get("interval")
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+        raise ValueError(
+            f"フォトフレームの間隔は秒数にしてください: {interval!r}"
+        )
+    if interval <= 0:
+        raise ValueError(
+            f"フォトフレームの間隔は正の数にしてください: {interval!r}"
+        )
+    seconds = pf.get("transition_seconds")
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise ValueError(
+            f"演出の長さは秒数にしてください: {seconds!r}"
+        )
+    if seconds < 0:
+        raise ValueError(f"演出の長さは 0 以上にしてください: {seconds!r}")
+    per_image = {}
+    raw_per_image = pf.get("per_image") or {}
+    if not isinstance(raw_per_image, dict):
+        raise ValueError(
+            f"画像ごとの設定は dict にしてください: {raw_per_image!r}"
+        )
+    for path, entry in raw_per_image.items():
+        cleaned = image_override_to_config(entry)
+        if cleaned:
+            per_image[str(path)] = cleaned
+    return {
+        "enabled": bool(pf.get("enabled", DEFAULT_PHOTOFRAME_ENABLED)),
+        "source_folder": parse_background(pf.get("source_folder")),
+        "images": normalize_images(pf.get("images")),
+        "order": parse_order(pf.get("order", DEFAULT_PHOTOFRAME_ORDER)),
+        "interval": float(interval),
+        "transition": parse_transition(
+            pf.get("transition", DEFAULT_PHOTOFRAME_TRANSITION)
+        ),
+        "transition_seconds": float(seconds),
+        "fit": parse_fit(pf.get("fit", DEFAULT_PHOTOFRAME_FIT)),
+        "per_image": per_image,
+    }
+
+
+def omakase_photoframe(photoframe=None) -> dict:
+    """フォトフレーム全体をおまかせ（自動）の値にした設定を返す。
+
+    順番と演出をおまかせにし、間隔と演出の長さと写り方を既定値に
+    戻し、画像ごとの上書きは全て外す。対象フォルダと画像の一覧は
+    渡された設定から引き継ぎ、オンオフも引き継ぐ（渡されなければ
+    オンにする）。
+    """
+    pf = default_photoframe()
+    if isinstance(photoframe, dict):
+        pf["enabled"] = bool(
+            photoframe.get("enabled", DEFAULT_PHOTOFRAME_ENABLED)
+        )
+        pf["source_folder"] = parse_background(
+            photoframe.get("source_folder")
+        )
+        pf["images"] = normalize_images(photoframe.get("images"))
+    else:
+        pf["enabled"] = True
+    pf["order"] = "omakase"
+    pf["transition"] = "omakase"
+    pf["per_image"] = {}
+    return pf
+
+
+def clear_image_override(photoframe: dict, path: str) -> dict:
+    """画像ごとの上書きを1件外したフォトフレーム設定を返す。
+
+    元の設定は変更しない。対象が無ければそのまま返す。
+    """
+    pf = dict(photoframe or {})
+    per_image = dict(pf.get("per_image") or {})
+    per_image.pop(str(path), None)
+    pf["per_image"] = per_image
+    return pf
+
+
+# --------------------------------------- フォトフレームと画面の変換
+
+
+def _format_seconds(value) -> str:
+    """秒数の設定値を入力欄の文字列にする。"""
+    return "%g" % float(value)
+
+
+def _format_optional_seconds(value) -> str:
+    """画像ごとの秒数を入力欄の文字列にする。未設定（None）は空欄。"""
+    if value is None:
+        return ""
+    return "%g" % float(value)
+
+
+def photoframe_form_values(photoframe) -> dict:
+    """フォトフレームの設定を画面の入力欄の値にする。
+
+    文字入力の欄は文字列、チェックは bool、画像の一覧は文字列の
+    並びで持つ。画像ごとの上書きは per_image（{パス: {項目: 値}}）で、
+    未設定の項目は空欄（transition と fit）または空文字列にし、
+    enabled は bool で持つ。
+    """
+    pf = photoframe_to_config(photoframe)
+    per_image = {}
+    raw = (photoframe or {}).get("per_image") or {}
+    for path in pf["per_image"]:
+        entry = normalize_image_override(raw.get(path))
+        per_image[str(path)] = {
+            "interval": _format_optional_seconds(entry["interval"]),
+            "transition": entry["transition"] or "",
+            "transition_seconds": _format_optional_seconds(
+                entry["transition_seconds"]
+            ),
+            "fit": entry["fit"] or "",
+            "enabled": entry["enabled"],
+        }
+    return {
+        "enabled": pf["enabled"],
+        "source_folder": format_background(pf["source_folder"]),
+        "images": list(pf["images"]),
+        "order": pf["order"],
+        "interval": _format_seconds(pf["interval"]),
+        "transition": pf["transition"],
+        "transition_seconds": _format_seconds(pf["transition_seconds"]),
+        "fit": pf["fit"],
+        "per_image": per_image,
+    }
+
+
+def _override_from_form(entry) -> dict | None:
+    """画面の画像ごとの入力から上書き（内部の形）を作る。
+
+    全ての項目が未設定で enabled も既定（オン）なら上書き自体が
+    不要なので None を返す。入力がおかしければ ValueError。
+    """
+    if entry is None:
+        entry = {}
+    if not isinstance(entry, dict):
+        raise ValueError(
+            f"画像ごとの入力は dict にしてください: {entry!r}"
+        )
+    interval_text = str(entry.get("interval", "") or "").strip()
+    seconds_text = str(entry.get("transition_seconds", "") or "").strip()
+    transition_text = str(entry.get("transition", "") or "").strip()
+    fit_text = str(entry.get("fit", "") or "").strip()
+    enabled = bool(
+        entry.get("enabled", DEFAULT_PHOTOFRAME_IMAGE_ENABLED)
+    )
+    if (
+        not interval_text
+        and not seconds_text
+        and not transition_text
+        and not fit_text
+        and enabled == DEFAULT_PHOTOFRAME_IMAGE_ENABLED
+    ):
+        return None
+    return {
+        "interval": (
+            parse_seconds(interval_text, "画像ごとの間隔")
+            if interval_text
+            else None
+        ),
+        "transition": (
+            parse_transition(transition_text) if transition_text else None
+        ),
+        "transition_seconds": (
+            parse_transition_seconds(seconds_text) if seconds_text else None
+        ),
+        "fit": parse_fit(fit_text) if fit_text else None,
+        "enabled": enabled,
+    }
+
+
+def photoframe_from_form(values) -> dict:
+    """画面の入力欄の値からフォトフレームの設定を作る。
+
+    入力がおかしければ ValueError（画面側で理由を見せる）。
+    """
+    if values is None:
+        values = {}
+    if not isinstance(values, dict):
+        raise ValueError(
+            f"フォトフレームの入力は dict にしてください: {values!r}"
+        )
+    # 欠けている項目は既定の画面の値で補う（古い入力一式でも壊れない）。
+    merged = photoframe_form_values(None)
+    merged.update(values)
+    values = merged
+    per_image = {}
+    raw_per_image = values.get("per_image") or {}
+    if not isinstance(raw_per_image, dict):
+        raise ValueError(
+            f"画像ごとの入力は dict にしてください: {raw_per_image!r}"
+        )
+    for path, entry in raw_per_image.items():
+        override = _override_from_form(entry)
+        if override is not None:
+            per_image[str(path)] = override
+    return {
+        "enabled": bool(values.get("enabled", DEFAULT_PHOTOFRAME_ENABLED)),
+        "source_folder": parse_background(values.get("source_folder", "")),
+        "images": normalize_images(values.get("images")),
+        "order": parse_order(values.get("order", DEFAULT_PHOTOFRAME_ORDER)),
+        "interval": parse_seconds(values.get("interval", ""), "切り替え間隔"),
+        "transition": parse_transition(
+            values.get("transition", DEFAULT_PHOTOFRAME_TRANSITION)
+        ),
+        "transition_seconds": parse_transition_seconds(
+            values.get("transition_seconds", "")
+        ),
+        "fit": parse_fit(values.get("fit", DEFAULT_PHOTOFRAME_FIT)),
+        "per_image": per_image,
+    }
+
+
+def omakase_form_values(values: dict) -> dict:
+    """画面の入力一式のフォトフレーム節をおまかせの値に差し替える。
+
+    対象フォルダと画像の一覧とオンオフは今の入力から引き継ぐ。
+    元の dict は変更しない。
+    """
+    result = dict(values or {})
+    current = photoframe_from_form(result.get("photoframe"))
+    result["photoframe"] = photoframe_form_values(
+        omakase_photoframe(current)
+    )
+    return result
+
+
+def bulk_photoframe_form_values(values: dict) -> dict:
+    """全体の間隔・演出・長さ・写り方を、全画像の上書きへ一括で
+    反映した画面の入力一式を返す（まとめて設定）。
+
+    対象は画像の一覧にある全画像で、有効のオンオフは各画像の
+    今の値（無ければ既定のオン）を保つ。元の dict は変更しない。
+    """
+    result = dict(values or {})
+    pf_values = dict(result.get("photoframe") or {})
+    current = photoframe_from_form(pf_values)
+    per_image = {}
+    for path in current["images"]:
+        existing = current["per_image"].get(path) or {}
+        per_image[path] = {
+            "interval": current["interval"],
+            "transition": current["transition"],
+            "transition_seconds": current["transition_seconds"],
+            "fit": current["fit"],
+            "enabled": existing.get(
+                "enabled", DEFAULT_PHOTOFRAME_IMAGE_ENABLED
+            ),
+        }
+    pf_values["per_image"] = {
+        path: {
+            "interval": _format_seconds(entry["interval"]),
+            "transition": entry["transition"],
+            "transition_seconds": _format_seconds(
+                entry["transition_seconds"]
+            ),
+            "fit": entry["fit"],
+            "enabled": entry["enabled"],
+        }
+        for path, entry in per_image.items()
+    }
+    result["photoframe"] = pf_values
+    return result
+
+
 # ------------------------------------------------------------ 設定の形
 
 
@@ -241,6 +746,7 @@ def default_settings() -> dict:
         "border_width": DEFAULT_BORDER_WIDTH,
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "background": DEFAULT_BACKGROUND,
+        "photoframe": default_photoframe(),
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
@@ -294,7 +800,70 @@ def load_settings(path=None) -> dict:
                 settings["animation_frames"] = frames
             _load_style(settings, data)
             _load_areas(settings, data)
+            _load_photoframe(settings, data)
     return settings
+
+
+def _load_photoframe(settings: dict, data: dict) -> None:
+    """生の JSON から photoframe 節を読み込む。
+
+    型や範囲がおかしい値は項目ごとに黙って既定値のままにする
+    （_load_style と同じ考え方）。per_image は項目ごとに検証し、
+    おかしい項目だけ落とす。
+    """
+    raw = data.get("photoframe")
+    if not isinstance(raw, dict):
+        return
+    pf = default_photoframe()
+    if isinstance(raw.get("enabled"), bool):
+        pf["enabled"] = raw["enabled"]
+    folder = raw.get("source_folder")
+    if isinstance(folder, str):
+        pf["source_folder"] = parse_background(folder)
+    elif folder is None:
+        pf["source_folder"] = None
+    try:
+        pf["images"] = normalize_images(raw.get("images"))
+    except ValueError:
+        pass
+    order = raw.get("order")
+    if isinstance(order, str) and order.strip() in PHOTOFRAME_ORDERS:
+        pf["order"] = order.strip()
+    interval = raw.get("interval")
+    if (
+        isinstance(interval, (int, float))
+        and not isinstance(interval, bool)
+        and interval > 0
+    ):
+        pf["interval"] = float(interval)
+    transition = raw.get("transition")
+    if (
+        isinstance(transition, str)
+        and transition.strip() in PHOTOFRAME_TRANSITIONS
+    ):
+        pf["transition"] = transition.strip()
+    seconds = raw.get("transition_seconds")
+    if (
+        isinstance(seconds, (int, float))
+        and not isinstance(seconds, bool)
+        and seconds >= 0
+    ):
+        pf["transition_seconds"] = float(seconds)
+    fit = raw.get("fit")
+    if isinstance(fit, str) and fit.strip() in PHOTOFRAME_FITS:
+        pf["fit"] = fit.strip()
+    per_image = {}
+    raw_per_image = raw.get("per_image")
+    if isinstance(raw_per_image, dict):
+        for path, entry in raw_per_image.items():
+            try:
+                cleaned = image_override_to_config(entry)
+            except ValueError:
+                continue
+            if cleaned:
+                per_image[str(path)] = normalize_image_override(cleaned)
+    pf["per_image"] = per_image
+    settings["photoframe"] = pf
 
 
 def _load_style(settings: dict, data: dict) -> None:
@@ -409,6 +978,7 @@ def settings_to_config(settings: dict) -> dict:
             "枠の不透明度",
         ),
         "background": parse_background(settings.get("background")),
+        "photoframe": photoframe_to_config(settings.get("photoframe")),
         "watch_interval": float(
             settings.get("watch_interval", DEFAULT_WATCH_INTERVAL)
         ),
@@ -495,6 +1065,7 @@ def form_values(settings: dict) -> dict:
             "枠の不透明度",
         ),
         "background": format_background(settings.get("background")),
+        "photoframe": photoframe_form_values(settings.get("photoframe")),
         "watch_interval": "%g"
         % float(settings.get("watch_interval", DEFAULT_WATCH_INTERVAL)),
         "animation_enabled": bool(
@@ -545,6 +1116,7 @@ def settings_from_form(values: dict) -> dict:
             "枠の不透明度",
         ),
         "background": parse_background(values.get("background", "")),
+        "photoframe": photoframe_from_form(values.get("photoframe")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
@@ -568,6 +1140,41 @@ def apply_form(values: dict, path=None, rebuild=None) -> Path:
 
 
 # ---------------------------------------------------------------- GUI
+
+# フォトフレームの選択肢の表示名。保存する値は左側の英語の名前。
+PHOTOFRAME_ORDER_LABELS = {
+    "sequential": "順番どおり",
+    "random": "ランダム",
+    "omakase": "おまかせ",
+}
+PHOTOFRAME_TRANSITION_LABELS = {
+    "fade": "フェード",
+    "slide_left": "スライド（左へ）",
+    "slide_right": "スライド（右へ）",
+    "slide_up": "スライド（上へ）",
+    "slide_down": "スライド（下へ）",
+    "zoom": "ズーム",
+    "none": "なし",
+    "random": "ランダム",
+    "omakase": "おまかせ",
+}
+PHOTOFRAME_FIT_LABELS = {
+    "cover": "全面（はみ出しは切り取る）",
+    "contain": "全体を表示（余白あり）",
+    "stretch": "引き伸ばす",
+}
+PHOTOFRAME_INHERIT_LABEL = "（全体と同じ）"
+
+
+def _label_for(labels: dict, value: str) -> str:
+    return labels.get(value, value)
+
+
+def _value_for(labels: dict, label: str) -> str:
+    for value, text in labels.items():
+        if text == label:
+            return value
+    return label
 
 
 def open_settings(config_path=None) -> None:
@@ -755,6 +1362,353 @@ def open_settings(config_path=None) -> None:
         row=7, column=2, sticky="w", pady=2
     )
 
+    # ---------------------------------------------------- フォトフレーム
+    pf_values = values["photoframe"]
+    pf_frame = tk.LabelFrame(root, text="フォトフレーム")
+    pf_frame.grid(
+        row=8, column=0, columnspan=3, sticky="ew", padx=8, pady=4
+    )
+
+    pf_enabled_var = tk.BooleanVar(value=pf_values["enabled"])
+    tk.Checkbutton(
+        pf_frame, text="フォトフレームを使う", variable=pf_enabled_var
+    ).grid(row=0, column=0, sticky="w", padx=4, pady=2)
+
+    tk.Label(pf_frame, text="対象フォルダ").grid(
+        row=1, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_folder_var = tk.StringVar(value=pf_values["source_folder"])
+    tk.Entry(pf_frame, textvariable=pf_folder_var, width=44).grid(
+        row=1, column=1, sticky="w", pady=2
+    )
+    pf_folder_buttons = tk.Frame(pf_frame)
+    pf_folder_buttons.grid(row=1, column=2, sticky="w", pady=2)
+
+    def pick_pf_folder() -> None:
+        chosen = filedialog.askdirectory(title="フォトフレームの対象フォルダ")
+        if chosen:
+            pf_folder_var.set(chosen)
+
+    tk.Button(
+        pf_folder_buttons, text="フォルダを選ぶ", command=pick_pf_folder
+    ).pack(side="left", padx=2)
+    tk.Button(
+        pf_folder_buttons,
+        text="無し",
+        command=lambda: pf_folder_var.set(""),
+    ).pack(side="left", padx=2)
+
+    tk.Label(pf_frame, text="画像の一覧").grid(
+        row=2, column=0, sticky="nw", padx=4, pady=2
+    )
+    pf_images_box = tk.Listbox(pf_frame, height=5, width=56)
+    pf_images_box.grid(row=2, column=1, sticky="w", pady=2)
+    for image_path in pf_values["images"]:
+        pf_images_box.insert("end", image_path)
+    pf_image_buttons = tk.Frame(pf_frame)
+    pf_image_buttons.grid(row=2, column=2, sticky="nw", pady=2)
+
+    # 画像ごとの上書き（画面の入力の形で保持する）。
+    pf_override_state: dict = {
+        path: dict(entry)
+        for path, entry in pf_values["per_image"].items()
+    }
+    pf_selected = {"path": None}
+
+    def pf_image_paths() -> list:
+        return list(pf_images_box.get(0, "end"))
+
+    def add_pf_images() -> None:
+        chosen = filedialog.askopenfilenames(
+            title="フォトフレームの画像",
+            filetypes=[
+                ("画像ファイル", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
+                ("すべてのファイル", "*.*"),
+            ],
+        )
+        existing = pf_image_paths()
+        for path in chosen:
+            if path not in existing:
+                pf_images_box.insert("end", path)
+                existing.append(path)
+
+    def remove_pf_image() -> None:
+        selection = pf_images_box.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        path = pf_images_box.get(index)
+        pf_images_box.delete(index)
+        pf_override_state.pop(path, None)
+        if pf_selected["path"] == path:
+            pf_selected["path"] = None
+            load_pf_image_panel()
+
+    tk.Button(
+        pf_image_buttons, text="画像を追加", command=add_pf_images
+    ).pack(anchor="w", padx=2, pady=2)
+    tk.Button(
+        pf_image_buttons, text="選んだ画像を削除", command=remove_pf_image
+    ).pack(anchor="w", padx=2, pady=2)
+
+    tk.Label(pf_frame, text="順番").grid(
+        row=3, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_order_var = tk.StringVar(
+        value=_label_for(PHOTOFRAME_ORDER_LABELS, pf_values["order"])
+    )
+    tk.OptionMenu(
+        pf_frame,
+        pf_order_var,
+        *PHOTOFRAME_ORDER_LABELS.values(),
+    ).grid(row=3, column=1, sticky="w", pady=2)
+
+    tk.Label(pf_frame, text="切り替え間隔（秒）").grid(
+        row=4, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_interval_var = tk.StringVar(value=pf_values["interval"])
+    tk.Entry(pf_frame, textvariable=pf_interval_var, width=12).grid(
+        row=4, column=1, sticky="w", pady=2
+    )
+
+    tk.Label(pf_frame, text="演出").grid(
+        row=5, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_transition_var = tk.StringVar(
+        value=_label_for(
+            PHOTOFRAME_TRANSITION_LABELS, pf_values["transition"]
+        )
+    )
+    tk.OptionMenu(
+        pf_frame,
+        pf_transition_var,
+        *PHOTOFRAME_TRANSITION_LABELS.values(),
+    ).grid(row=5, column=1, sticky="w", pady=2)
+
+    tk.Label(pf_frame, text="演出の長さ（秒）").grid(
+        row=6, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_seconds_var = tk.StringVar(value=pf_values["transition_seconds"])
+    tk.Entry(pf_frame, textvariable=pf_seconds_var, width=12).grid(
+        row=6, column=1, sticky="w", pady=2
+    )
+
+    tk.Label(pf_frame, text="写り方").grid(
+        row=7, column=0, sticky="w", padx=4, pady=2
+    )
+    pf_fit_var = tk.StringVar(
+        value=_label_for(PHOTOFRAME_FIT_LABELS, pf_values["fit"])
+    )
+    tk.OptionMenu(
+        pf_frame,
+        pf_fit_var,
+        *PHOTOFRAME_FIT_LABELS.values(),
+    ).grid(row=7, column=1, sticky="w", pady=2)
+
+    # 画像ごとの設定（選んだ画像だけの上書き）。
+    pi_frame = tk.LabelFrame(pf_frame, text="画像ごとの設定")
+    pi_frame.grid(
+        row=8, column=0, columnspan=3, sticky="ew", padx=4, pady=4
+    )
+    pi_name_var = tk.StringVar(value="（画像が選ばれていません）")
+    tk.Label(pi_frame, textvariable=pi_name_var).grid(
+        row=0, column=0, columnspan=4, sticky="w", padx=4, pady=2
+    )
+    tk.Label(pi_frame, text="間隔（秒、空欄で全体と同じ）").grid(
+        row=1, column=0, sticky="w", padx=4, pady=2
+    )
+    pi_interval_var = tk.StringVar(value="")
+    tk.Entry(pi_frame, textvariable=pi_interval_var, width=12).grid(
+        row=1, column=1, sticky="w", pady=2
+    )
+    tk.Label(pi_frame, text="演出").grid(
+        row=1, column=2, sticky="e", pady=2
+    )
+    pi_transition_var = tk.StringVar(value=PHOTOFRAME_INHERIT_LABEL)
+    tk.OptionMenu(
+        pi_frame,
+        pi_transition_var,
+        PHOTOFRAME_INHERIT_LABEL,
+        *PHOTOFRAME_TRANSITION_LABELS.values(),
+    ).grid(row=1, column=3, sticky="w", pady=2)
+    tk.Label(pi_frame, text="演出の長さ（秒、空欄で全体と同じ）").grid(
+        row=2, column=0, sticky="w", padx=4, pady=2
+    )
+    pi_seconds_var = tk.StringVar(value="")
+    tk.Entry(pi_frame, textvariable=pi_seconds_var, width=12).grid(
+        row=2, column=1, sticky="w", pady=2
+    )
+    tk.Label(pi_frame, text="写り方").grid(
+        row=2, column=2, sticky="e", pady=2
+    )
+    pi_fit_var = tk.StringVar(value=PHOTOFRAME_INHERIT_LABEL)
+    tk.OptionMenu(
+        pi_frame,
+        pi_fit_var,
+        PHOTOFRAME_INHERIT_LABEL,
+        *PHOTOFRAME_FIT_LABELS.values(),
+    ).grid(row=2, column=3, sticky="w", pady=2)
+    pi_enabled_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(pi_frame, text="この画像を使う", variable=pi_enabled_var).grid(
+        row=3, column=0, sticky="w", padx=4, pady=2
+    )
+    pi_buttons = tk.Frame(pi_frame)
+    pi_buttons.grid(row=3, column=1, columnspan=3, sticky="w", pady=2)
+
+    def load_pf_image_panel() -> None:
+        path = pf_selected["path"]
+        if path is None:
+            pi_name_var.set("（画像が選ばれていません）")
+            pi_interval_var.set("")
+            pi_transition_var.set(PHOTOFRAME_INHERIT_LABEL)
+            pi_seconds_var.set("")
+            pi_fit_var.set(PHOTOFRAME_INHERIT_LABEL)
+            pi_enabled_var.set(True)
+            return
+        pi_name_var.set(path)
+        entry = pf_override_state.get(path) or {}
+        pi_interval_var.set(entry.get("interval", ""))
+        transition = entry.get("transition", "")
+        pi_transition_var.set(
+            _label_for(PHOTOFRAME_TRANSITION_LABELS, transition)
+            if transition
+            else PHOTOFRAME_INHERIT_LABEL
+        )
+        pi_seconds_var.set(entry.get("transition_seconds", ""))
+        fit = entry.get("fit", "")
+        pi_fit_var.set(
+            _label_for(PHOTOFRAME_FIT_LABELS, fit)
+            if fit
+            else PHOTOFRAME_INHERIT_LABEL
+        )
+        pi_enabled_var.set(entry.get("enabled", True))
+
+    def on_pf_image_select(_event=None) -> None:
+        selection = pf_images_box.curselection()
+        if not selection:
+            return
+        pf_selected["path"] = pf_images_box.get(selection[0])
+        load_pf_image_panel()
+
+    pf_images_box.bind("<<ListboxSelect>>", on_pf_image_select)
+
+    def apply_pf_image() -> None:
+        path = pf_selected["path"]
+        if path is None:
+            return
+        transition_label = pi_transition_var.get()
+        fit_label = pi_fit_var.get()
+        pf_override_state[path] = {
+            "interval": pi_interval_var.get(),
+            "transition": (
+                ""
+                if transition_label == PHOTOFRAME_INHERIT_LABEL
+                else _value_for(PHOTOFRAME_TRANSITION_LABELS, transition_label)
+            ),
+            "transition_seconds": pi_seconds_var.get(),
+            "fit": (
+                ""
+                if fit_label == PHOTOFRAME_INHERIT_LABEL
+                else _value_for(PHOTOFRAME_FIT_LABELS, fit_label)
+            ),
+            "enabled": pi_enabled_var.get(),
+        }
+
+    def clear_pf_image() -> None:
+        path = pf_selected["path"]
+        if path is None:
+            return
+        pf_override_state.pop(path, None)
+        load_pf_image_panel()
+
+    tk.Button(
+        pi_buttons, text="この画像に適用", command=apply_pf_image
+    ).pack(side="left", padx=2)
+    tk.Button(
+        pi_buttons, text="個別設定を解除", command=clear_pf_image
+    ).pack(side="left", padx=2)
+
+    def gather_photoframe() -> dict:
+        return {
+            "enabled": pf_enabled_var.get(),
+            "source_folder": pf_folder_var.get(),
+            "images": pf_image_paths(),
+            "order": _value_for(
+                PHOTOFRAME_ORDER_LABELS, pf_order_var.get()
+            ),
+            "interval": pf_interval_var.get(),
+            "transition": _value_for(
+                PHOTOFRAME_TRANSITION_LABELS, pf_transition_var.get()
+            ),
+            "transition_seconds": pf_seconds_var.get(),
+            "fit": _value_for(PHOTOFRAME_FIT_LABELS, pf_fit_var.get()),
+            "per_image": {
+                path: dict(entry)
+                for path, entry in pf_override_state.items()
+            },
+        }
+
+    def show_photoframe(pf_form: dict) -> None:
+        pf_enabled_var.set(pf_form["enabled"])
+        pf_folder_var.set(pf_form["source_folder"])
+        pf_images_box.delete(0, "end")
+        for image_path in pf_form["images"]:
+            pf_images_box.insert("end", image_path)
+        pf_order_var.set(
+            _label_for(PHOTOFRAME_ORDER_LABELS, pf_form["order"])
+        )
+        pf_interval_var.set(pf_form["interval"])
+        pf_transition_var.set(
+            _label_for(PHOTOFRAME_TRANSITION_LABELS, pf_form["transition"])
+        )
+        pf_seconds_var.set(pf_form["transition_seconds"])
+        pf_fit_var.set(_label_for(PHOTOFRAME_FIT_LABELS, pf_form["fit"]))
+        pf_override_state.clear()
+        pf_override_state.update(
+            {
+                path: dict(entry)
+                for path, entry in pf_form["per_image"].items()
+            }
+        )
+        pf_selected["path"] = None
+        load_pf_image_panel()
+
+    pf_action_buttons = tk.Frame(pf_frame)
+    pf_action_buttons.grid(
+        row=9, column=0, columnspan=3, sticky="w", padx=4, pady=4
+    )
+
+    def apply_omakase() -> None:
+        try:
+            updated = omakase_form_values(
+                {"photoframe": gather_photoframe()}
+            )
+        except ValueError as exc:
+            messagebox.showerror("AreaMarker 設定", str(exc), parent=root)
+            return
+        show_photoframe(updated["photoframe"])
+
+    def apply_bulk() -> None:
+        try:
+            updated = bulk_photoframe_form_values(
+                {"photoframe": gather_photoframe()}
+            )
+        except ValueError as exc:
+            messagebox.showerror("AreaMarker 設定", str(exc), parent=root)
+            return
+        show_photoframe(updated["photoframe"])
+
+    tk.Button(
+        pf_action_buttons, text="おまかせ", command=apply_omakase
+    ).pack(side="left", padx=2)
+    tk.Button(
+        pf_action_buttons,
+        text="全体の設定を全画像に反映",
+        command=apply_bulk,
+    ).pack(side="left", padx=2)
+
+    load_pf_image_panel()
+
     def gather() -> dict:
         return {
             "width": width_var.get(),
@@ -771,6 +1725,7 @@ def open_settings(config_path=None) -> None:
             "border_width": border_width_var.get(),
             "border_opacity": border_opacity_var.get(),
             "background": background_var.get(),
+            "photoframe": gather_photoframe(),
             "watch_interval": interval_var.get(),
             "animation_enabled": animation_var.get(),
             "animation_frames": frames_var.get(),
@@ -789,7 +1744,7 @@ def open_settings(config_path=None) -> None:
         )
 
     buttons = tk.Frame(root)
-    buttons.grid(row=8, column=0, columnspan=3, pady=8)
+    buttons.grid(row=9, column=0, columnspan=3, pady=8)
     tk.Button(buttons, text="保存して壁紙を作り直す", command=on_save).pack(
         side="left", padx=4
     )
