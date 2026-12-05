@@ -130,5 +130,148 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((width, height), (1600, 900))
 
 
+class WatchCommandTest(unittest.TestCase):
+    """watch コマンドの試験。scan / areas / render / watch / animate は
+    差し替え (モック) で流れを確かめる。"""
+
+    def setUp(self):
+        self.calls = []
+        self.animated_calls = []
+        self.watch_kwargs = {}
+        self.image = FakeImage()
+
+        scan_mod = types.ModuleType("areamarker.scan")
+        areas_mod = types.ModuleType("areamarker.areas")
+        render_mod = types.ModuleType("areamarker.render")
+        watch_mod = types.ModuleType("areamarker.watch")
+        animate_mod = types.ModuleType("areamarker.animate")
+
+        def scan_desktop():
+            self.calls.append("scan")
+            return [{"name": "a.txt"}]
+
+        def group_items(items):
+            self.calls.append("group")
+            return {"エリア": list(items)}
+
+        areas_mod.group_items = group_items
+        areas_mod.DEFAULT_AREAS = (
+            types.SimpleNamespace(name="アプリ", color=(64, 128, 255)),
+        )
+        scan_mod.scan_desktop = scan_desktop
+
+        def render_wallpaper(groups, width, height, config=None):
+            self.calls.append("render")
+            return self.image
+
+        render_mod.render_wallpaper = render_wallpaper
+
+        def watch_loop(paths=None, on_change=None, interval=0.5,
+                       debounce=1.0, stop_event=None):
+            self.watch_kwargs = {
+                "paths": paths,
+                "interval": interval,
+                "debounce": debounce,
+            }
+            if self.behavior == "change":
+                on_change({"dummy": ("app", 1, 1)})
+            elif self.behavior == "interrupt":
+                raise KeyboardInterrupt
+            return {}
+
+        watch_mod.watch_loop = watch_loop
+
+        def apply_animated(image_path, set_fn, frames_dir,
+                           old_image_path=None, count=12, interval=0.05,
+                           sleep_fn=None):
+            self.animated_calls.append(
+                {
+                    "image_path": str(image_path),
+                    "frames_dir": str(frames_dir),
+                    "old_image_path": (
+                        None
+                        if old_image_path is None
+                        else str(old_image_path)
+                    ),
+                    "count": count,
+                }
+            )
+            set_fn(os.path.join(str(frames_dir), "frame_000.png"))
+            set_fn(os.fspath(image_path))
+            return [os.fspath(image_path)]
+
+        animate_mod.apply_animated = apply_animated
+
+        patcher = mock.patch.dict(
+            sys.modules,
+            {
+                "areamarker.scan": scan_mod,
+                "areamarker.areas": areas_mod,
+                "areamarker.render": render_mod,
+                "areamarker.watch": watch_mod,
+                "areamarker.animate": animate_mod,
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.behavior = "change"
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.out = os.path.join(self.tmpdir.name, "wall.png")
+        self.config = {
+            "width": 800,
+            "height": 600,
+            "output": self.out,
+            "colors": {},
+            "watch_interval": 0.25,
+            "animation_frames": 7,
+        }
+        self.set_calls = []
+
+        def fake_set_wallpaper(path):
+            self.set_calls.append(str(path))
+            return ApplyResult(True, "設定しました")
+
+        self.set_wallpaper = fake_set_wallpaper
+
+    def run_watch(self):
+        with mock.patch.object(cli, "load_config", return_value=self.config), \
+            mock.patch.object(cli, "set_wallpaper", self.set_wallpaper):
+            return cli.main(["watch"])
+
+    def test_watch_applies_initially_and_on_change(self):
+        code = self.run_watch()
+        self.assertEqual(code, 0)
+        # 初回 + 変化時 の 2 回、アニメーションつきで設定する
+        self.assertEqual(len(self.animated_calls), 2)
+        for call in self.animated_calls:
+            self.assertEqual(call["image_path"], self.out)
+            self.assertEqual(call["count"], 7)
+        # set_wallpaper がフレーム経由で呼ばれている
+        self.assertTrue(self.set_calls)
+        self.assertEqual(self.set_calls[-1], self.out)
+
+    def test_watch_first_apply_has_no_old_image_second_fades_from_it(self):
+        code = self.run_watch()
+        self.assertEqual(code, 0)
+        first, second = self.animated_calls
+        self.assertIsNone(first["old_image_path"])
+        self.assertIsNotNone(second["old_image_path"])
+        self.assertTrue(second["old_image_path"].endswith("-previous.png"))
+
+    def test_watch_loop_receives_config_interval(self):
+        code = self.run_watch()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.watch_kwargs["interval"], 0.25)
+
+    def test_watch_ctrl_c_stops_cleanly(self):
+        self.behavior = "interrupt"
+        code = self.run_watch()
+        self.assertEqual(code, 0)
+        # 割り込み前に初回の設定は済んでいる
+        self.assertEqual(len(self.animated_calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

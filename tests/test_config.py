@@ -61,6 +61,61 @@ class LoadConfigTest(unittest.TestCase):
             config_mod.load_config(path)
 
 
+class WatchSettingsTest(unittest.TestCase):
+    def write_config(self, data):
+        tmp = tempfile.NamedTemporaryFile(
+            suffix=".json", delete=False, mode="w", encoding="utf-8"
+        )
+        json.dump(data, tmp)
+        tmp.close()
+        self.addCleanup(os.unlink, tmp.name)
+        return tmp.name
+
+    def test_defaults_have_watch_settings(self):
+        cfg = config_mod.default_config()
+        self.assertEqual(cfg["watch_interval"], 1.0)
+        self.assertEqual(cfg["animation_frames"], 12)
+
+    def test_watch_settings_are_loaded(self):
+        path = self.write_config(
+            {"watch_interval": 0.25, "animation_frames": 20}
+        )
+        cfg = config_mod.load_config(path)
+        self.assertEqual(cfg["watch_interval"], 0.25)
+        self.assertEqual(cfg["animation_frames"], 20)
+
+    def test_watch_interval_accepts_int_and_float(self):
+        path = self.write_config({"watch_interval": 3})
+        cfg = config_mod.load_config(path)
+        self.assertEqual(cfg["watch_interval"], 3.0)
+
+    def test_invalid_watch_settings_fall_back_to_defaults(self):
+        path = self.write_config(
+            {"watch_interval": -1, "animation_frames": 1}
+        )
+        cfg = config_mod.load_config(path)
+        self.assertEqual(cfg["watch_interval"], 1.0)
+        self.assertEqual(cfg["animation_frames"], 12)
+        path = self.write_config(
+            {"watch_interval": "fast", "animation_frames": 2.5}
+        )
+        cfg = config_mod.load_config(path)
+        self.assertEqual(cfg["watch_interval"], 1.0)
+        self.assertEqual(cfg["animation_frames"], 12)
+
+    def test_watch_helpers(self):
+        self.assertEqual(config_mod.watch_interval({}), 1.0)
+        self.assertEqual(config_mod.watch_interval({"watch_interval": 3}), 3.0)
+        self.assertEqual(
+            config_mod.watch_interval({"watch_interval": -2}), 1.0
+        )
+        self.assertEqual(config_mod.animation_frames({}), 12)
+        self.assertEqual(config_mod.animation_frames({"animation_frames": 1}), 12)
+        self.assertEqual(
+            config_mod.animation_frames({"animation_frames": 30}), 30
+        )
+
+
 class HelpersTest(unittest.TestCase):
     def test_resolution_uses_overrides_then_fallback(self):
         cfg = {"width": 800, "height": None}

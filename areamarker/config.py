@@ -5,6 +5,8 @@
 - width / height: 出力解像度の上書き（どちらも正の整数。無ければ画面サイズ）
 - output: 出力先 PNG のパス
 - colors: エリア名 -> 色 ("#RRGGBB") の上書き
+- watch_interval: watch コマンドがデスクトップを見張る間隔（秒、正の数）
+- animation_frames: 壁紙が切り替わるときのフェードのフレーム数（2 以上の整数）
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from pathlib import Path
 
 CONFIG_FILENAME = "areamarker.json"
 DEFAULT_OUTPUT = "areamarker-wallpaper.png"
+DEFAULT_WATCH_INTERVAL = 1.0
+DEFAULT_ANIMATION_FRAMES = 12
 
 
 def default_config() -> dict:
@@ -23,6 +27,8 @@ def default_config() -> dict:
         "height": None,
         "output": DEFAULT_OUTPUT,
         "colors": {},
+        "watch_interval": DEFAULT_WATCH_INTERVAL,
+        "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
 
@@ -32,6 +38,15 @@ def _positive_int(value):
         return None
     if isinstance(value, int) and value > 0:
         return value
+    return None
+
+
+def _positive_number(value):
+    """正の数なら float にした値、それ以外は None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and value > 0:
+        return float(value)
     return None
 
 
@@ -71,6 +86,12 @@ def load_config(path=None) -> dict:
             for name, color in colors.items()
             if isinstance(color, str)
         }
+    interval = _positive_number(data.get("watch_interval"))
+    if interval is not None:
+        cfg["watch_interval"] = interval
+    frames = _positive_int(data.get("animation_frames"))
+    if frames is not None and frames >= 2:
+        cfg["animation_frames"] = frames
     return cfg
 
 
@@ -95,3 +116,19 @@ def color_overrides(cfg: dict) -> dict:
     if isinstance(colors, dict):
         return dict(colors)
     return {}
+
+
+def watch_interval(cfg: dict) -> float:
+    """設定から watch の見張り間隔（秒）を取り出す。"""
+    value = _positive_number(cfg.get("watch_interval"))
+    if value is None:
+        return DEFAULT_WATCH_INTERVAL
+    return value
+
+
+def animation_frames(cfg: dict) -> int:
+    """設定からフェードのフレーム数を取り出す（2 未満は既定値）。"""
+    value = _positive_int(cfg.get("animation_frames"))
+    if value is None or value < 2:
+        return DEFAULT_ANIMATION_FRAMES
+    return value
