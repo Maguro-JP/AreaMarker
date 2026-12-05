@@ -61,6 +61,7 @@ class StyleWiringTest(unittest.TestCase):
         from areamarker.scan import Item
 
         patchers = [
+            mock.patch("areamarker.positions.read_icon_positions", return_value=None),
             mock.patch.object(
                 cli, "screen_size", return_value=(800, 600)
             ),
