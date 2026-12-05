@@ -1,0 +1,322 @@
+"""Wallpaper rendering for AreaMarker.
+
+Draws the desktop areas produced by the grouping step (``group_items``)
+as a grid of translucent, rounded panels over a dark background.  Each
+panel shows the area name as a heading followed by the names of the
+items that belong to that area.
+
+The input is intentionally permissive so it can consume whatever shape
+the grouping code produces:
+
+* each group may be a mapping ``{"area": area, "items": [...]}``, a flat
+  mapping ``{"name": ..., "color": ..., "items": [...]}``, an object with
+  ``area``/``items`` (or ``name``/``color``/``items``) attributes, or a
+  two-element ``(area, items)`` pair;
+* an area may be a mapping, an object with ``name``/``color``
+  attributes, or a plain string (just the name);
+* a colour may be a ``"#rrggbb"`` string, an ``(r, g, b)`` tuple/list,
+  or a CSS colour name;
+* an item may be a string, a mapping with a ``name`` key, or an object
+  with a ``name`` attribute.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from collections.abc import Mapping
+
+from PIL import Image, ImageColor, ImageDraw, ImageFont
+
+__all__ = ["render_wallpaper", "DEFAULT_CONFIG"]
+
+#: Fallback colours used for areas that do not carry their own colour.
+PALETTE = [
+    (66, 135, 245),    # blue
+    (52, 199, 123),    # green
+    (245, 166, 35),    # amber
+    (171, 71, 188),    # purple
+    (239, 83, 80),     # red
+    (38, 198, 218),    # cyan
+    (255, 112, 67),    # orange
+    (158, 204, 81),    # lime
+]
+
+DEFAULT_CONFIG = {
+    "background": (24, 26, 32),   # dark solid background
+    "margin": 32,                 # gap between screen edge and grid
+    "gap": 24,                    # gap between panels
+    "padding": 20,                # inner padding of a panel
+    "radius": 24,                 # corner radius of a panel
+    "fill_alpha": 56,             # translucency of the panel fill
+    "outline_alpha": 200,         # translucency of the panel outline
+    "outline_width": 3,
+    "max_items": 12,              # item names drawn per area
+    "title_size": None,           # None -> derived from height
+    "item_size": None,            # None -> derived from height
+    "title_color": (255, 255, 255),
+    "item_color": (225, 228, 235),
+    "muted_color": (160, 165, 178),
+    "empty_message": "表示するエリアがありません",
+    "empty_submessage": "デスクトップに物が置かれると、ここにエリア分けが表示されます",
+}
+
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "DejaVuSans.ttf",
+)
+_FONT_BOLD_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "DejaVuSans-Bold.ttf",
+)
+# DejaVu has no Japanese glyphs, so strings containing CJK characters
+# fall back to a CJK font when one is installed.
+_CJK_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "NotoSansCJK-Regular.ttc",
+)
+_CJK_FONT_BOLD_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "NotoSansCJK-Bold.ttc",
+)
+
+_FONT_CACHE = {}
+
+
+def _find_font(candidates, size):
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size)
+        except (OSError, IOError):
+            continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # very old Pillow without size support
+        return ImageFont.load_default()
+
+
+def _has_cjk(text):
+    return any("\u3000" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff"
+               or "\uff00" <= ch <= "\uffef" for ch in text)
+
+
+def _font_for(text, size, bold=False):
+    """Pick a font that can actually draw ``text``.
+
+    DejaVuSans is preferred; if the text contains CJK characters and a
+    CJK font (Noto Sans CJK) is available, that is used instead so the
+    characters do not turn into boxes.
+    """
+    cjk = _has_cjk(text)
+    key = (size, bold, cjk)
+    if key not in _FONT_CACHE:
+        if cjk:
+            candidates = _CJK_FONT_BOLD_CANDIDATES if bold \
+                else _CJK_FONT_CANDIDATES
+            font = None
+            for path in candidates:
+                try:
+                    font = ImageFont.truetype(path, size)
+                    break
+                except (OSError, IOError):
+                    continue
+            if font is None:
+                candidates = _FONT_BOLD_CANDIDATES if bold \
+                    else _FONT_CANDIDATES
+                font = _find_font(candidates, size)
+        else:
+            candidates = _FONT_BOLD_CANDIDATES if bold \
+                else _FONT_CANDIDATES
+            font = _find_font(candidates, size)
+        _FONT_CACHE[key] = font
+    return _FONT_CACHE[key]
+
+
+def _get(obj, *names, default=None):
+    """Read the first present key/attribute among ``names`` from obj."""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj and obj[name] is not None:
+                return obj[name]
+        return default
+    for name in names:
+        value = getattr(obj, name, None)
+        if value is not None:
+            return value
+    return default
+
+
+def _parse_color(value, fallback):
+    """Normalise a colour spec to an ``(r, g, b)`` tuple."""
+    if value is None:
+        return fallback
+    if isinstance(value, (tuple, list)) and len(value) >= 3:
+        return tuple(int(c) for c in value[:3])
+    if isinstance(value, str):
+        try:
+            return ImageColor.getrgb(value)
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _item_name(item):
+    if isinstance(item, str):
+        return item
+    name = _get(item, "name", "title", "label", "filename", "path")
+    return str(name) if name is not None else str(item)
+
+
+def _normalise_group(group, index):
+    """Return ``(name, (r, g, b), [item names])`` for one group."""
+    if isinstance(group, (tuple, list)) and len(group) == 2 \
+            and not isinstance(group, str):
+        area, items = group
+    else:
+        area = _get(group, "area", "group", default=group)
+        items = _get(group, "items", "entries", "files", default=())
+        # Flat mapping/object: the group itself describes the area.
+        if area is group and _get(group, "name", "title") is not None:
+            area = group
+    if isinstance(area, str):
+        name, color = area, None
+    else:
+        name = _get(area, "name", "title", "label", default="")
+        color = _get(area, "color", "colour", "rgb")
+    fallback = PALETTE[index % len(PALETTE)]
+    names = [_item_name(it) for it in (items or ())]
+    return str(name), _parse_color(color, fallback), names
+
+
+def _fit_text(draw, text, font, max_width):
+    """Truncate ``text`` with an ellipsis so it fits ``max_width``."""
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    ellipsis = "…"
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + ellipsis, font=font) <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + ellipsis
+
+
+def render_wallpaper(groups, width, height, config=None):
+    """Render the area layout as a wallpaper image.
+
+    :param groups: sequence of groups as produced by ``group_items``
+        (area + item names).  Areas without items are skipped.
+    :param width: image width in pixels.
+    :param height: image height in pixels.
+    :param config: optional mapping overriding :data:`DEFAULT_CONFIG`.
+    :returns: a :class:`PIL.Image.Image` in RGB mode.
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    width = int(width)
+    height = int(height)
+
+    normalised = []
+    for index, group in enumerate(groups or ()):
+        name, color, items = _normalise_group(group, index)
+        if items:
+            normalised.append((name, color, items))
+
+    background = _parse_color(cfg["background"], (24, 26, 32))
+    image = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(image)
+
+    title_size = cfg["title_size"] or max(20, height // 34)
+    item_size = cfg["item_size"] or max(15, height // 52)
+
+    if not normalised:
+        _draw_empty_message(draw, width, height, cfg,
+                            title_size, item_size)
+        return image
+
+    count = len(normalised)
+    margin = int(cfg["margin"])
+    gap = int(cfg["gap"])
+    cols = max(1, math.ceil(math.sqrt(count * width / max(1, height))))
+    rows = math.ceil(count / cols)
+    cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
+    cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    panels = []
+    for i, (name, color, items) in enumerate(normalised):
+        col, row = i % cols, i // cols
+        x0 = margin + col * (cell_w + gap)
+        y0 = margin + row * (cell_h + gap)
+        x1, y1 = x0 + cell_w, y0 + cell_h
+        odraw.rounded_rectangle(
+            [x0, y0, x1, y1], radius=int(cfg["radius"]),
+            fill=color + (int(cfg["fill_alpha"]),),
+            outline=color + (int(cfg["outline_alpha"]),),
+            width=int(cfg["outline_width"]),
+        )
+        panels.append((x0, y0, x1, y1, name, items))
+    image = Image.alpha_composite(image.convert("RGBA"), overlay) \
+        .convert("RGB")
+    draw = ImageDraw.Draw(image)
+
+    padding = int(cfg["padding"])
+    max_items = int(cfg["max_items"])
+    for x0, y0, x1, _y1, name, items in panels:
+        tx = x0 + padding
+        inner_w = (x1 - x0) - 2 * padding
+        y = y0 + padding
+        title_font = _font_for(name, title_size, bold=True)
+        heading = _fit_text(draw, name, title_font, inner_w)
+        draw.text((tx, y), heading, font=title_font,
+                  fill=cfg["title_color"])
+        y += title_size + max(8, title_size // 3)
+        shown = items[:max_items]
+        line_h = item_size + max(6, item_size // 3)
+        for item_name in shown:
+            raw = "• " + item_name
+            item_font = _font_for(raw, item_size)
+            line = _fit_text(draw, raw, item_font, inner_w)
+            draw.text((tx, y), line, font=item_font,
+                      fill=cfg["item_color"])
+            y += line_h
+        rest = len(items) - len(shown)
+        if rest > 0:
+            more = f"+{rest}件"
+            draw.text((tx, y), more,
+                      font=_font_for(more, item_size),
+                      fill=cfg["muted_color"])
+    return image
+
+
+def _draw_empty_message(draw, width, height, cfg, title_size, item_size):
+    message = cfg["empty_message"]
+    sub = cfg["empty_submessage"]
+    title_font = _font_for(message, title_size, bold=True)
+    mw = draw.textlength(message, font=title_font)
+    draw.text(((width - mw) / 2, height / 2 - 40), message,
+              font=title_font, fill=cfg["title_color"])
+    if sub:
+        item_font = _font_for(sub, item_size)
+        sw = draw.textlength(sub, font=item_font)
+        draw.text(((width - sw) / 2, height / 2 + 8), sub,
+                  font=item_font, fill=cfg["muted_color"])
+
+
+if __name__ == "__main__":  # pragma: no cover - manual sample
+    sample = [
+        {"name": "Work", "color": "#4287f5",
+         "items": ["report.docx", "slides.pptx", "budget.xlsx"]},
+        {"name": "Games", "color": "#34c77b",
+         "items": ["game-a.lnk", "game-b.lnk"]},
+    ]
+    render_wallpaper(sample, 1280, 720).save(
+        os.path.join(os.path.dirname(__file__), os.pardir,
+                     "sample_wallpaper.png"))

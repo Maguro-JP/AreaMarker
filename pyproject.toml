@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "areamarker"
+version = "0.1.0"
+description = "Desktop wallpaper that divides your desktop into labeled areas, so icons, shortcuts, folders and widgets are easy to organize and recognize at a glance."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "Pillow>=9.0",
+]
+
+[project.scripts]
+areamarker = "areamarker.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["areamarker*"]
