@@ -277,6 +277,17 @@ class PhotoFrameStateTest(unittest.TestCase):
         self.assertEqual(frame.next_slide().path, self.paths[1])
         self.assertEqual(frame.current_slide().path, self.paths[1])
 
+    def test_next_slide_returns_none_when_cycle_is_emptied(self):
+        frame = pf.PhotoFrame({"images": self.paths})
+        self.assertEqual(frame.next_slide().path, self.paths[1])
+        for path in self.paths:
+            Path(path).unlink()
+
+        self.assertIsNone(frame.next_slide())
+        self.assertEqual(len(frame), 0)
+        self.assertIsNone(frame.current_slide())
+        self.assertIsNone(frame.next_slide())
+
     def test_enabled_flag_comes_from_section(self):
         self.assertTrue(pf.PhotoFrame({"enabled": True}).enabled)
         self.assertFalse(pf.PhotoFrame({}).enabled)
