@@ -1,0 +1,692 @@
+"""動画を再生する「動く壁紙」（WorkerW 方式）。
+
+方式（Wallpaper Engine / Lively Wallpaper が使う確立した技術）:
+
+1. Progman に未公開メッセージ 0x052C を送ると、アイコン層
+   （SHELLDLL_DefView）の後ろに WorkerW ウィンドウが作られる。
+2. 自分の描画ウィンドウを SetParent でその WorkerW の子にすると、
+   アイコンの後ろ・静止画の壁紙の手前に描ける。
+3. そのウィンドウの中で動画を再生する。mpv があれば --wid で
+   埋め込み、無ければ ffmpeg で取り出したフレームを順に描く
+   （video.py の取り出しと重ね描きを使う落とし先）。
+4. Windows 11 の raised desktop（SHELLDLL_DefView が layered な
+   子になる形）では 0x052C の wParam=0xD, lParam=0x1 が必要で、
+   描画ウィンドウに WS_EX_LAYERED が要る場合がある。
+5. Explorer が再起動すると WorkerW は消えるので、常駐中は見張って
+   付け直す。
+
+注意: このモジュールの Windows 経路は実機での動作が未検証。
+開発環境（Linux）では実行できないため、探索手順の分岐や再生計画
+などの純粋な部分を分けて試験し、Win32 の呼び出しは薄く保つ。
+Windows 以外・失敗時は例外にせず LiveResult(ok=False) で理由を返す。
+
+エリアの描画について: フレーム方式の落とし先では
+video.composite_frames で動画フレームの上にエリアを重ねる。
+mpv 方式では今のところ動画だけを再生し、エリアは重ねていない
+（残りは PROGRESS.md に明記）。
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import video as _video
+
+__all__ = [
+    "LiveResult",
+    "LiveWallpaper",
+    "start_live_wallpaper",
+    "find_workerw",
+    "message_variants",
+    "find_candidates",
+    "choose_workerw",
+    "choose_backend",
+    "frame_index_at",
+    "WM_SPAWN_WORKERW",
+]
+
+#: Progman に WorkerW を作らせる未公開メッセージ
+WM_SPAWN_WORKERW = 0x052C
+
+#: 描画ウィンドウのクラス名
+WINDOW_CLASS_NAME = "AreaMarkerLiveWallpaper"
+
+# Win32 の定数（Windows 経路でのみ使う）
+_WS_CHILD = 0x40000000
+_WS_VISIBLE = 0x10000000
+_WS_POPUP = 0x80000000
+_WS_EX_LAYERED = 0x00080000
+_WM_DESTROY = 0x0002
+_WM_PAINT = 0x000F
+_WM_TIMER = 0x0113
+_WM_ERASEBKGND = 0x0014
+_TIMER_FRAME = 1
+_TIMER_WATCH = 2
+_WATCH_INTERVAL_MS = 1000
+_SMTO_NORMAL = 0x0000
+_SWP_NOACTIVATE = 0x0010
+
+
+@dataclass
+class LiveResult:
+    """動く壁紙の開始結果。ok が False のとき message に理由が入る。"""
+
+    ok: bool
+    message: str
+
+
+def _is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+# ---------------------------------------------------------------------------
+# 純粋な部分（試験できる形）
+#
+# ウィンドウの事実は (hwnd, クラス名, SHELLDLL_DefView を子に持つか) の
+# 3 つ組で表す。top_windows は EnumWindows の列挙順（Z オーダー順）、
+# progman_children は Progman の子の列挙順。
+# ---------------------------------------------------------------------------
+
+def message_variants():
+    """0x052C に試す (形式名, wParam, lParam) の並びを返す。
+
+    先頭が従来形 (0, 0)、次が Windows 11 の raised desktop 形
+    (0xD, 0x1)。探索はこの順に試す。
+    """
+    return (
+        ("classic", 0, 0),
+        ("raised", 0xD, 0x1),
+    )
+
+
+def find_candidates(top_windows, progman_children):
+    """ウィンドウの事実から WorkerW の候補を探す（純粋関数）。
+
+    戻り値は {"classic": hwnd|None, "raised": hwnd|None}。
+
+    - classic: SHELLDLL_DefView を子に持つ最前面側のウィンドウより
+      後ろ（列挙順で後）にある、最初の最上位 WorkerW。
+    - raised: Progman の直接の子に SHELLDLL_DefView があり、かつ
+      DefView を子に持たない WorkerW が Progman の子にある場合、
+      その最初の WorkerW。
+    """
+    classic = None
+    seen_defview_host = False
+    for hwnd, class_name, has_defview in top_windows or ():
+        if has_defview:
+            seen_defview_host = True
+            continue
+        if seen_defview_host and class_name == "WorkerW":
+            classic = hwnd
+            break
+
+    raised = None
+    children = list(progman_children or ())
+    progman_has_defview = any(
+        class_name == "SHELLDLL_DefView"
+        for _hwnd, class_name, _has in children
+    )
+    if progman_has_defview:
+        for hwnd, class_name, has_defview in children:
+            if class_name == "WorkerW" and not has_defview:
+                raised = hwnd
+                break
+    return {"classic": classic, "raised": raised}
+
+
+def choose_workerw(candidates, prefer):
+    """候補と優先する形式から (形式名, hwnd) を決める（純粋関数）。
+
+    prefer の形式を先に取り、無ければもう一方に落とす。
+    どちらも無ければ (None, None)。
+    """
+    order = ("raised", "classic") if prefer == "raised" \
+        else ("classic", "raised")
+    for form in order:
+        hwnd = candidates.get(form)
+        if hwnd:
+            return (form, hwnd)
+    return (None, None)
+
+
+def choose_backend(mpv_path, ffmpeg_ok):
+    """動画の再生手段を決める（純粋関数）。
+
+    戻り値は (手段, 理由)。mpv があれば "mpv"、無ければ ffmpeg が
+    使える場合に "frames"（フレームを順に描く落とし先）、どちらも
+    無ければ (None, 理由)。
+    """
+    if mpv_path:
+        return ("mpv", "")
+    if ffmpeg_ok:
+        return ("frames", "")
+    return (
+        None,
+        "動画を再生する手段がありません"
+        "（mpv が無く、ffmpeg も使えません）",
+    )
+
+
+def frame_index_at(elapsed, interval, frame_count):
+    """経過秒から、今描くべきフレームの番号を返す（純粋関数）。
+
+    interval ごとに 1 枚進み、最後まで行ったら先頭に戻る。
+    枚数や間隔が不正な場合は 0。
+    """
+    if frame_count <= 0 or interval <= 0 or elapsed < 0:
+        return 0
+    return int(elapsed // interval) % frame_count
+
+
+# ---------------------------------------------------------------------------
+# Windows 経路（ctypes）。実機未検証。
+# ---------------------------------------------------------------------------
+
+def _user32():
+    """ctypes.windll.user32 に、このモジュールが使う関数の型を付けて返す。"""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.FindWindowExW.argtypes = [
+        wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+    ]
+    user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+    user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetClassNameW.argtypes = [
+        wintypes.HWND, wintypes.LPWSTR, ctypes.c_int,
+    ]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.SetParent.restype = wintypes.HWND
+    user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.GetSystemMetrics.restype = ctypes.c_int
+    user32.SetWindowLongW.restype = wintypes.LONG
+    user32.SetWindowLongW.argtypes = [
+        wintypes.HWND, ctypes.c_int, wintypes.LONG,
+    ]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.DefWindowProcW.restype = wintypes.LPARAM
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.restype = wintypes.LPARAM
+    return user32
+
+
+def _class_name(user32, hwnd):
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buffer, 256)
+    return buffer.value
+
+
+def _has_defview_child(user32, hwnd):
+    return bool(
+        user32.FindWindowExW(hwnd, None, "SHELLDLL_DefView", None)
+    )
+
+
+def _gather_facts(user32):
+    """最上位ウィンドウと Progman の子の事実を集める（Windows 専用）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    top_windows = []
+    enum_proc_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+
+    def enum_top(hwnd, _lparam):
+        top_windows.append(
+            (
+                hwnd,
+                _class_name(user32, hwnd),
+                _has_defview_child(user32, hwnd),
+            )
+        )
+        return True
+
+    user32.EnumWindows(enum_proc_type(enum_top), 0)
+
+    progman = user32.FindWindowW("Progman", None)
+    children = []
+    if progman:
+        def enum_child(hwnd, _lparam):
+            children.append(
+                (
+                    hwnd,
+                    _class_name(user32, hwnd),
+                    _has_defview_child(user32, hwnd),
+                )
+            )
+            return True
+
+        user32.EnumChildWindows(
+            progman, enum_proc_type(enum_child), 0
+        )
+    return progman, top_windows, children
+
+
+def find_workerw():
+    """WorkerW を探して (形式名, hwnd) を返す（Windows 専用）。
+
+    見つからなければ (None, None)。message_variants() の順に
+    0x052C を送ってから事実を集め直し、直前に送った形式を優先して
+    choose_workerw で決める。Windows 以外では (None, None)。
+    """
+    if not _is_windows():
+        return (None, None)
+    import ctypes
+
+    user32 = _user32()
+    progman = user32.FindWindowW("Progman", None)
+    if not progman:
+        return (None, None)
+    for form, wparam, lparam in message_variants():
+        result = ctypes.c_size_t(0)
+        user32.SendMessageTimeoutW(
+            progman, WM_SPAWN_WORKERW, wparam, lparam,
+            _SMTO_NORMAL, 1000, ctypes.byref(result),
+        )
+        _progman, top_windows, children = _gather_facts(user32)
+        candidates = find_candidates(top_windows, children)
+        chosen_form, hwnd = choose_workerw(candidates, prefer=form)
+        if hwnd:
+            return (chosen_form, hwnd)
+    return (None, None)
+
+
+class LiveWallpaper:
+    """動く壁紙の常駐セッション。
+
+    start() で WorkerW を探して描画ウィンドウを付け、動画の再生を
+    始める。run() はメッセージループを回し続け、WorkerW が消えたら
+    （Explorer の再起動）付け直す。stop() で終わる。
+    Windows 以外では start() が LiveResult(ok=False) を返す。
+    """
+
+    def __init__(self, video_path, groups=None, config=None,
+                 fps=None, work_dir=None):
+        self.video_path = Path(video_path)
+        self.groups = groups
+        self.config = config
+        if fps is not None:
+            self.fps = float(fps)
+        elif config is not None:
+            from .config import video_fps
+
+            self.fps = video_fps(config)
+        else:
+            self.fps = _video.DEFAULT_VIDEO_FPS
+        self.work_dir = Path(work_dir) if work_dir else None
+        self.backend = None
+        self.workerw = None
+        self.form = None
+        self.hwnd = None
+        self._mpv_process = None
+        self._frames = []          # フレーム方式の PIL Image 列
+        self._plan = None          # video.FramePlan
+        self._started_at = None
+        self._stop_event = threading.Event()
+        self._wndproc_ref = None   # GC 防止に WNDPROC を保持する
+        self._temp_dir = None
+
+    # -- 公開 API ------------------------------------------------------
+
+    def start(self) -> LiveResult:
+        """WorkerW へ付け、動画の再生を始める。"""
+        if not _is_windows():
+            return LiveResult(
+                False,
+                f"この OS ({sys.platform}) では動く壁紙に対応していません",
+            )
+        if not self.video_path.is_file():
+            return LiveResult(
+                False, f"動画ファイルがありません: {self.video_path}"
+            )
+        mpv_path = shutil.which("mpv")
+        probe = _video.probe()
+        backend, reason = choose_backend(mpv_path, probe.ok)
+        if backend is None:
+            return LiveResult(False, reason)
+        self.backend = backend
+
+        form, workerw = find_workerw()
+        if not workerw:
+            return LiveResult(
+                False, "WorkerW が見つかりませんでした（探索に失敗）"
+            )
+        self.form, self.workerw = form, workerw
+
+        if backend == "frames":
+            prepared = self._prepare_frames()
+            if not prepared.ok:
+                return prepared
+        created = self._create_window()
+        if not created.ok:
+            return created
+        attached = self._attach()
+        if not attached.ok:
+            return attached
+        if backend == "mpv":
+            played = self._start_mpv(mpv_path)
+            if not played.ok:
+                return played
+        self._started_at = time.monotonic()
+        return LiveResult(
+            True,
+            f"動く壁紙を開始しました（形式: {form}、再生: {backend}）",
+        )
+
+    def stop(self) -> None:
+        """再生を止め、描画ウィンドウを片付ける。"""
+        self._stop_event.set()
+        self._stop_mpv()
+        if self.hwnd and _is_windows():
+            import ctypes
+
+            user32 = _user32()
+            if user32.IsWindow(self.hwnd):
+                user32.DestroyWindow(self.hwnd)
+            self.hwnd = None
+        if self._temp_dir is not None:
+            self._temp_dir.cleanup()
+            self._temp_dir = None
+
+    def run(self) -> LiveResult:
+        """start() してメッセージループを回し続ける（常駐用）。
+
+        stop() が別スレッドから呼ばれるか、KeyboardInterrupt で
+        終わる。ループ中は WorkerW の生存を見張り、消えていたら
+        付け直す（Explorer の再起動への追従）。
+        """
+        result = self.start()
+        if not result.ok:
+            return result
+        try:
+            self._message_loop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop()
+        return LiveResult(True, "動く壁紙を終了しました")
+
+    # -- フレーム方式の用意 --------------------------------------------
+
+    def _prepare_frames(self) -> LiveResult:
+        """ffmpeg でフレームを取り出し、エリアを重ねて保持する。"""
+        if self.work_dir is not None:
+            base = self.work_dir
+            base.mkdir(parents=True, exist_ok=True)
+        else:
+            self._temp_dir = tempfile.TemporaryDirectory(
+                prefix="areamarker-live-"
+            )
+            base = Path(self._temp_dir.name)
+        try:
+            raw = _video.extract_frames(
+                self.video_path, base / "raw", fps=self.fps,
+            )
+        except _video.VideoError as exc:
+            return LiveResult(False, str(exc))
+        self._plan = _video.plan_frames(raw, fps=self.fps)
+        self._frames = _video.composite_frames(
+            raw, self.groups, self.config
+        )
+        if not self._frames:
+            return LiveResult(False, "フレームを用意できませんでした")
+        return LiveResult(True, "")
+
+    # -- 描画ウィンドウ（Windows 専用、実機未検証） ---------------------
+
+    def _create_window(self) -> LiveResult:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = _user32()
+        kernel32 = ctypes.windll.kernel32
+        hinstance = kernel32.GetModuleHandleW(None)
+
+        wndproc = ctypes.WINFUNCTYPE(
+            wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM,
+        )
+        self._wndproc_ref = wndproc(self._window_proc)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", wndproc),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HCURSOR),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON),
+            ]
+
+        wcex = WNDCLASSEXW()
+        wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wcex.lpfnWndProc = self._wndproc_ref
+        wcex.hInstance = hinstance
+        wcex.lpszClassName = WINDOW_CLASS_NAME
+        user32.RegisterClassExW(ctypes.byref(wcex))
+
+        ex_style = _WS_EX_LAYERED if self.form == "raised" else 0
+        hwnd = user32.CreateWindowExW(
+            ex_style, WINDOW_CLASS_NAME, None, _WS_POPUP,
+            0, 0, 1, 1, None, None, hinstance, None,
+        )
+        if not hwnd:
+            return LiveResult(
+                False,
+                f"描画ウィンドウを作れませんでした"
+                f"（エラー {ctypes.get_last_error()}）",
+            )
+        self.hwnd = hwnd
+        return LiveResult(True, "")
+
+    def _attach(self) -> LiveResult:
+        """描画ウィンドウを WorkerW の子にして画面いっぱいに広げる。"""
+        import ctypes
+
+        user32 = _user32()
+        _GWL_STYLE = -16
+        user32.SetParent(self.hwnd, self.workerw)
+        style = user32.GetWindowLongW(self.hwnd, _GWL_STYLE)
+        user32.SetWindowLongW(
+            self.hwnd, _GWL_STYLE,
+            (style & ~_WS_POPUP) | _WS_CHILD | _WS_VISIBLE,
+        )
+        width = user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(1)
+        user32.SetWindowPos(
+            self.hwnd, None, 0, 0, width, height, _SWP_NOACTIVATE,
+        )
+        if not user32.IsWindow(self.workerw):
+            return LiveResult(False, "WorkerW が既に消えています")
+        return LiveResult(True, "")
+
+    def _ensure_attached(self) -> None:
+        """WorkerW が消えていたら探し直して付け直す（ループ用）。"""
+        user32 = _user32()
+        alive = self.workerw and user32.IsWindow(self.workerw)
+        parent_ok = alive and self.hwnd and \
+            user32.GetParent(self.hwnd) == self.workerw
+        if parent_ok:
+            return
+        was_mpv = self.backend == "mpv" and self._mpv_process is not None
+        mpv_path = shutil.which("mpv") if was_mpv else None
+        self._stop_mpv()
+        form, workerw = find_workerw()
+        if not workerw:
+            self.workerw = None
+            return
+        self.form, self.workerw = form, workerw
+        if not self.hwnd or not user32.IsWindow(self.hwnd):
+            self._create_window()
+        self._attach()
+        if was_mpv and mpv_path:
+            self._start_mpv(mpv_path)
+        self._started_at = time.monotonic()
+
+    def _window_proc(self, hwnd, msg, wparam, lparam):
+        import ctypes
+
+        user32 = _user32()
+        if msg == _WM_PAINT:
+            self._paint()
+            return 0
+        if msg == _WM_ERASEBKGND:
+            return 1
+        if msg == _WM_TIMER:
+            if wparam == _TIMER_FRAME:
+                self._paint()
+            elif wparam == _TIMER_WATCH:
+                self._ensure_attached()
+            return 0
+        if msg == _WM_DESTROY:
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _paint(self) -> None:
+        """フレーム方式のとき、今のフレームをウィンドウへ描く。
+
+        mpv 方式では mpv が自分で描くので何もしない。
+        layered なウィンドウ（raised 形式）では通常の GDI 描画が
+        そのまま表示されない場合がある（PROGRESS の残りを参照）。
+        """
+        if self.backend != "frames" or not self._frames:
+            return
+        if self._started_at is None or self._plan is None:
+            return
+        elapsed = time.monotonic() - self._started_at
+        index = frame_index_at(elapsed, self._plan.interval,
+                               len(self._frames))
+        image = self._frames[index]
+        try:
+            from PIL import ImageWin
+        except ImportError:
+            return
+        user32 = _user32()
+        hdc = user32.GetDC(self.hwnd)
+        if not hdc:
+            return
+        try:
+            dib = ImageWin.Dib(image)
+            dib.draw(hdc, (0, 0, image.width, image.height))
+        finally:
+            user32.ReleaseDC(self.hwnd, hdc)
+
+    def _message_loop(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = _user32()
+        user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
+        if self.backend == "frames" and self._plan is not None:
+            interval_ms = max(10, int(self._plan.interval * 1000))
+            user32.SetTimer(self.hwnd, _TIMER_FRAME, interval_ms, None)
+
+        class MSG(ctypes.Structure):
+            _fields_ = [
+                ("hwnd", wintypes.HWND),
+                ("message", wintypes.UINT),
+                ("wParam", wintypes.WPARAM),
+                ("lParam", wintypes.LPARAM),
+                ("time", wintypes.DWORD),
+                ("pt", wintypes.POINT),
+            ]
+
+        msg = MSG()
+        while not self._stop_event.is_set():
+            has = user32.PeekMessageW(
+                ctypes.byref(msg), None, 0, 0, 0x0001  # PM_REMOVE
+            )
+            if has:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            else:
+                time.sleep(0.01)
+
+    # -- mpv ------------------------------------------------------------
+
+    def _start_mpv(self, mpv_path) -> LiveResult:
+        cmd = [
+            mpv_path,
+            f"--wid={self.hwnd}",
+            "--loop-file=inf",
+            "--no-audio",
+            "--no-osc",
+            "--no-osd-bar",
+            "--really-quiet",
+            str(self.video_path),
+        ]
+        try:
+            self._mpv_process = subprocess.Popen(cmd)
+        except OSError as exc:
+            return LiveResult(False, f"mpv を起動できませんでした: {exc}")
+        return LiveResult(True, "")
+
+    def _stop_mpv(self) -> None:
+        if self._mpv_process is not None:
+            try:
+                self._mpv_process.terminate()
+                self._mpv_process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._mpv_process.kill()
+                except OSError:
+                    pass
+            self._mpv_process = None
+
+
+def start_live_wallpaper(video_path, groups=None, config=None,
+                         fps=None) -> LiveWallpaper | LiveResult:
+    """動く壁紙を始める入口。
+
+    成功したら開始済みの LiveWallpaper を返し（run() で常駐、
+    stop() で終了）、始められなければ LiveResult(ok=False) を返す。
+    """
+    session = LiveWallpaper(
+        video_path, groups=groups, config=config, fps=fps,
+    )
+    result = session.start()
+    if not result.ok:
+        return result
+    return session

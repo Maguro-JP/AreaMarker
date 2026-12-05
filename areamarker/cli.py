@@ -3,7 +3,9 @@
 - ``python -m areamarker build``: 走査 → 振り分け → 描画 → PNG 保存
 - ``python -m areamarker apply``: build して壁紙に設定
 - ``python -m areamarker watch``: デスクトップを見張り続け、変化が
-  あったら再生成してフェードアニメーションつきで壁紙に設定する
+  あったら再生成してフェードアニメーションつきで壁紙に設定する。
+  背景に動画が指定されている場合は、動く壁紙の再生を見張りに連動させる
+- ``python -m areamarker live``: 背景の動画を動く壁紙として再生する
 - ``python -m areamarker settings``: 設定画面を開く
 - ``python -m areamarker tray``: タスクトレイに常駐し、メニューから
   作り直し・設定・監視の開始／停止ができるようにする
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -25,10 +28,21 @@ from .apply import screen_size, set_wallpaper
 from .config import (
     animation_enabled,
     animation_frames,
+    area_enabled,
+    area_opacity,
+    area_overrides,
+    background_path,
+    background_video,
+    border_color,
+    border_enabled,
+    border_opacity,
+    border_width,
     color_overrides,
+    fill_enabled,
     load_config,
     output_path,
     resolution,
+    video_fps,
     watch_interval,
 )
 
@@ -40,12 +54,14 @@ def _item_field(item, field):
     return getattr(item, field, None)
 
 
-def _positioned_groups(items, overrides):
+def _positioned_groups(items, overrides, cfg=None):
     """アイコンの実際の位置が読めれば、位置に合わせたエリア一覧を返す。
 
     positions.read_icon_positions が位置を返した場合だけ、走査した物と
     名前で突き合わせて種類を決め、areas_from_positions で近さごとに
     まとめる。色の上書きはエリア名に対してここでも反映する。
+    cfg があれば、エリアごとの上書き (areas の color) を colors より
+    優先し、各グループに enabled (エリアのオンオフ) を付ける。
     位置が読めない環境 (Windows 以外・読み取り失敗・例外) では
     None を返し、呼び出し側は種類別のエリアに落とす。
     """
@@ -85,58 +101,163 @@ def _positioned_groups(items, overrides):
     for group in groups:
         if group.get("name") in overrides:
             group["color"] = overrides[group["name"]]
+        if cfg is not None:
+            entry = area_overrides(cfg).get(group.get("name"), {})
+            if entry.get("color"):
+                group["color"] = entry["color"]
+            group["enabled"] = area_enabled(cfg, group.get("name"))
     return groups
+
+
+def _current_groups(cfg: dict) -> list:
+    """現在のデスクトップ状態からエリア一覧を作る (描画はしない)。
+
+    アイコンの実際の位置が読める環境では位置に合わせたエリアを、
+    読めなければ種類別のエリアを使う。どちらの場合も、エリア定義の
+    色に設定ファイルの色の上書き (colors、次いで areas の color) を
+    反映し、各グループに enabled (エリアのオンオフ) を付ける。
+    """
+    from .areas import DEFAULT_AREAS, group_items
+    from .scan import scan_desktop
+
+    items = scan_desktop()
+    overrides = color_overrides(cfg)
+    groups = _positioned_groups(items, overrides, cfg)
+    if groups is not None:
+        return groups
+    grouped = group_items(items)
+    area_cfg = area_overrides(cfg)
+    groups = []
+    known = set()
+    for area in DEFAULT_AREAS:
+        known.add(area.name)
+        entry = area_cfg.get(area.name, {})
+        groups.append(
+            {
+                "name": area.name,
+                "color": entry.get(
+                    "color", overrides.get(area.name, area.color)
+                ),
+                "items": grouped.get(area.name, []),
+                "enabled": area_enabled(cfg, area.name),
+            }
+        )
+    for name, members in grouped.items():
+        if name not in known:
+            entry = area_cfg.get(name, {})
+            groups.append(
+                {
+                    "name": name,
+                    "color": entry.get("color", overrides.get(name)),
+                    "items": members,
+                    "enabled": area_enabled(cfg, name),
+                }
+            )
+    return groups
+
+
+def _style_config(cfg: dict) -> dict:
+    """描画 (render_wallpaper / 動画の重ね描き) へ渡す見た目の設定。
+
+    透明度・塗りと枠のオンオフ・枠の色と太さなど、設定ファイルの
+    見た目のキーを描画側の config の形にそろえる。背景が画像なら
+    background_image にそのパスを入れる (動画の場合は入れない。
+    静止画側では build_wallpaper が最初のフレームを別途使う)。
+    """
+    style = {
+        "area_opacity": area_opacity(cfg),
+        "fill_enabled": fill_enabled(cfg),
+        "border_enabled": border_enabled(cfg),
+        "border_color": border_color(cfg),
+        "border_width": border_width(cfg),
+        "border_opacity": border_opacity(cfg),
+        "video_fps": video_fps(cfg),
+    }
+    background = background_path(cfg)
+    if background is not None and background_video(cfg) is None:
+        style["background_image"] = background
+    return style
+
+
+def _first_video_frame(video_path, out: Path) -> Path | None:
+    """動画の最初のフレームを PNG に取り出して返す (失敗したら None)。
+
+    静止画の壁紙で動画の背景が指定された場合に、その動画らしい
+    背景として使う。取り出した画像は出力先と同じフォルダの
+    <名前>-videoframe.png に置く。ffmpeg が無い・失敗した場合は
+    None を返し、呼び出し側は単色背景に落とす。
+    """
+    from .video import probe
+
+    result = probe()
+    if not result.ok:
+        return None
+    frame_path = out.parent / (out.stem + "-videoframe.png")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [
+                result.path, "-y", "-v", "error",
+                "-i", str(video_path),
+                "-frames:v", "1",
+                str(frame_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not frame_path.is_file():
+        return None
+    return frame_path
 
 
 def build_wallpaper(config: dict | None = None) -> Path:
     """壁紙画像を作って保存し、保存先のパスを返す。
 
-    アイコンの実際の位置が読める環境では位置に合わせたエリアを、
-    読めなければ種類別のエリアを使う。どちらの場合も、エリア定義の
-    色に設定ファイルの色の上書きを反映してから描画へ渡す。
+    エリアの決め方は _current_groups、見た目は _style_config に従う。
+    背景に動画が指定されている場合は、最初のフレームを取り出して
+    背景に使う (取り出せなければ単色背景)。
     render_wallpaper が画像オブジェクト (save を持つ) を返した場合は
     ここで設定の出力先へ保存する。パスのような物を返した場合は、
     描画側で保存済みとみなしてそのパスを返す。
     """
-    from .areas import DEFAULT_AREAS, group_items
     from .render import render_wallpaper
-    from .scan import scan_desktop
 
     cfg = config if config is not None else load_config()
-    items = scan_desktop()
+    groups = _current_groups(cfg)
     size = resolution(cfg, screen_size())
-    overrides = color_overrides(cfg)
-    groups = _positioned_groups(items, overrides)
-    if groups is None:
-        grouped = group_items(items)
-        groups = []
-        known = set()
-        for area in DEFAULT_AREAS:
-            known.add(area.name)
-            groups.append(
-                {
-                    "name": area.name,
-                    "color": overrides.get(area.name, area.color),
-                    "items": grouped.get(area.name, []),
-                }
-            )
-        for name, members in grouped.items():
-            if name not in known:
-                groups.append(
-                    {
-                        "name": name,
-                        "color": overrides.get(name),
-                        "items": members,
-                    }
-                )
-    image = render_wallpaper(groups, size[0], size[1])
+    style = _style_config(cfg)
     out = output_path(cfg)
+    video = background_video(cfg)
+    if video is not None:
+        frame = _first_video_frame(video, out)
+        if frame is not None:
+            style["background_image"] = frame
+    image = render_wallpaper(groups, size[0], size[1], style)
     if hasattr(image, "save"):
         if out.parent != Path(""):
             out.parent.mkdir(parents=True, exist_ok=True)
         image.save(out)
         return out
     return Path(image)
+
+
+def _start_live(cfg: dict):
+    """背景の動画で動く壁紙を始める。
+
+    成功したら開始済みの LiveWallpaper を、始められなければ
+    LiveResult (ok=False) を返す。エリアは現在のデスクトップ状態
+    から作り、見た目は _style_config を渡す。
+    """
+    from .livewall import start_live_wallpaper
+
+    return start_live_wallpaper(
+        background_video(cfg),
+        groups=_current_groups(cfg),
+        config=_style_config(cfg),
+    )
 
 
 def _cmd_build(args) -> int:
@@ -204,23 +325,60 @@ def _cmd_watch(args) -> int:
     まず現在の状態で壁紙を作ってアニメーションつきで設定し、
     その後は watch_loop に任せて、変化が落ち着くたびに再生成と
     アニメーションつき設定を繰り返す。Ctrl+C で止まる。
+
+    背景に動画が指定されている場合は、動く壁紙の再生を見張りに
+    連動させる: 開始時に再生を始め、デスクトップの変化のたびに
+    エリアを作り直して再生を始し直す。動く壁紙が始められない環境
+    (Windows 以外・再生手段なし) では、理由を表示して静止画の
+    監視に落とす (静止画の背景には動画の最初のフレームを使う)。
     """
     from .watch import watch_loop
 
     cfg = load_config(args.config)
     interval = watch_interval(cfg)
 
-    out = build_wallpaper(cfg)
-    result = _animated_apply(out, cfg)
-    print(f"壁紙を設定しました: {out}")
-    if result is not None and not result.ok:
-        print(result.message)
+    live = None
+    if background_video(cfg) is not None:
+        from .livewall import LiveResult
+
+        started = _start_live(cfg)
+        if isinstance(started, LiveResult):
+            print(f"動く壁紙は始められませんでした: {started.message}")
+            print("静止画の監視に切り替えます")
+        else:
+            live = started
+            print("動く壁紙の再生を始めました")
+
+    if live is None:
+        out = build_wallpaper(cfg)
+        result = _animated_apply(out, cfg)
+        print(f"壁紙を設定しました: {out}")
+        if result is not None and not result.ok:
+            print(result.message)
     print(
         f"デスクトップの変化を監視しています"
         f"（{interval} 秒間隔、Ctrl+C で終了）"
     )
 
     def on_change(_snapshot):
+        nonlocal live
+        if live is not None:
+            from .livewall import LiveResult
+
+            live.stop()
+            started = _start_live(cfg)
+            if isinstance(started, LiveResult):
+                live = None
+                print(
+                    f"動く壁紙を始し直せませんでした: {started.message}"
+                )
+                updated = build_wallpaper(cfg)
+                _animated_apply(updated, cfg)
+                print(f"静止画の壁紙に切り替えました: {updated}")
+            else:
+                live = started
+                print("変化を検出して動く壁紙を作り直しました")
+            return
         updated = build_wallpaper(cfg)
         _animated_apply(updated, cfg)
         print(f"変化を検出して壁紙を更新しました: {updated}")
@@ -229,7 +387,38 @@ def _cmd_watch(args) -> int:
         watch_loop(on_change=on_change, interval=interval)
     except KeyboardInterrupt:
         print("監視を止めました")
+    finally:
+        if live is not None:
+            live.stop()
     return 0
+
+
+def _cmd_live(args) -> int:
+    """背景の動画を動く壁紙として再生し続ける。
+
+    エリアは開始時点のデスクトップ状態で作る (変化への追従は
+    watch の担当)。Ctrl+C で止まる。背景に動画が指定されて
+    いなければ、その旨を出して終了コード 1。
+    """
+    from .livewall import LiveWallpaper
+
+    cfg = load_config(args.config)
+    video = background_video(cfg)
+    if video is None:
+        print(
+            "背景に動画が指定されていません"
+            "（areamarker.json の background に動画ファイルを指定してください）"
+        )
+        return 1
+    session = LiveWallpaper(
+        video,
+        groups=_current_groups(cfg),
+        config=_style_config(cfg),
+    )
+    print(f"動く壁紙を再生します: {video}（Ctrl+C で終了）")
+    result = session.run()
+    print(result.message)
+    return 0 if result.ok else 1
 
 
 def _cmd_settings(args) -> int:
@@ -251,6 +440,10 @@ class _TrayController:
     開始と停止を切り替える。トレイ側 (tray.run_tray) はメニューの
     ラベル用の状態を自分で持つため、ここでは実際の開始／停止だけを
     状態に合わせて行う。
+
+    背景に動画が指定されている場合は、「作り直し」が動く壁紙の
+    始し直しになり、「監視の開始／停止」が動く壁紙の再生の
+    開始／停止になる (静止画の監視スレッドは使わない)。
     """
 
     def __init__(self, config_path=None):
@@ -258,6 +451,7 @@ class _TrayController:
         self._cfg = load_config(config_path)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
+        self._live = None
 
     def handlers(self) -> dict:
         from .tray import (
@@ -276,20 +470,53 @@ class _TrayController:
 
     @property
     def watching(self) -> bool:
+        if self._live is not None:
+            return True
         return self._thread is not None and self._thread.is_alive()
 
+    def _stop_live(self):
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+
+    def _restart_live(self):
+        """動く壁紙を現在の設定とデスクトップ状態で始し直す。"""
+        from .livewall import LiveResult
+
+        self._stop_live()
+        started = _start_live(self._cfg)
+        if not isinstance(started, LiveResult):
+            self._live = started
+
     def rebuild(self):
+        if background_video(self._cfg) is not None:
+            self._restart_live()
+            return
+        self._stop_live()
         out = build_wallpaper(self._cfg)
         _animated_apply(out, self._cfg)
 
     def open_settings(self):
         from .settings import open_settings
 
+        live_was_running = self._live is not None
         open_settings(self._config_path)
         # 設定が変わっているかもしれないので読み直す
         self._cfg = load_config(self._config_path)
+        if live_was_running:
+            # 背景の設定が変わった可能性があるので、動画の背景が
+            # 続いている場合だけ新しい設定で始し直す
+            self._stop_live()
+            if background_video(self._cfg) is not None:
+                self._restart_live()
 
     def toggle_watch(self):
+        if background_video(self._cfg) is not None:
+            if self._live is not None:
+                self._stop_live()
+            else:
+                self._restart_live()
+            return
         if self.watching:
             self._stop_event.set()
             self._thread = None
@@ -314,6 +541,7 @@ class _TrayController:
         self._thread.start()
 
     def quit(self):
+        self._stop_live()
         if self._stop_event is not None:
             self._stop_event.set()
 
@@ -350,6 +578,10 @@ def main(argv=None) -> int:
         "watch",
         help="デスクトップを見張り、変化に合わせて壁紙を更新し続ける",
     )
+    sub.add_parser(
+        "live",
+        help="背景の動画を動く壁紙として再生し続ける (Windows のみ)",
+    )
     sub.add_parser("settings", help="設定画面を開く")
     sub.add_parser(
         "tray",
@@ -360,6 +592,8 @@ def main(argv=None) -> int:
         return _cmd_build(args)
     if args.command == "watch":
         return _cmd_watch(args)
+    if args.command == "live":
+        return _cmd_live(args)
     if args.command == "settings":
         return _cmd_settings(args)
     if args.command == "tray":

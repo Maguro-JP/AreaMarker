@@ -8,6 +8,19 @@
 - watch_interval: watch コマンドがデスクトップを見張る間隔（秒、正の数）
 - animation_frames: 壁紙が切り替わるときのフェードのフレーム数（2 以上の整数）
 - animation_enabled: フェードアニメーションを使うかどうか（真偽値、既定は有効）
+- background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
+  拡張子（.mp4 等）のパスなら動画の背景として扱う（無ければ従来の濃い単色）
+- video_fps: 動画の背景からフレームを取り出す間隔（1 秒あたりの枚数、正の数）
+- area_opacity: エリアの塗りの不透明度（0〜100、既定 22 = 従来の
+  fill_alpha 56/255 相当）
+- fill_enabled: エリアの塗りのオンオフ（真偽値、既定オン）
+- border_enabled: 枠のオンオフ（真偽値、既定オン）
+- border_color: 枠の色 "#RRGGBB"（無ければエリアごとの色を使う）
+- border_width: 枠の太さ（正の整数、既定 3）
+- border_opacity: 枠の不透明度（0〜100、既定 78 = 従来の
+  outline_alpha 200/255 相当）
+- areas: エリア名 -> {"enabled": 真偽値, "color": "#RRGGBB"} の上書き。
+  enabled が false のエリアは描かない
 """
 
 from __future__ import annotations
@@ -20,6 +33,13 @@ DEFAULT_OUTPUT = "areamarker-wallpaper.png"
 DEFAULT_WATCH_INTERVAL = 1.0
 DEFAULT_ANIMATION_FRAMES = 12
 DEFAULT_ANIMATION_ENABLED = True
+DEFAULT_VIDEO_FPS = 10
+DEFAULT_AREA_OPACITY = 22
+DEFAULT_BORDER_WIDTH = 3
+DEFAULT_BORDER_OPACITY = 78
+
+#: 背景として動画とみなす拡張子（video.VIDEO_EXTENSIONS と揃える）
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
 
 
 def default_config() -> dict:
@@ -32,6 +52,15 @@ def default_config() -> dict:
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
+        "background": None,
+        "video_fps": DEFAULT_VIDEO_FPS,
+        "area_opacity": DEFAULT_AREA_OPACITY,
+        "fill_enabled": True,
+        "border_enabled": True,
+        "border_color": None,
+        "border_width": DEFAULT_BORDER_WIDTH,
+        "border_opacity": DEFAULT_BORDER_OPACITY,
+        "areas": {},
     }
 
 
@@ -42,6 +71,46 @@ def _positive_int(value):
     if isinstance(value, int) and value > 0:
         return value
     return None
+
+
+def _percent(value):
+    """0〜100 の数なら int に丸めた値、それ以外は None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and 0 <= value <= 100:
+        return int(round(value))
+    return None
+
+
+def _bool_value(value):
+    """真偽値ならその値、それ以外は None。"""
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _area_overrides(data):
+    """areas の上書きを取り出す。
+
+    エリア名 -> {"enabled": 真偽値, "color": 文字列} の形だけを残す。
+    """
+    areas = data.get("areas")
+    result = {}
+    if not isinstance(areas, dict):
+        return result
+    for name, spec in areas.items():
+        if not isinstance(spec, dict):
+            continue
+        entry = {}
+        enabled = _bool_value(spec.get("enabled"))
+        if enabled is not None:
+            entry["enabled"] = enabled
+        color = spec.get("color")
+        if isinstance(color, str) and color:
+            entry["color"] = color
+        if entry:
+            result[str(name)] = entry
+    return result
 
 
 def _positive_number(value):
@@ -98,6 +167,31 @@ def load_config(path=None) -> dict:
     enabled = data.get("animation_enabled")
     if isinstance(enabled, bool):
         cfg["animation_enabled"] = enabled
+    background = data.get("background")
+    if isinstance(background, str) and background:
+        cfg["background"] = background
+    video_fps_value = _positive_number(data.get("video_fps"))
+    if video_fps_value is not None:
+        cfg["video_fps"] = video_fps_value
+    opacity = _percent(data.get("area_opacity"))
+    if opacity is not None:
+        cfg["area_opacity"] = opacity
+    fill = _bool_value(data.get("fill_enabled"))
+    if fill is not None:
+        cfg["fill_enabled"] = fill
+    border = _bool_value(data.get("border_enabled"))
+    if border is not None:
+        cfg["border_enabled"] = border
+    border_color = data.get("border_color")
+    if isinstance(border_color, str) and border_color:
+        cfg["border_color"] = border_color
+    border_width = _positive_int(data.get("border_width"))
+    if border_width is not None:
+        cfg["border_width"] = border_width
+    border_opacity = _percent(data.get("border_opacity"))
+    if border_opacity is not None:
+        cfg["border_opacity"] = border_opacity
+    cfg["areas"] = _area_overrides(data)
     return cfg
 
 
@@ -149,3 +243,103 @@ def animation_enabled(cfg: dict) -> bool:
     if isinstance(value, bool):
         return value
     return DEFAULT_ANIMATION_ENABLED
+
+
+def background(cfg: dict):
+    """設定から背景の指定（文字列）を取り出す。無ければ None。"""
+    value = cfg.get("background")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def background_video(cfg: dict):
+    """背景の指定が動画ファイルならそのパス、そうでなければ None。
+
+    background に .mp4 等の動画の拡張子を持つファイルが指定されて
+    いるときだけ動画の背景として扱う。画像ファイルは None
+    （描画側の担当）。
+    """
+    value = background(cfg)
+    if value is not None and value.lower().endswith(VIDEO_EXTENSIONS):
+        return value
+    return None
+
+
+def video_fps(cfg: dict) -> float:
+    """設定から動画の取り出し間隔（1 秒あたりの枚数）を取り出す。"""
+    value = _positive_number(cfg.get("video_fps"))
+    if value is None:
+        return float(DEFAULT_VIDEO_FPS)
+    return value
+
+
+def background_path(cfg: dict) -> Path | None:
+    """設定から背景画像のパスを取り出す（無ければ None）。"""
+    background = cfg.get("background")
+    if isinstance(background, str) and background:
+        return Path(background)
+    return None
+
+
+def area_opacity(cfg: dict) -> int:
+    """設定からエリアの塗りの不透明度（0〜100）を取り出す。"""
+    value = _percent(cfg.get("area_opacity"))
+    if value is None:
+        return DEFAULT_AREA_OPACITY
+    return value
+
+
+def fill_enabled(cfg: dict) -> bool:
+    """設定からエリアの塗りのオンオフを取り出す（既定オン）。"""
+    value = _bool_value(cfg.get("fill_enabled"))
+    return True if value is None else value
+
+
+def border_enabled(cfg: dict) -> bool:
+    """設定から枠のオンオフを取り出す（既定オン）。"""
+    value = _bool_value(cfg.get("border_enabled"))
+    return True if value is None else value
+
+
+def border_color(cfg: dict) -> str | None:
+    """設定から枠の色を取り出す（無ければ None = エリアの色を使う）。"""
+    color = cfg.get("border_color")
+    if isinstance(color, str) and color:
+        return color
+    return None
+
+
+def border_width(cfg: dict) -> int:
+    """設定から枠の太さを取り出す。"""
+    value = _positive_int(cfg.get("border_width"))
+    if value is None:
+        return DEFAULT_BORDER_WIDTH
+    return value
+
+
+def border_opacity(cfg: dict) -> int:
+    """設定から枠の不透明度（0〜100）を取り出す。"""
+    value = _percent(cfg.get("border_opacity"))
+    if value is None:
+        return DEFAULT_BORDER_OPACITY
+    return value
+
+
+def area_overrides(cfg: dict) -> dict:
+    """設定からエリアごとの上書き（エリア名 -> 上書き dict）を取り出す。"""
+    areas = cfg.get("areas")
+    if isinstance(areas, dict):
+        return {str(name): dict(spec) for name, spec in areas.items()
+                if isinstance(spec, dict)}
+    return {}
+
+
+def area_enabled(cfg: dict, name: str) -> bool:
+    """エリアが有効かどうか。上書きで enabled=false のときだけ無効。"""
+    spec = area_overrides(cfg).get(str(name))
+    if isinstance(spec, dict):
+        enabled = _bool_value(spec.get("enabled"))
+        if enabled is not None:
+            return enabled
+    return True

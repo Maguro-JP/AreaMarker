@@ -21,7 +21,26 @@ the grouping code produces:
 * a group (or its area) may carry a ``rect`` — an ``(x0, y0, x1, y1)``
   tuple in image coordinates, as produced by
   :mod:`areamarker.positions`.  Groups with a rect are drawn at that
-  position; groups without one are laid out in the grid as before.
+  position; groups without one are laid out in the grid as before;
+* a group (or its area) may carry ``enabled``; groups with
+  ``enabled`` set to a false value are not drawn.
+
+Style options understood by :func:`render_wallpaper`'s ``config``
+(on top of :data:`DEFAULT_CONFIG`):
+
+* ``background_image``: path or PIL image laid under the panels
+  (cover-fitted).  A ``background`` value that is a path to an
+  existing image file is treated the same way.
+* ``area_opacity``: fill opacity as a percent (0-100); ``None``
+  keeps the legacy ``fill_alpha``.
+* ``fill_enabled`` / ``border_enabled``: switch the panel fill and
+  the panel border on or off independently.
+* ``border_color``: one colour for every border; ``None`` uses each
+  area's own colour.
+* ``border_width``: border thickness; ``None`` keeps
+  ``outline_width``.
+* ``border_opacity``: border opacity as a percent (0-100); ``None``
+  keeps the legacy ``outline_alpha``.
 """
 
 from __future__ import annotations
@@ -55,6 +74,13 @@ DEFAULT_CONFIG = {
     "fill_alpha": 56,             # translucency of the panel fill
     "outline_alpha": 200,         # translucency of the panel outline
     "outline_width": 3,
+    "background_image": None,     # image laid under the panels
+    "area_opacity": None,         # fill opacity percent (None -> fill_alpha)
+    "fill_enabled": True,         # draw the panel fill
+    "border_enabled": True,       # draw the panel border
+    "border_color": None,         # one border colour (None -> area colour)
+    "border_width": None,         # border thickness (None -> outline_width)
+    "border_opacity": None,       # border opacity percent (None -> outline_alpha)
     "max_items": 12,              # item names drawn per area
     "title_size": None,           # None -> derived from height
     "item_size": None,            # None -> derived from height
@@ -200,11 +226,56 @@ def _item_name(item):
     return str(name) if name is not None else str(item)
 
 
+def _percent_alpha(value, fallback):
+    """Convert an opacity percent (0-100) to a 0-255 alpha value."""
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    pct = min(100.0, max(0.0, pct))
+    return int(round(255 * pct / 100.0))
+
+
+def _load_background_image(cfg, width, height):
+    """Return the background image cover-fitted to (width, height).
+
+    The source is ``background_image`` (a path or a PIL image), or a
+    ``background`` value that points at an existing image file.
+    Returns ``None`` when there is no usable background image.
+    """
+    source = cfg.get("background_image")
+    if source is None:
+        candidate = cfg.get("background")
+        if isinstance(candidate, (str, os.PathLike)) \
+                and os.path.isfile(candidate):
+            source = candidate
+    if source is None:
+        return None
+    try:
+        if isinstance(source, Image.Image):
+            img = source.convert("RGB")
+        else:
+            with Image.open(source) as opened:
+                img = opened.convert("RGB")
+    except (OSError, IOError, ValueError):
+        return None
+    if img.size == (width, height):
+        return img
+    scale = max(width / img.width, height / img.height)
+    size = (max(1, round(img.width * scale)),
+            max(1, round(img.height * scale)))
+    img = img.resize(size, Image.LANCZOS)
+    x = (img.width - width) // 2
+    y = (img.height - height) // 2
+    return img.crop((x, y, x + width, y + height))
+
+
 def _normalise_group(group, index):
-    """Return ``(name, (r, g, b), [item names], rect)`` for one group.
+    """Return ``(name, (r, g, b), [item names], rect, enabled)``.
 
     ``rect`` is the group's ``(x0, y0, x1, y1)`` position when the
-    group (or its area) carries one, else ``None``.
+    group (or its area) carries one, else ``None``.  ``enabled`` is
+    False when the group (or its area) carries a false ``enabled``.
     """
     if isinstance(group, (tuple, list)) and len(group) == 2 \
             and not isinstance(group, str):
@@ -225,7 +296,11 @@ def _normalise_group(group, index):
     rect = _parse_rect(_get(group, "rect", "bounds", "bbox"))
     if rect is None and not isinstance(area, str):
         rect = _parse_rect(_get(area, "rect", "bounds", "bbox"))
-    return str(name), _parse_color(color, fallback), names, rect
+    enabled = _get(group, "enabled")
+    if enabled is None and not isinstance(area, str):
+        enabled = _get(area, "enabled")
+    enabled = True if enabled is None else bool(enabled)
+    return str(name), _parse_color(color, fallback), names, rect, enabled
 
 
 def _fit_text(draw, text, font, max_width):
@@ -251,6 +326,10 @@ def render_wallpaper(groups, width, height, config=None):
     :param width: image width in pixels.
     :param height: image height in pixels.
     :param config: optional mapping overriding :data:`DEFAULT_CONFIG`.
+        See the module docstring for the style options
+        (``background_image``, ``area_opacity``, ``fill_enabled``,
+        ``border_enabled``, ``border_color``, ``border_width``,
+        ``border_opacity``).
     :returns: a :class:`PIL.Image.Image` in RGB mode.
     """
     cfg = dict(DEFAULT_CONFIG)
@@ -261,12 +340,14 @@ def render_wallpaper(groups, width, height, config=None):
 
     normalised = []
     for index, group in enumerate(groups or ()):
-        name, color, items, rect = _normalise_group(group, index)
-        if items:
+        name, color, items, rect, enabled = _normalise_group(group, index)
+        if items and enabled:
             normalised.append((name, color, items, rect))
 
     background = _parse_color(cfg["background"], (24, 26, 32))
-    image = Image.new("RGB", (width, height), background)
+    image = _load_background_image(cfg, width, height)
+    if image is None:
+        image = Image.new("RGB", (width, height), background)
     draw = ImageDraw.Draw(image)
 
     title_size = cfg["title_size"] or max(20, height // 34)
@@ -291,6 +372,21 @@ def render_wallpaper(groups, width, height, config=None):
         cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
         cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
 
+    fill_alpha = int(cfg["fill_alpha"])
+    if cfg.get("area_opacity") is not None:
+        fill_alpha = _percent_alpha(cfg["area_opacity"], fill_alpha)
+    outline_alpha = int(cfg["outline_alpha"])
+    if cfg.get("border_opacity") is not None:
+        outline_alpha = _percent_alpha(cfg["border_opacity"],
+                                       outline_alpha)
+    if cfg.get("border_width") is not None:
+        outline_width = int(cfg["border_width"])
+    else:
+        outline_width = int(cfg["outline_width"])
+    border_rgb = None
+    if cfg.get("border_color") is not None:
+        border_rgb = _parse_color(cfg["border_color"], None)
+
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     panels = []
@@ -304,12 +400,20 @@ def render_wallpaper(groups, width, height, config=None):
             x0 = margin + col * (cell_w + gap)
             y0 = margin + row * (cell_h + gap)
             x1, y1 = x0 + cell_w, y0 + cell_h
-        odraw.rounded_rectangle(
-            [x0, y0, x1, y1], radius=int(cfg["radius"]),
-            fill=color + (int(cfg["fill_alpha"]),),
-            outline=color + (int(cfg["outline_alpha"]),),
-            width=int(cfg["outline_width"]),
-        )
+        fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
+        outline = None
+        if cfg["border_enabled"]:
+            outline_rgb = border_rgb if border_rgb is not None else color
+            outline = outline_rgb + (outline_alpha,)
+        if fill is not None or outline is not None:
+            # Pillow draws a white frame even for fill=None/outline=None,
+            # so skip the call entirely when both are off.
+            odraw.rounded_rectangle(
+                [x0, y0, x1, y1], radius=int(cfg["radius"]),
+                fill=fill,
+                outline=outline,
+                width=outline_width if outline is not None else 1,
+            )
         panels.append((x0, y0, x1, y1, name, items))
     image = Image.alpha_composite(image.convert("RGBA"), overlay) \
         .convert("RGB")
