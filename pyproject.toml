@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "areamarker"
-version = "0.2.0"
+version = "0.3.0"
 description = "Desktop wallpaper that divides your desktop into labeled areas, so icons, shortcuts, folders and widgets are easy to organize and recognize at a glance."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,3 +18,6 @@ areamarker = "areamarker.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["areamarker*"]
+
+[tool.setuptools.package-data]
+areamarker = ["assets/*.ico", "assets/*.png"]

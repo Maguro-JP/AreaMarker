@@ -1,0 +1,283 @@
+"""Windows のタスクトレイ常駐。
+
+ctypes で Shell_NotifyIcon を使い、トレイにアイコンと右クリック
+メニューを出す。メニューの定義（項目・ラベル・動作の対応）は
+build_menu / dispatch という純粋な関数に分けてあり、トレイを
+開かなくても試験できる。
+
+Windows 以外では例外を出さず、返り値で「対応していない」ことを
+知らせる（apply.py と同じ流儀）。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from dataclasses import dataclass
+
+# メニューのコマンド ID
+MENU_REBUILD = 1001
+MENU_OPEN_SETTINGS = 1002
+MENU_TOGGLE_WATCH = 1003
+MENU_QUIT = 1004
+
+# 動作の名前（handlers のキーと一致させる）。
+ACTION_REBUILD = "rebuild"
+ACTION_OPEN_SETTINGS = "open_settings"
+ACTION_TOGGLE_WATCH = "toggle_watch"
+ACTION_QUIT = "quit"
+
+
+@dataclass(frozen=True)
+class MenuItem:
+    """メニュー項目 1 つ。action は handlers のキー。"""
+
+    command_id: int
+    label: str
+    action: str
+
+
+@dataclass
+class TrayResult:
+    """トレイ常駐の結果。ok が False のとき message に理由が入る。"""
+
+    ok: bool
+    message: str
+
+
+def build_menu(watching: bool) -> tuple[MenuItem, ...]:
+    """現在の状態に応じたメニュー項目の一覧を返す。
+
+    監視中かどうかで「監視を開始／停止」のラベルが切り替わる。
+    """
+    return (
+        MenuItem(MENU_REBUILD, "今すぐ作り直す", ACTION_REBUILD),
+        MenuItem(MENU_OPEN_SETTINGS, "設定を開く", ACTION_OPEN_SETTINGS),
+        MenuItem(
+            MENU_TOGGLE_WATCH,
+            "監視を停止" if watching else "監視を開始",
+            ACTION_TOGGLE_WATCH,
+        ),
+        MenuItem(MENU_QUIT, "終了", ACTION_QUIT),
+    )
+
+
+def dispatch(command_id: int, handlers, watching: bool = False) -> str | None:
+    """コマンド ID に対応する動作を呼び、動作の名前を返す。
+
+    handlers は動作の名前 -> 引数なし呼び出し可能オブジェクトの辞書。
+    未知の ID や、handlers に無い動作では何も呼ばず、未知の ID では
+    None を、handlers に無い既知の ID では動作の名前だけを返す。
+    """
+    for item in build_menu(watching):
+        if item.command_id == command_id:
+            handler = (handlers or {}).get(item.action)
+            if handler is not None:
+                handler()
+            return item.action
+    return None
+
+
+def icon_path() -> str:
+    """同梱アイコン (icon.ico) の絶対パスを返す。"""
+    return os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico"
+    )
+
+
+def _is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+# --- Windows 実装（ctypes） -------------------------------------------
+
+# Win32 の定数
+_WM_DESTROY = 0x0002
+_WM_RBUTTONUP = 0x0205
+_WM_APP = 0x8000
+_CALLBACK_MESSAGE = _WM_APP + 1
+_NIM_ADD = 0x00000000
+_NIM_DELETE = 0x00000002
+_NIF_MESSAGE = 0x00000001
+_NIF_ICON = 0x00000002
+_NIF_TIP = 0x00000004
+_MF_STRING = 0x00000000
+_TPM_RIGHTBUTTON = 0x0002
+_TPM_RETURNCMD = 0x0100
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_LR_DEFAULTSIZE = 0x0040
+_IDI_APPLICATION = 32512
+_TRAY_UID = 1
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("hWnd", ctypes.c_void_p),
+        ("uID", ctypes.c_uint),
+        ("uFlags", ctypes.c_uint),
+        ("uCallbackMessage", ctypes.c_uint),
+        ("hIcon", ctypes.c_void_p),
+        ("szTip", ctypes.c_wchar * 128),
+        ("dwState", ctypes.c_uint),
+        ("dwStateMask", ctypes.c_uint),
+        ("szInfo", ctypes.c_wchar * 256),
+        ("uVersion", ctypes.c_uint),
+        ("szInfoTitle", ctypes.c_wchar * 64),
+        ("dwInfoFlags", ctypes.c_uint),
+        ("guidItem", ctypes.c_byte * 16),
+        ("hBalloonIcon", ctypes.c_void_p),
+    ]
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", ctypes.c_uint),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", ctypes.c_void_p),
+        ("hIcon", ctypes.c_void_p),
+        ("hCursor", ctypes.c_void_p),
+        ("hbrBackground", ctypes.c_void_p),
+        ("lpszMenuName", ctypes.c_wchar_p),
+        ("lpszClassName", ctypes.c_wchar_p),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("message", ctypes.c_uint),
+        ("wParam", ctypes.c_size_t),
+        ("lParam", ctypes.c_ssize_t),
+        ("time", ctypes.c_uint),
+        ("pt", _POINT),
+    ]
+
+
+def _load_icon() -> int:
+    """同梱アイコンを読み込む。失敗したら標準アイコンに落とす。"""
+    user32 = ctypes.windll.user32
+    path = icon_path()
+    if os.path.isfile(path):
+        handle = user32.LoadImageW(
+            None, path, _IMAGE_ICON, 0, 0, _LR_LOADFROMFILE | _LR_DEFAULTSIZE
+        )
+        if handle:
+            return handle
+    return user32.LoadIconW(None, ctypes.cast(_IDI_APPLICATION, ctypes.c_wchar_p))
+
+
+def run_tray(handlers=None) -> TrayResult:
+    """タスクトレイに常駐し、終了が選ばれるまでメッセージループを回す。
+
+    handlers は動作の名前 -> 引数なし呼び出し可能オブジェクトの辞書。
+    「終了」では handlers の quit を呼んだ上でループを抜ける。
+    「監視の開始／停止」では内部の監視状態を反転させ、次回の
+    メニューのラベルに反映する。
+    Windows 以外では例外にせず TrayResult(ok=False) で知らせる。
+    """
+    if not _is_windows():
+        return TrayResult(
+            False, f"この OS ({sys.platform}) ではタスクトレイに対応していません"
+        )
+
+    handlers = dict(handlers or {})
+    user32 = ctypes.windll.user32
+    shell32 = ctypes.windll.shell32
+    kernel32 = ctypes.windll.kernel32
+
+    state = {"watching": False, "hwnd": None}
+
+    def show_menu(hwnd) -> None:
+        point = _POINT()
+        user32.GetCursorPos(ctypes.byref(point))
+        menu = user32.CreatePopupMenu()
+        try:
+            for item in build_menu(state["watching"]):
+                user32.AppendMenuW(menu, _MF_STRING, item.command_id, item.label)
+            user32.SetForegroundWindow(hwnd)
+            command = user32.TrackPopupMenu(
+                menu, _TPM_RIGHTBUTTON | _TPM_RETURNCMD, point.x, point.y, 0, hwnd, None
+            )
+        finally:
+            user32.DestroyMenu(menu)
+        if not command:
+            return
+        action = dispatch(int(command), handlers, state["watching"])
+        if action == ACTION_TOGGLE_WATCH:
+            state["watching"] = not state["watching"]
+        elif action == ACTION_QUIT:
+            user32.PostMessageW(hwnd, _WM_DESTROY, 0, 0)
+
+    wndproc_type = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    )
+
+    def _wndproc(hwnd, message, wparam, lparam):
+        if message == _CALLBACK_MESSAGE:
+            if lparam == _WM_RBUTTONUP:
+                show_menu(hwnd)
+            return 0
+        if message == _WM_DESTROY:
+            user32.PostQuitMessage(0)
+            return 0
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    wndproc = wndproc_type(_wndproc)
+
+    class_name = "AreaMarkerTrayWindow"
+    hinstance = kernel32.GetModuleHandleW(None)
+    wndclass = _WNDCLASSW()
+    wndclass.lpfnWndProc = ctypes.cast(wndproc, ctypes.c_void_p)
+    wndclass.hInstance = hinstance
+    wndclass.lpszClassName = class_name
+    if not user32.RegisterClassW(ctypes.byref(wndclass)):
+        code = ctypes.get_last_error()
+        if code != 1410:  # ERROR_CLASS_ALREADY_EXISTS
+            return TrayResult(False, f"ウィンドウクラスの登録に失敗しました (エラー {code})")
+
+    hwnd = user32.CreateWindowExW(
+        0, class_name, "AreaMarker", 0, 0, 0, 0, 0, None, None, hinstance, None
+    )
+    if not hwnd:
+        code = ctypes.get_last_error()
+        return TrayResult(False, f"トレイ用ウィンドウの作成に失敗しました (エラー {code})")
+    state["hwnd"] = hwnd
+
+    hicon = _load_icon()
+    data = _NOTIFYICONDATAW()
+    data.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+    data.hWnd = hwnd
+    data.uID = _TRAY_UID
+    data.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+    data.uCallbackMessage = _CALLBACK_MESSAGE
+    data.hIcon = hicon
+    data.szTip = "AreaMarker"
+    if not shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(data)):
+        user32.DestroyWindow(hwnd)
+        return TrayResult(False, "トレイアイコンの登録に失敗しました")
+
+    try:
+        message = _MSG()
+        while True:
+            result = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+            if result <= 0:  # 0: WM_QUIT / -1: エラー
+                break
+            user32.TranslateMessage(ctypes.byref(message))
+            user32.DispatchMessageW(ctypes.byref(message))
+    finally:
+        shell32.Shell_NotifyIconW(_NIM_DELETE, ctypes.byref(data))
+        user32.DestroyWindow(hwnd)
+    return TrayResult(True, "タスクトレイを終了しました")

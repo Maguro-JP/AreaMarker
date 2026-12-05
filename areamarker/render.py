@@ -17,7 +17,11 @@ the grouping code produces:
 * a colour may be a ``"#rrggbb"`` string, an ``(r, g, b)`` tuple/list,
   or a CSS colour name;
 * an item may be a string, a mapping with a ``name`` key, or an object
-  with a ``name`` attribute.
+  with a ``name`` attribute;
+* a group (or its area) may carry a ``rect`` — an ``(x0, y0, x1, y1)``
+  tuple in image coordinates, as produced by
+  :mod:`areamarker.positions`.  Groups with a rect are drawn at that
+  position; groups without one are laid out in the grid as before.
 """
 
 from __future__ import annotations
@@ -163,6 +167,32 @@ def _parse_color(value, fallback):
     return fallback
 
 
+def _parse_rect(value):
+    """Normalise a rect spec to an ``(x0, y0, x1, y1)`` int tuple."""
+    if value is None:
+        return None
+    try:
+        parts = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+    if len(parts) != 4:
+        return None
+    x0, y0, x1, y1 = (int(round(v)) for v in parts)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _clamp_rect(rect, width, height):
+    """Clamp ``rect`` so it lies inside a ``width`` x ``height`` image."""
+    x0, y0, x1, y1 = rect
+    x0 = max(0, min(x0, width - 1))
+    y0 = max(0, min(y0, height - 1))
+    x1 = max(x0 + 1, min(x1, width))
+    y1 = max(y0 + 1, min(y1, height))
+    return x0, y0, x1, y1
+
+
 def _item_name(item):
     if isinstance(item, str):
         return item
@@ -171,7 +201,11 @@ def _item_name(item):
 
 
 def _normalise_group(group, index):
-    """Return ``(name, (r, g, b), [item names])`` for one group."""
+    """Return ``(name, (r, g, b), [item names], rect)`` for one group.
+
+    ``rect`` is the group's ``(x0, y0, x1, y1)`` position when the
+    group (or its area) carries one, else ``None``.
+    """
     if isinstance(group, (tuple, list)) and len(group) == 2 \
             and not isinstance(group, str):
         area, items = group
@@ -188,7 +222,10 @@ def _normalise_group(group, index):
         color = _get(area, "color", "colour", "rgb")
     fallback = PALETTE[index % len(PALETTE)]
     names = [_item_name(it) for it in (items or ())]
-    return str(name), _parse_color(color, fallback), names
+    rect = _parse_rect(_get(group, "rect", "bounds", "bbox"))
+    if rect is None and not isinstance(area, str):
+        rect = _parse_rect(_get(area, "rect", "bounds", "bbox"))
+    return str(name), _parse_color(color, fallback), names, rect
 
 
 def _fit_text(draw, text, font, max_width):
@@ -224,9 +261,9 @@ def render_wallpaper(groups, width, height, config=None):
 
     normalised = []
     for index, group in enumerate(groups or ()):
-        name, color, items = _normalise_group(group, index)
+        name, color, items, rect = _normalise_group(group, index)
         if items:
-            normalised.append((name, color, items))
+            normalised.append((name, color, items, rect))
 
     background = _parse_color(cfg["background"], (24, 26, 32))
     image = Image.new("RGB", (width, height), background)
@@ -240,22 +277,33 @@ def render_wallpaper(groups, width, height, config=None):
                             title_size, item_size)
         return image
 
-    count = len(normalised)
     margin = int(cfg["margin"])
     gap = int(cfg["gap"])
-    cols = max(1, math.ceil(math.sqrt(count * width / max(1, height))))
-    rows = math.ceil(count / cols)
-    cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
-    cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
+    # Groups with a rect are drawn at their own position; only the
+    # remaining groups share the grid.
+    grid_total = sum(1 for entry in normalised if entry[3] is None)
+    cols = rows = 0
+    cell_w = cell_h = 0.0
+    if grid_total:
+        cols = max(1, math.ceil(
+            math.sqrt(grid_total * width / max(1, height))))
+        rows = math.ceil(grid_total / cols)
+        cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
+        cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     panels = []
-    for i, (name, color, items) in enumerate(normalised):
-        col, row = i % cols, i // cols
-        x0 = margin + col * (cell_w + gap)
-        y0 = margin + row * (cell_h + gap)
-        x1, y1 = x0 + cell_w, y0 + cell_h
+    grid_i = 0
+    for name, color, items, rect in normalised:
+        if rect is not None:
+            x0, y0, x1, y1 = _clamp_rect(rect, width, height)
+        else:
+            col, row = grid_i % cols, grid_i // cols
+            grid_i += 1
+            x0 = margin + col * (cell_w + gap)
+            y0 = margin + row * (cell_h + gap)
+            x1, y1 = x0 + cell_w, y0 + cell_h
         odraw.rounded_rectangle(
             [x0, y0, x1, y1], radius=int(cfg["radius"]),
             fill=color + (int(cfg["fill_alpha"]),),

@@ -273,5 +273,172 @@ class WatchCommandTest(unittest.TestCase):
         self.assertEqual(len(self.animated_calls), 1)
 
 
+class PositionedBuildTest(PipelineTest):
+    """自由配置: アイコンの位置が読める場合は位置に合わせたエリアを、
+    読めない場合は種類別のエリアに落ちることを確かめる。"""
+
+    def test_positioned_groups_are_used_when_positions_readable(self):
+        from areamarker import positions as positions_mod
+
+        fake_positions = [
+            {"name": "a.txt", "x": 0, "y": 0},
+            {"name": "b.lnk", "x": 40, "y": 0},
+        ]
+        with mock.patch.object(
+            positions_mod, "read_icon_positions", return_value=fake_positions
+        ):
+            result = cli.build_wallpaper(self.config)
+        self.assertEqual(str(result), self.out)
+        # 種類別の振り分け (group) は通らず、render に矩形つきで渡る
+        self.assertNotIn("group", self.calls)
+        kind, groups, width, height = self.calls[-1]
+        self.assertEqual(kind, "render")
+        rect_groups = [g for g in groups if g.get("rect")]
+        self.assertEqual(len(rect_groups), 1)
+        self.assertEqual(
+            sorted(rect_groups[0]["items"]), ["a.txt", "b.lnk"]
+        )
+
+    def test_falls_back_to_kind_groups_when_positions_unreadable(self):
+        from areamarker import positions as positions_mod
+
+        with mock.patch.object(
+            positions_mod, "read_icon_positions", return_value=None
+        ):
+            result = cli.build_wallpaper(self.config)
+        self.assertEqual(str(result), self.out)
+        self.assertIn("group", self.calls)
+
+
+class SettingsCommandTest(unittest.TestCase):
+    """settings コマンドが設定画面を開くことを確かめる。"""
+
+    def test_settings_command_opens_settings(self):
+        from areamarker import settings as settings_mod
+
+        seen = {}
+        with mock.patch.object(
+            settings_mod,
+            "open_settings",
+            lambda path=None: seen.setdefault("path", path),
+        ):
+            code = cli.main(["settings"])
+        self.assertEqual(code, 0)
+        self.assertIn("path", seen)
+
+    def test_settings_command_passes_config_path(self):
+        from areamarker import settings as settings_mod
+
+        seen = {}
+        with mock.patch.object(
+            settings_mod,
+            "open_settings",
+            lambda path=None: seen.setdefault("path", path),
+        ):
+            code = cli.main(["--config", "my.json", "settings"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["path"], "my.json")
+
+    def test_settings_failure_gives_exit_1(self):
+        from areamarker import settings as settings_mod
+
+        def broken(path=None):
+            raise RuntimeError("表示環境がありません")
+
+        with mock.patch.object(settings_mod, "open_settings", broken):
+            code = cli.main(["settings"])
+        self.assertEqual(code, 1)
+
+
+class TrayCommandTest(unittest.TestCase):
+    """tray コマンドがトレイに handlers を渡して常駐することを確かめる。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.out = os.path.join(self.tmpdir.name, "wall.png")
+        self.config = {
+            "width": 800,
+            "height": 600,
+            "output": self.out,
+            "colors": {},
+            "watch_interval": 0.25,
+            "animation_frames": 7,
+        }
+
+    def run_tray_with(self, result):
+        from areamarker import tray as tray_mod
+
+        captured = {}
+
+        def fake_run_tray(handlers=None):
+            captured["handlers"] = handlers
+            return result
+
+        with mock.patch.object(cli, "load_config", return_value=self.config), \
+            mock.patch.object(tray_mod, "run_tray", fake_run_tray):
+            code = cli.main(["tray"])
+        return code, captured["handlers"]
+
+    def test_tray_command_passes_all_handlers(self):
+        from areamarker.tray import TrayResult
+
+        code, handlers = self.run_tray_with(TrayResult(True, "終了しました"))
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            set(handlers),
+            {"rebuild", "open_settings", "toggle_watch", "quit"},
+        )
+
+    def test_tray_unsupported_gives_exit_1(self):
+        from areamarker.tray import TrayResult
+
+        code, _handlers = self.run_tray_with(
+            TrayResult(False, "対応していません")
+        )
+        self.assertEqual(code, 1)
+
+    def test_rebuild_handler_builds_and_applies(self):
+        from areamarker.tray import TrayResult
+
+        _code, handlers = self.run_tray_with(TrayResult(True, "ok"))
+        built = []
+        applied = []
+        with mock.patch.object(
+            cli, "build_wallpaper", lambda cfg: built.append(cfg) or self.out
+        ), mock.patch.object(
+            cli,
+            "_animated_apply",
+            lambda path, cfg: applied.append((str(path), cfg)),
+        ):
+            handlers["rebuild"]()
+        self.assertEqual(len(built), 1)
+        self.assertEqual(applied[0][0], self.out)
+
+    def test_toggle_watch_starts_and_stops_loop_thread(self):
+        import threading as threading_mod
+
+        from areamarker import watch as watch_mod
+        from areamarker.tray import TrayResult
+
+        _code, handlers = self.run_tray_with(TrayResult(True, "ok"))
+        started = threading_mod.Event()
+        seen = {}
+
+        def fake_watch_loop(paths=None, on_change=None, interval=0.5,
+                            debounce=1.0, stop_event=None):
+            seen["interval"] = interval
+            started.set()
+            stop_event.wait(5)
+            return {}
+
+        with mock.patch.object(watch_mod, "watch_loop", fake_watch_loop):
+            handlers["toggle_watch"]()
+            self.assertTrue(started.wait(5))
+            self.assertEqual(seen["interval"], 0.25)
+            handlers["toggle_watch"]()
+            handlers["quit"]()
+
+
 if __name__ == "__main__":
     unittest.main()

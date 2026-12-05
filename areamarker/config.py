@@ -7,6 +7,7 @@
 - colors: エリア名 -> 色 ("#RRGGBB") の上書き
 - watch_interval: watch コマンドがデスクトップを見張る間隔（秒、正の数）
 - animation_frames: 壁紙が切り替わるときのフェードのフレーム数（2 以上の整数）
+- animation_enabled: フェードアニメーションを使うかどうか（真偽値、既定は有効）
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ CONFIG_FILENAME = "areamarker.json"
 DEFAULT_OUTPUT = "areamarker-wallpaper.png"
 DEFAULT_WATCH_INTERVAL = 1.0
 DEFAULT_ANIMATION_FRAMES = 12
+DEFAULT_ANIMATION_ENABLED = True
 
 
 def default_config() -> dict:
@@ -29,6 +31,7 @@ def default_config() -> dict:
         "colors": {},
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
+        "animation_enabled": DEFAULT_ANIMATION_ENABLED,
     }
 
 
@@ -92,6 +95,9 @@ def load_config(path=None) -> dict:
     frames = _positive_int(data.get("animation_frames"))
     if frames is not None and frames >= 2:
         cfg["animation_frames"] = frames
+    enabled = data.get("animation_enabled")
+    if isinstance(enabled, bool):
+        cfg["animation_enabled"] = enabled
     return cfg
 
 
@@ -132,3 +138,14 @@ def animation_frames(cfg: dict) -> int:
     if value is None or value < 2:
         return DEFAULT_ANIMATION_FRAMES
     return value
+
+
+def animation_enabled(cfg: dict) -> bool:
+    """設定からフェードアニメーションの有効／無効を取り出す。
+
+    真偽値で無い値や未設定の場合は既定（有効）に倒す。
+    """
+    value = cfg.get("animation_enabled")
+    if isinstance(value, bool):
+        return value
+    return DEFAULT_ANIMATION_ENABLED

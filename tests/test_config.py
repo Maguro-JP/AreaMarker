@@ -103,6 +103,22 @@ class WatchSettingsTest(unittest.TestCase):
         self.assertEqual(cfg["watch_interval"], 1.0)
         self.assertEqual(cfg["animation_frames"], 12)
 
+    def test_animation_enabled_default_and_load(self):
+        self.assertTrue(config_mod.default_config()["animation_enabled"])
+        path = self.write_config({"animation_enabled": False})
+        self.assertFalse(config_mod.load_config(path)["animation_enabled"])
+
+    def test_animation_enabled_invalid_falls_back(self):
+        path = self.write_config({"animation_enabled": "yes"})
+        self.assertTrue(config_mod.load_config(path)["animation_enabled"])
+        self.assertTrue(config_mod.animation_enabled({}))
+        self.assertFalse(
+            config_mod.animation_enabled({"animation_enabled": False})
+        )
+        self.assertTrue(
+            config_mod.animation_enabled({"animation_enabled": 1})
+        )
+
     def test_watch_helpers(self):
         self.assertEqual(config_mod.watch_interval({}), 1.0)
         self.assertEqual(config_mod.watch_interval({"watch_interval": 3}), 3.0)
