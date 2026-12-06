@@ -22,8 +22,13 @@ Windows 以外・失敗時は例外にせず LiveResult(ok=False) で理由を�
 
 エリアの描画について: フレーム方式の落とし先では
 video.composite_frames で動画フレームの上にエリアを重ねる。
-mpv 方式では今のところ動画だけを再生し、エリアは重ねていない
-（残りは PROGRESS.md に明記）。
+mpv 方式では、動画の窓とは別の layered な窓を同じ WorkerW の子
+として動画の窓より手前に置き、video.render_overlay が作る
+エリアだけの透明画像を UpdateLayeredWindow で表示する。
+区切りは render_overlay の規則で決まるため、静止画の壁紙や
+フレーム方式と一致する。重ね表示の窓にはクリックを素通りさせる
+拡張スタイル（WS_EX_TRANSPARENT 等）を付け、どちらの窓も
+アイコン層の後ろにあるため、アイコンの操作は妨げない。
 """
 
 from __future__ import annotations
@@ -49,7 +54,12 @@ __all__ = [
     "choose_workerw",
     "choose_backend",
     "frame_index_at",
+    "needs_area_overlay",
+    "overlay_ex_style",
+    "build_overlay_image",
+    "layered_bitmap_bytes",
     "WM_SPAWN_WORKERW",
+    "OVERLAY_WINDOW_CLASS_NAME",
 ]
 
 #: Progman に WorkerW を作らせる未公開メッセージ
@@ -58,11 +68,16 @@ WM_SPAWN_WORKERW = 0x052C
 #: 描画ウィンドウのクラス名
 WINDOW_CLASS_NAME = "AreaMarkerLiveWallpaper"
 
+#: エリア重ね表示用の描画ウィンドウのクラス名
+OVERLAY_WINDOW_CLASS_NAME = "AreaMarkerLiveWallpaperOverlay"
+
 # Win32 の定数（Windows 経路でのみ使う）
 _WS_CHILD = 0x40000000
 _WS_VISIBLE = 0x10000000
 _WS_POPUP = 0x80000000
 _WS_EX_LAYERED = 0x00080000
+_WS_EX_TRANSPARENT = 0x00000020
+_WS_EX_NOACTIVATE = 0x08000000
 _WM_DESTROY = 0x0002
 _WM_PAINT = 0x000F
 _WM_TIMER = 0x0113
@@ -183,6 +198,65 @@ def frame_index_at(elapsed, interval, frame_count):
     if frame_count <= 0 or interval <= 0 or elapsed < 0:
         return 0
     return int(elapsed // interval) % frame_count
+
+
+def needs_area_overlay(backend):
+    """エリアの重ね表示の窓が要る再生手段かどうか（純粋関数）。
+
+    フレーム方式は取り出したフレームへ既にエリアを合成している
+    ため要らない。mpv 方式は mpv が動画だけを描くため、エリアは
+    別の窓で重ねる必要がある。
+    """
+    return backend == "mpv"
+
+
+def overlay_ex_style():
+    """エリア重ね表示の窓に付ける拡張スタイル（純粋関数）。
+
+    layered（ピクセル単位の透明度で動画の上に重ねる）、
+    transparent（クリックが素通りする）、noactivate（前面に出て
+    こない・フォーカスを奪わない）を組み合わせた値。
+    """
+    return _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_NOACTIVATE
+
+
+def build_overlay_image(groups, width, height, config=None):
+    """動画の上に重ねるエリアだけの RGBA 画像を作る（純粋関数）。
+
+    描画は video.render_overlay に任せるため、区切り（枠の位置と
+    名前）は静止画の壁紙やフレーム方式と一致する。エリアが無い
+    など、描く物が全て透明な場合は None を返す。
+    """
+    image = _video.render_overlay(groups, width, height, config)
+    if image.getchannel("A").getextrema()[1] == 0:
+        return None
+    return image
+
+
+def layered_bitmap_bytes(image):
+    """RGBA 画像を UpdateLayeredWindow 用のバイト列に変える（純粋関数）。
+
+    戻り値は (バイト列, 幅, 高さ)。DIB のピクセルは BGRA の順で、
+    AC_SRC_ALPHA で使うため色はアルファで事前に乗算
+    （premultiply）した値にする。行の並びは画像の上から下の順で、
+    渡す側が DIB の高さを負にして上向きとして扱う想定。
+    """
+    from PIL import Image, ImageChops
+
+    rgba = image.convert("RGBA")
+    red, green, blue, alpha = rgba.split()
+    # Image.merge のバンド順に青・緑・赤を入れ替えると、バイト列は
+    # BGRA の順になる（モード名は RGBA のまま目印として使う）。
+    bgra = Image.merge(
+        "RGBA",
+        (
+            ImageChops.multiply(blue, alpha),
+            ImageChops.multiply(green, alpha),
+            ImageChops.multiply(red, alpha),
+            alpha,
+        ),
+    )
+    return bgra.tobytes(), rgba.width, rgba.height
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +428,9 @@ class LiveWallpaper:
         self.workerw = None
         self.form = None
         self.hwnd = None
+        self.overlay_hwnd = None   # エリア重ね表示の窓（mpv 方式のみ）
+        self._overlay_image = None  # 重ね表示に出す RGBA 画像
+        self._overlay_wndproc_ref = None
         self._mpv_process = None
         self._frames = []          # フレーム方式の PIL Image 列
         self._plan = None          # video.FramePlan
@@ -403,16 +480,27 @@ class LiveWallpaper:
             played = self._start_mpv(mpv_path)
             if not played.ok:
                 return played
+            self._start_overlay()
         self._started_at = time.monotonic()
-        return LiveResult(
-            True,
-            f"動く壁紙を開始しました（形式: {form}、再生: {backend}）",
-        )
+        message = f"動く壁紙を開始しました（形式: {form}、再生: {backend}）"
+        if backend == "mpv":
+            if self.overlay_hwnd:
+                message += "。エリアの重ね表示つき"
+            else:
+                message += "。エリアの重ね表示なし"
+        return LiveResult(True, message)
 
     def stop(self) -> None:
         """再生を止め、描画ウィンドウを片付ける。"""
         self._stop_event.set()
         self._stop_mpv()
+        if self.overlay_hwnd and _is_windows():
+            import ctypes
+
+            user32 = _user32()
+            if user32.IsWindow(self.overlay_hwnd):
+                user32.DestroyWindow(self.overlay_hwnd)
+            self.overlay_hwnd = None
         if self.hwnd and _is_windows():
             import ctypes
 
@@ -542,6 +630,216 @@ class LiveWallpaper:
             return LiveResult(False, "WorkerW が既に消えています")
         return LiveResult(True, "")
 
+    # -- エリアの重ね表示の窓（mpv 方式、Windows 専用、実機未検証） --
+
+    def _start_overlay(self) -> None:
+        """mpv 方式で、エリアの重ね表示の窓を用意する。
+
+        重ねるエリアが無ければ窓は作らない。窓が作れなくても
+        動画の再生は続ける（重ね表示の有無は self.overlay_hwnd と
+        開始メッセージで分かる形にする）。
+        """
+        if not needs_area_overlay(self.backend):
+            return
+        user32 = _user32()
+        width = user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(1)
+        self._overlay_image = build_overlay_image(
+            self.groups, width, height, self.config
+        )
+        if self._overlay_image is None:
+            return
+        if self._create_overlay_window():
+            self._attach_overlay()
+
+    def _create_overlay_window(self) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = _user32()
+        kernel32 = ctypes.windll.kernel32
+        hinstance = kernel32.GetModuleHandleW(None)
+
+        wndproc = ctypes.WINFUNCTYPE(
+            wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM,
+        )
+        self._overlay_wndproc_ref = wndproc(self._overlay_window_proc)
+
+        class WNDCLASSEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", wndproc),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HCURSOR),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", wintypes.HICON),
+            ]
+
+        wcex = WNDCLASSEXW()
+        wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wcex.lpfnWndProc = self._overlay_wndproc_ref
+        wcex.hInstance = hinstance
+        wcex.lpszClassName = OVERLAY_WINDOW_CLASS_NAME
+        user32.RegisterClassExW(ctypes.byref(wcex))
+
+        hwnd = user32.CreateWindowExW(
+            overlay_ex_style(), OVERLAY_WINDOW_CLASS_NAME, None,
+            _WS_POPUP, 0, 0, 1, 1, None, None, hinstance, None,
+        )
+        if not hwnd:
+            return False
+        self.overlay_hwnd = hwnd
+        return True
+
+    def _attach_overlay(self) -> None:
+        """重ね表示の窓を WorkerW の子にし、動画の窓より手前に置く。"""
+        user32 = _user32()
+        _GWL_STYLE = -16
+        _HWND_TOP = 0
+        user32.SetParent(self.overlay_hwnd, self.workerw)
+        style = user32.GetWindowLongW(self.overlay_hwnd, _GWL_STYLE)
+        user32.SetWindowLongW(
+            self.overlay_hwnd, _GWL_STYLE,
+            (style & ~_WS_POPUP) | _WS_CHILD | _WS_VISIBLE,
+        )
+        width = user32.GetSystemMetrics(0)
+        height = user32.GetSystemMetrics(1)
+        # 同じ親の中での重なり順を一番手前にして、動画の窓より
+        # 上に描かれるようにする。
+        user32.SetWindowPos(
+            self.overlay_hwnd, _HWND_TOP, 0, 0, width, height,
+            _SWP_NOACTIVATE,
+        )
+        self._update_overlay()
+
+    def _ensure_overlay_attached(self) -> None:
+        """付け直しの際に、重ね表示の窓も新しい WorkerW へ付け直す。"""
+        if not needs_area_overlay(self.backend):
+            return
+        if self._overlay_image is None:
+            return
+        user32 = _user32()
+        if not self.overlay_hwnd or \
+                not user32.IsWindow(self.overlay_hwnd):
+            if not self._create_overlay_window():
+                return
+        self._attach_overlay()
+
+    def _overlay_window_proc(self, hwnd, msg, wparam, lparam):
+        import ctypes
+
+        user32 = _user32()
+        if msg in (_WM_PAINT, _WM_ERASEBKGND, _WM_DESTROY):
+            # 表示は UpdateLayeredWindow が担うので、ここでは
+            # 描き直さない。
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _update_overlay(self) -> None:
+        """重ね表示の窓へ、エリアの画像を layered 表示する。"""
+        import ctypes
+        from ctypes import wintypes
+
+        if not self.overlay_hwnd or self._overlay_image is None:
+            return
+        user32 = _user32()
+        gdi32 = ctypes.windll.gdi32
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC, ctypes.c_void_p,
+            wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+            wintypes.HANDLE, wintypes.DWORD,
+        ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        user32.UpdateLayeredWindow.restype = wintypes.BOOL
+        user32.UpdateLayeredWindow.argtypes = [
+            wintypes.HWND, wintypes.HDC,
+            ctypes.POINTER(wintypes.POINT),
+            ctypes.POINTER(wintypes.SIZE), wintypes.HDC,
+            ctypes.POINTER(wintypes.POINT), wintypes.COLORREF,
+            ctypes.c_void_p, wintypes.DWORD,
+        ]
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD),
+                ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        class BLENDFUNCTION(ctypes.Structure):
+            _fields_ = [
+                ("BlendOp", ctypes.c_ubyte),
+                ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte),
+                ("AlphaFormat", ctypes.c_ubyte),
+            ]
+
+        data, width, height = layered_bitmap_bytes(self._overlay_image)
+        screen_dc = user32.GetDC(None)
+        if not screen_dc:
+            return
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        if not mem_dc:
+            user32.ReleaseDC(None, screen_dc)
+            return
+        bitmap = None
+        old = None
+        try:
+            bmi = BITMAPINFOHEADER()
+            bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.biWidth = width
+            bmi.biHeight = -height  # 負で上向き（行は上から下の順）
+            bmi.biPlanes = 1
+            bmi.biBitCount = 32
+            bmi.biSizeImage = len(data)
+            bits = ctypes.c_void_p()
+            bitmap = gdi32.CreateDIBSection(
+                mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits),
+                None, 0,
+            )
+            if not bitmap or not bits:
+                return
+            ctypes.memmove(bits, data, len(data))
+            old = gdi32.SelectObject(mem_dc, bitmap)
+            src = wintypes.POINT(0, 0)
+            size = wintypes.SIZE(width, height)
+            blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER / ALPHA
+            user32.UpdateLayeredWindow(
+                self.overlay_hwnd, screen_dc, None, ctypes.byref(size),
+                mem_dc, ctypes.byref(src), 0, ctypes.addressof(blend),
+                0x00000002,  # ULW_ALPHA
+            )
+        finally:
+            if old:
+                gdi32.SelectObject(mem_dc, old)
+            if bitmap:
+                gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(mem_dc)
+            user32.ReleaseDC(None, screen_dc)
+
     def _ensure_attached(self) -> None:
         """WorkerW が消えていたら探し直して付け直す（ループ用）。"""
         user32 = _user32()
@@ -563,6 +861,7 @@ class LiveWallpaper:
         self._attach()
         if was_mpv and mpv_path:
             self._start_mpv(mpv_path)
+        self._ensure_overlay_attached()
         self._started_at = time.monotonic()
 
     def _window_proc(self, hwnd, msg, wparam, lparam):
