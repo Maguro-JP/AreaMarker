@@ -1,0 +1,134 @@
+# AreaMarker の Windows 用実行ファイルを作り、Release へ添付する。
+#
+# 起動のしかた:
+# - 手動: Actions 画面から tag 入力付きで実行 (workflow_dispatch)。
+#   既に公開済みの Release にも、ここから exe を後付けできる。
+# - v* タグを push したとき: そのタグの Release へ自動で添付する
+#   (Release が無ければ作る)。
+#
+# 成果物: AreaMarker-<tag>-windows.zip
+#   中身は PyInstaller の onedir 形式 (AreaMarker/AreaMarker.exe 一式)。
+#   GUI の実起動確認は Windows 実機でしかできないため、ここでは
+#   exe の --help が終了コード 0 で終わることまでをスモーク確認とする。
+
+name: Release (Windows exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "添付先の Release タグ (例: v0.6.0)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve target tag
+        id: tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Target tag: $tag"
+
+      - name: Check tag matches package version
+        shell: pwsh
+        run: |
+          $pkg = python -c "import areamarker; print(areamarker.__version__)"
+          $tag = "${{ steps.tag.outputs.tag }}"
+          if ($tag -ne "v$pkg") {
+            Write-Error "Tag '$tag' does not match package version '$pkg' (expected 'v$pkg')."
+            exit 1
+          }
+          Write-Host "Tag $tag matches package version $pkg."
+
+      - name: Install package and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Smoke check (import and CLI help)
+        run: |
+          python -c "import areamarker, areamarker.cli; print(areamarker.__version__)"
+          python -m areamarker --help
+
+      - name: Write PyInstaller launcher
+        shell: pwsh
+        run: |
+          Set-Content -Path launcher.py -Encoding utf8 -Value @'
+          from areamarker.cli import main
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          '@
+
+      - name: Build exe (PyInstaller, windowed, onedir)
+        shell: pwsh
+        run: |
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --windowed `
+            --name AreaMarker `
+            --icon areamarker/assets/icon.ico `
+            --add-data "areamarker/assets;areamarker/assets" `
+            launcher.py
+
+      - name: Smoke check built exe (--help exits 0)
+        shell: pwsh
+        run: |
+          $exe = "dist/AreaMarker/AreaMarker.exe"
+          if (-not (Test-Path $exe)) { throw "Built exe not found: $exe" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--help" -PassThru
+          if (-not $p.WaitForExit(60000)) {
+            $p.Kill()
+            throw "AreaMarker.exe --help did not exit within 60 seconds."
+          }
+          if ($p.ExitCode -ne 0) {
+            throw "AreaMarker.exe --help exited with code $($p.ExitCode)."
+          }
+          Write-Host "Built exe smoke check passed."
+
+      - name: Zip the build
+        id: zip
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.tag.outputs.tag }}"
+          $zip = "AreaMarker-$tag-windows.zip"
+          Compress-Archive -Path "dist/AreaMarker" -DestinationPath $zip
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          Write-Host "Created $zip"
+
+      - name: Attach zip to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Continue"
+          $tag = "${{ steps.tag.outputs.tag }}"
+          $zip = "${{ steps.zip.outputs.zip }}"
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
+          }
+          gh release upload $tag $zip --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed." }
+          Write-Host "Attached $zip to release $tag."
