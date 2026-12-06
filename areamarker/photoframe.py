@@ -9,7 +9,7 @@ fit）」を順に返す再生状態の機械までを用意する。
 設定は areamarker.json の photoframe 節で与える。
 
 - enabled: オンオフ
-- source_folder: 対象フォルダ（中の画像を全部使う）
+- source_folder: 対象フォルダ（サブフォルダの中を含む全画像を使う）
 - images: 特定の画像の並び（フォルダと併用可）
 - order: "sequential"（名前順）/ "random"（一周ごとに混ぜ直す）/
   "omakase"（おまかせ。順番も間隔も演出も自動で決める）
@@ -24,6 +24,7 @@ fit）」を順に返す再生状態の機械までを用意する。
 
 from __future__ import annotations
 
+import os
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -211,12 +212,34 @@ def _per_image_for(section: dict, path_str: str) -> dict:
     return {}
 
 
+def _folder_images(root: Path) -> list[Path]:
+    """root 以下（サブフォルダを含む）の画像を相対パス順に返す。
+
+    並びは root からの相対パスを小文字化した順で、直下だけの場合は
+    従来の名前順と一致する。隠しファイルと隠しフォルダの中身は
+    従来どおり除く。シンボリックリンクのフォルダはたどらない
+    （循環で終わらなくなるのを防ぐため。os.walk の既定の挙動）。
+    """
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in filenames:
+            if name.startswith("."):
+                continue
+            entry = Path(dirpath) / name
+            if _is_image_file(entry):
+                found.append(entry)
+    found.sort(key=lambda p: p.relative_to(root).as_posix().lower())
+    return found
+
+
 def collect_images(section: dict) -> list[str]:
     """対象画像を集める。
 
-    source_folder の直下の画像（名前順）と、images に列挙された
-    画像（列挙順）を合わせ、重複を取り除く。存在しない物と画像
-    でない物は除く。per_image で enabled=false の画像も除く。
+    source_folder 以下を再帰的に集めた画像（相対パス順。直下だけの
+    場合は従来の名前順と一致）と、images に列挙された画像
+    （列挙順）を合わせ、重複を取り除く。存在しない物と画像でない
+    物は除く。per_image で enabled=false の画像も除く。
     """
     section = normalize_photoframe(section)
     collected: list[str] = []
@@ -233,11 +256,8 @@ def collect_images(section: dict) -> list[str]:
     if folder:
         root = Path(folder).expanduser()
         if root.is_dir():
-            for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-                if entry.name.startswith("."):
-                    continue
-                if _is_image_file(entry):
-                    add(str(entry))
+            for entry in _folder_images(root):
+                add(str(entry))
     for listed in section.get("images") or []:
         path = Path(listed).expanduser()
         if _is_image_file(path):

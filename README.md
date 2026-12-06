@@ -184,13 +184,14 @@ areamarker tray
 ## アイコン
 
 タスクトレイ用のアイコン（`areamarker/assets/icon.ico` /
-`icon.png`）が同梱されています。「色分けされたエリアの格子」が
-モチーフで、`python tools/make_icon.py` で再生成できます。
+`icon.png`）が同梱されています。色のついたガラスのパネルが
+重なる形がモチーフで、`python tools/make_icon.py` で再生成できます。
 
 ## 今後
 
-単体のアプリとして、v0.6.0（2026-12-06）まで Release 済みです。
-Windows 用の実行ファイル（exe）の Release への添付は準備中です。
+単体のアプリとして、v0.6.0（2026-12-06）まで Release 済みで、
+v0.6.0 の Release には Windows 用の実行ファイル（exe）入りの
+zip が添付されています。このコードの版は 1.0.0 です。
 ゆくゆくは AIOS のデスクトップランチャーの拡張として組み込み、
 ランチャー側の配置情報と連動させる予定です。
 

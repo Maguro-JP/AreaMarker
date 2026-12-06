@@ -62,9 +62,11 @@ class CollectImagesTest(unittest.TestCase):
         _touch(sub, "inner.jpg")
 
     def test_folder_collects_images_sorted_by_name(self):
+        # サブフォルダの中も再帰的に集める（相対パス順。直下同士は
+        # 従来の名前順のまま）。
         section = {"source_folder": str(self.folder)}
         names = [Path(p).name for p in pf.collect_images(section)]
-        self.assertEqual(names, ["a.png", "b.jpg", "C.webp"])
+        self.assertEqual(names, ["a.png", "b.jpg", "C.webp", "inner.jpg"])
 
     def test_listed_images_keep_their_order_and_skip_bad_ones(self):
         extra = _touch(Path(self._tmp.name), "extra.gif")
@@ -83,7 +85,8 @@ class CollectImagesTest(unittest.TestCase):
             "images": [listed, str(extra)],
         }
         result = pf.collect_images(section)
-        self.assertEqual(len(result), 4)
+        # フォルダ側は再帰収集で 4 枚（直下 3 枚 + sub/inner.jpg）。
+        self.assertEqual(len(result), 5)
         self.assertEqual(result[-1], str(extra))
         self.assertEqual(result.count(listed), 1)
 
@@ -94,7 +97,7 @@ class CollectImagesTest(unittest.TestCase):
             "per_image": {target: {"enabled": False}},
         }
         names = [Path(p).name for p in pf.collect_images(section)]
-        self.assertEqual(names, ["a.png", "C.webp"])
+        self.assertEqual(names, ["a.png", "C.webp", "inner.jpg"])
 
     def test_missing_folder_collects_nothing(self):
         section = {"source_folder": str(Path(self._tmp.name) / "nope")}

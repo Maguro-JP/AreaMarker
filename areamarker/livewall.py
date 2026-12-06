@@ -20,6 +20,12 @@
 などの純粋な部分を分けて試験し、Win32 の呼び出しは薄く保つ。
 Windows 以外・失敗時は例外にせず LiveResult(ok=False) で理由を返す。
 
+マルチモニタについて: モニタは Monitor の列として列挙し
+（enumerate_monitors、Windows では EnumDisplayMonitors）、描画
+ウィンドウと重ね表示の窓は全モニタを覆う仮想画面全体に広げる。
+モニタが 1 台のときは仮想画面 = 主画面で、従来と同じ配置になる。
+列挙できない場合は GetSystemMetrics の主画面に倒れる。
+
 エリアの描画について: フレーム方式の落とし先では
 video.composite_frames で動画フレームの上にエリアを重ねる。
 mpv 方式では、動画の窓とは別の layered な窓を同じ WorkerW の子
@@ -39,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,6 +54,11 @@ from . import video as _video
 __all__ = [
     "LiveResult",
     "LiveWallpaper",
+    "Monitor",
+    "normalize_monitors",
+    "virtual_screen_rect",
+    "monitor_placements",
+    "enumerate_monitors",
     "start_live_wallpaper",
     "find_workerw",
     "message_variants",
@@ -99,6 +111,164 @@ class LiveResult:
 
 def _is_windows() -> bool:
     return sys.platform.startswith("win")
+
+
+# ---------------------------------------------------------------------------
+# モニタ情報（マルチモニタ対応）
+#
+# 従来は GetSystemMetrics(0/1) の主画面 1 台だけを対象にしていた。
+# ここではモニタを (x, y, width, height) の矩形の列として抽象化し、
+# 全モニタを覆う仮想画面の矩形で窓を広げる。モニタが 1 台だけの
+# ときは仮想画面 = そのモニタ = 従来の主画面の矩形になる。
+# 列挙そのもの（Windows の EnumDisplayMonitors）は薄い経路に閉じ、
+# 配置計算は純粋関数にしてモックで試験できる形にする。
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Monitor:
+    """モニタ 1 台の矩形。x, y は仮想画面座標（負にもなる）。"""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @property
+    def right(self) -> int:
+        return self.x + self.width
+
+    @property
+    def bottom(self) -> int:
+        return self.y + self.height
+
+
+def _coerce_monitor(entry):
+    """いろいろな形のモニタ情報を Monitor にそろえる。駄目なら None。
+
+    受け付ける形: Monitor、マッピング {"x"/"left", "y"/"top",
+    "width", "height"}、(x, y, width, height) の 4 つ組、x/y/width/
+    height（または left/top）属性を持つ物。
+    """
+    if entry is None:
+        return None
+    try:
+        if isinstance(entry, Monitor):
+            x, y = entry.x, entry.y
+            width, height = entry.width, entry.height
+        elif isinstance(entry, Mapping):
+            x = entry.get("x", entry.get("left"))
+            y = entry.get("y", entry.get("top"))
+            width, height = entry.get("width"), entry.get("height")
+        elif isinstance(entry, (tuple, list)) and len(entry) == 4:
+            x, y, width, height = entry
+        else:
+            x = getattr(entry, "x", getattr(entry, "left", None))
+            y = getattr(entry, "y", getattr(entry, "top", None))
+            width = getattr(entry, "width", None)
+            height = getattr(entry, "height", None)
+        x, y, width, height = int(x), int(y), int(width), int(height)
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return Monitor(x, y, width, height)
+
+
+def normalize_monitors(entries) -> list:
+    """モニタ情報の集まりを Monitor のリストにする（不正な物は除く）。"""
+    result = []
+    for entry in entries or ():
+        monitor = _coerce_monitor(entry)
+        if monitor is not None:
+            result.append(monitor)
+    return result
+
+
+def virtual_screen_rect(monitors):
+    """全モニタを覆う仮想画面の矩形 (x, y, width, height) を返す。
+
+    モニタが無ければ None。1 台ならそのモニタの矩形そのもの。
+    """
+    monitors = normalize_monitors(monitors)
+    if not monitors:
+        return None
+    x0 = min(m.x for m in monitors)
+    y0 = min(m.y for m in monitors)
+    x1 = max(m.right for m in monitors)
+    y1 = max(m.bottom for m in monitors)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def monitor_placements(monitors) -> list:
+    """モニタごとの配置 (x, y, width, height) の列を返す。
+
+    座標は仮想画面の原点を (0, 0) とした相対値で、WorkerW の子窓
+    の配置（親のクライアント原点 = 仮想画面の原点）にそのまま
+    使える形にする。
+    """
+    monitors = normalize_monitors(monitors)
+    if not monitors:
+        return []
+    x0 = min(m.x for m in monitors)
+    y0 = min(m.y for m in monitors)
+    return [(m.x - x0, m.y - y0, m.width, m.height) for m in monitors]
+
+
+def enumerate_monitors(lister=None) -> list:
+    """モニタの一覧を Monitor のリストで返す。
+
+    lister（モニタ情報の集まりを返す呼び出し可能物）を渡すとそれを
+    使う（試験用）。省略時は Windows では EnumDisplayMonitors で
+    列挙し、それ以外・失敗時は空リストを返す（呼び出し側は主画面
+    へのフォールバックを持つ）。
+    """
+    if lister is not None:
+        return normalize_monitors(lister())
+    if not _is_windows():
+        return []
+    try:
+        return _enumerate_monitors_windows()
+    except Exception:
+        return []
+
+
+def _enumerate_monitors_windows(user32=None) -> list:
+    """EnumDisplayMonitors で全モニタの矩形を集める（Windows 専用）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    if not hasattr(ctypes, "WINFUNCTYPE"):
+        return []
+    user32 = user32 or _user32()
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    user32.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC, ctypes.c_void_p, ctypes.c_void_p, wintypes.LPARAM,
+    ]
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG), ("top", wintypes.LONG),
+            ("right", wintypes.LONG), ("bottom", wintypes.LONG),
+        ]
+
+    rects = []
+    enum_proc_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+        ctypes.POINTER(RECT), wintypes.LPARAM,
+    )
+
+    def enum_proc(_hmonitor, _hdc, lprect, _lparam):
+        rect = lprect.contents
+        rects.append((
+            int(rect.left), int(rect.top),
+            int(rect.right - rect.left), int(rect.bottom - rect.top),
+        ))
+        return True
+
+    user32.EnumDisplayMonitors(
+        None, None, enum_proc_type(enum_proc), 0
+    )
+    return normalize_monitors(rects)
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +581,12 @@ class LiveWallpaper:
     """
 
     def __init__(self, video_path, groups=None, config=None,
-                 fps=None, work_dir=None):
+                 fps=None, work_dir=None, monitors=None,
+                 monitor_lister=None):
+        # monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
+        # 省略時は enumerate_monitors() で実機のモニタを列挙する。
+        self._monitors_override = monitors
+        self._monitor_lister = monitor_lister
         self.video_path = Path(video_path)
         self.groups = groups
         self.config = config
@@ -438,6 +613,36 @@ class LiveWallpaper:
         self._stop_event = threading.Event()
         self._wndproc_ref = None   # GC 防止に WNDPROC を保持する
         self._temp_dir = None
+
+    # -- モニタ情報 ------------------------------------------------------
+
+    def monitors(self) -> list:
+        """対象モニタの一覧（Monitor のリスト）を返す。
+
+        差し替え口があればそれを使い、無ければ実機から列挙する。
+        列挙できなければ空リスト（cover_rect が主画面に倒れる）。
+        """
+        if self._monitors_override is not None:
+            return normalize_monitors(self._monitors_override)
+        return enumerate_monitors(self._monitor_lister)
+
+    def cover_rect(self):
+        """全モニタを覆う仮想画面の矩形 (x, y, width, height)。
+
+        モニタが 1 台なら従来どおり主画面の矩形。列挙できない場合は
+        GetSystemMetrics の主画面に倒す（従来の単一モニタ経路）。
+        """
+        rect = virtual_screen_rect(self.monitors())
+        if rect is not None:
+            return rect
+        if _is_windows():
+            user32 = _user32()
+            return (
+                0, 0,
+                int(user32.GetSystemMetrics(0)),
+                int(user32.GetSystemMetrics(1)),
+            )
+        return (0, 0, 0, 0)
 
     # -- 公開 API ------------------------------------------------------
 
@@ -621,8 +826,11 @@ class LiveWallpaper:
             self.hwnd, _GWL_STYLE,
             (style & ~_WS_POPUP) | _WS_CHILD | _WS_VISIBLE,
         )
-        width = user32.GetSystemMetrics(0)
-        height = user32.GetSystemMetrics(1)
+        # 子窓の座標は親（WorkerW）のクライアント原点基準で、その
+        # 原点は仮想画面の原点に当たる。全モニタを覆うよう、原点
+        # (0, 0) から仮想画面全体の大きさに広げる。モニタ 1 台では
+        # 従来どおり主画面いっぱいになる。
+        _vx, _vy, width, height = self.cover_rect()
         user32.SetWindowPos(
             self.hwnd, None, 0, 0, width, height, _SWP_NOACTIVATE,
         )
@@ -641,9 +849,7 @@ class LiveWallpaper:
         """
         if not needs_area_overlay(self.backend):
             return
-        user32 = _user32()
-        width = user32.GetSystemMetrics(0)
-        height = user32.GetSystemMetrics(1)
+        _vx, _vy, width, height = self.cover_rect()
         self._overlay_image = build_overlay_image(
             self.groups, width, height, self.config
         )
@@ -709,8 +915,8 @@ class LiveWallpaper:
             self.overlay_hwnd, _GWL_STYLE,
             (style & ~_WS_POPUP) | _WS_CHILD | _WS_VISIBLE,
         )
-        width = user32.GetSystemMetrics(0)
-        height = user32.GetSystemMetrics(1)
+        # 動画の窓と同じく、全モニタを覆う仮想画面全体に広げる。
+        _vx, _vy, width, height = self.cover_rect()
         # 同じ親の中での重なり順を一番手前にして、動画の窓より
         # 上に描かれるようにする。
         user32.SetWindowPos(
@@ -976,14 +1182,17 @@ class LiveWallpaper:
 
 
 def start_live_wallpaper(video_path, groups=None, config=None,
-                         fps=None) -> LiveWallpaper | LiveResult:
+                         fps=None, monitors=None,
+                         monitor_lister=None) -> LiveWallpaper | LiveResult:
     """動く壁紙を始める入口。
 
     成功したら開始済みの LiveWallpaper を返し（run() で常駐、
     stop() で終了）、始められなければ LiveResult(ok=False) を返す。
+    monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
     """
     session = LiveWallpaper(
         video_path, groups=groups, config=config, fps=fps,
+        monitors=monitors, monitor_lister=monitor_lister,
     )
     result = session.start()
     if not result.ok:

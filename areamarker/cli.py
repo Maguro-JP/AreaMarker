@@ -13,6 +13,9 @@ tray のいずれでも動画や静止画の監視よりフォトフレームの
 - ``python -m areamarker settings``: 設定画面を開く
 - ``python -m areamarker tray``: タスクトレイに常駐し、メニューから
   作り直し・設定・監視の開始／停止ができるようにする
+- ``python -m areamarker`` (引数なし): 既定の動作として tray と
+  同じくタスクトレイに常駐する。exe をそのまま起動した場合も
+  この経路になる
 
 走査 (scan)・振り分け (areas)・描画 (render)・監視 (watch)・
 アニメーション (animate)・位置 (positions)・設定画面 (settings)・
@@ -718,7 +721,7 @@ def main(argv=None) -> int:
         default=None,
         help="設定ファイルのパス (既定: ./areamarker.json)",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
     sub.add_parser("build", help="壁紙画像を作って PNG で保存する")
     sub.add_parser("apply", help="壁紙画像を作ってデスクトップに設定する")
     sub.add_parser(
@@ -735,6 +738,9 @@ def main(argv=None) -> int:
         help="タスクトレイに常駐する (Windows のみ)",
     )
     args = parser.parse_args(argv)
+    if args.command is None:
+        # 引数なし起動 (exe の直接起動を含む) の既定動作はトレイ常駐
+        args.command = "tray"
     if args.command == "build":
         return _cmd_build(args)
     if args.command == "watch":

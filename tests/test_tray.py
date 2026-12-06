@@ -36,12 +36,21 @@ class IconGenerationTest(unittest.TestCase):
         self.assertEqual(image.size, (256, 256))
         self.assertEqual(image.mode, "RGBA")
 
-    def test_draw_icon_uses_area_colors(self):
+    def test_draw_icon_uses_adopted_panel_colors(self):
+        # 採用済みアイコン「アイコンA」は 4 枚のガラスパネル
+        # (上=青、左=紫、右=橙、下=緑) のデザイン。旧デザインの
+        # 「エリア色のベタ塗り格子」の確認はデザイン変更に合わせて
+        # 置き換えた (詳細は tests/test_make_icon.py)。
         make_icon = _load_make_icon()
         image = make_icon.draw_icon(256).convert("RGB")
-        colors = {area.color for area in make_icon.DEFAULT_AREAS}
-        pixels = {image.getpixel((x, y)) for x in range(0, 256, 8) for y in range(0, 256, 8)}
-        self.assertTrue(colors & pixels, "エリアの色がアイコンに現れていない")
+        top = image.getpixel((128, 70))
+        left = image.getpixel((70, 128))
+        right = image.getpixel((186, 128))
+        bottom = image.getpixel((128, 186))
+        self.assertTrue(top[2] > top[0] and top[2] > top[1], f"上 (青): {top}")
+        self.assertTrue(left[2] > left[1] and left[0] > left[1], f"左 (紫): {left}")
+        self.assertTrue(right[0] > right[1] > right[2], f"右 (橙): {right}")
+        self.assertTrue(bottom[1] > bottom[0] and bottom[1] > bottom[2], f"下 (緑): {bottom}")
 
     def test_asset_files_exist_and_match(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
