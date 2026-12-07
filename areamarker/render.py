@@ -41,6 +41,11 @@ Style options understood by :func:`render_wallpaper`'s ``config``
   ``outline_width``.
 * ``border_opacity``: border opacity as a percent (0-100); ``None``
   keeps the legacy ``outline_alpha``.
+* ``widget_layer``: callable ``(image, area_rects)`` invoked last,
+  after the panels and texts are drawn, so a widget layer (see
+  :mod:`areamarker.widgets`) can draw on top.  ``area_rects`` maps
+  each drawn area name to its ``(x0, y0, x1, y1)`` panel rect.  It is
+  not called when there are no areas (the empty message is shown).
 """
 
 from __future__ import annotations
@@ -87,6 +92,7 @@ DEFAULT_CONFIG = {
     "title_color": (255, 255, 255),
     "item_color": (225, 228, 235),
     "muted_color": (160, 165, 178),
+    "widget_layer": None,         # callable (image, area_rects) drawn last
     "empty_message": "表示するエリアがありません",
     "empty_submessage": "デスクトップに物が置かれると、ここにエリア分けが表示されます",
 }
@@ -445,6 +451,13 @@ def render_wallpaper(groups, width, height, config=None):
             draw.text((tx, y), more,
                       font=_font_for(more, item_size),
                       fill=cfg["muted_color"])
+
+    widget_layer = cfg.get("widget_layer")
+    if callable(widget_layer):
+        area_rects = {name: (int(round(x0)), int(round(y0)),
+                             int(round(x1)), int(round(y1)))
+                      for x0, y0, x1, y1, name, _items in panels}
+        widget_layer(image, area_rects)
     return image
 
 

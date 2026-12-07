@@ -54,6 +54,7 @@ from .config import (
     resolution,
     video_fps,
     watch_interval,
+    widgets_config,
 )
 
 
@@ -223,6 +224,38 @@ def _first_video_frame(video_path, out: Path) -> Path | None:
     return frame_path
 
 
+def _make_widget_layer(cfg: dict, config_path=None):
+    """cfg の widgets 節を描く widget_layer 関数を作る。
+
+    render_wallpaper の config に "widget_layer" として渡す関数で、
+    呼ばれたらプラグインを読み込んで壁紙画像へウィジェットを描く。
+    プラグインの置き場所（設定ファイルと同じ場所の widgets/
+    フォルダ）の決定は widgets.default_plugin_dir に任せる。
+    読み込み段の例外は壁紙生成全体を落とさないよう、ここで握って
+    警告表示に留める（描画中の個別ウィジェットの失敗は
+    draw_widgets 側が隔離する前提）。
+    """
+    specs = widgets_config(cfg)
+
+    def widget_layer(image, area_rects):
+        try:
+            from .widgets import (
+                default_plugin_dir,
+                draw_widgets,
+                load_widget_instances,
+            )
+
+            plugin_dir = default_plugin_dir(config_path)
+            plugin_dirs = (plugin_dir,) if plugin_dir else ()
+            loaded = load_widget_instances(specs, plugin_dirs=plugin_dirs)
+            draw_widgets(image, loaded, area_rects)
+        except Exception as exc:  # ウィジェットの失敗で全体は落とさない
+            print(f"ウィジェットを描けませんでした: {exc}")
+        return image
+
+    return widget_layer
+
+
 def build_wallpaper(config: dict | None = None) -> Path:
     """壁紙画像を作って保存し、保存先のパスを返す。
 
@@ -239,6 +272,8 @@ def build_wallpaper(config: dict | None = None) -> Path:
     groups = _current_groups(cfg)
     size = resolution(cfg, screen_size())
     style = _style_config(cfg)
+    if widgets_config(cfg):
+        style["widget_layer"] = _make_widget_layer(cfg)
     out = output_path(cfg)
     video = background_video(cfg)
     if video is not None:

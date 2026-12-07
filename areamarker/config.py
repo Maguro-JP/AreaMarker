@@ -24,6 +24,10 @@
 - photoframe: フォトフレーム設定の節（enabled / source_folder / images /
   order / interval / transition / transition_seconds / fit / per_image。
   詳細は photoframe モジュール）
+- widgets: ウィジェットの節（id / type / enabled / area / rect /
+  interval / options を持つ dict の並び。type は組み込み種別
+  （clock / calendar / sysinfo / memo）または "plugin:<名前>"。
+  詳細は widgets モジュール）
 """
 
 from __future__ import annotations
@@ -47,6 +51,26 @@ DEFAULT_BORDER_OPACITY = 78
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
 
 
+def _default_widgets() -> list:
+    """widgets モジュールの既定値を返す（遅延 import）。
+
+    widgets モジュールは別担当の新規モジュールなので、import は
+    使う時点まで遅らせる（photoframe と違い、このモジュールが
+    無い状態でも config 自体は import できるようにするため）。
+    """
+    from .widgets import default_widgets
+
+    return default_widgets()
+
+
+def _normalize_widgets(raw) -> list:
+    """widgets モジュールの正規化でウィジェットの並びを整える
+    （遅延 import）。"""
+    from .widgets import normalize_widgets
+
+    return normalize_widgets(raw)
+
+
 def default_config() -> dict:
     """既定の設定を新しい dict で返す。"""
     return {
@@ -67,6 +91,7 @@ def default_config() -> dict:
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "areas": {},
         "photoframe": default_photoframe(),
+        "widgets": _default_widgets(),
     }
 
 
@@ -199,6 +224,7 @@ def load_config(path=None) -> dict:
         cfg["border_opacity"] = border_opacity
     cfg["areas"] = _area_overrides(data)
     cfg["photoframe"] = normalize_photoframe(data.get("photoframe"))
+    cfg["widgets"] = _normalize_widgets(data.get("widgets"))
     return cfg
 
 
@@ -360,3 +386,12 @@ def photoframe_config(cfg: dict) -> dict:
 def photoframe_enabled(cfg: dict) -> bool:
     """フォトフレームが有効かどうかを返す。"""
     return bool(photoframe_config(cfg)["enabled"])
+
+
+def widgets_config(cfg: dict) -> list:
+    """設定からウィジェットの節を取り出し、正規化して返す。
+
+    戻り値は {"id", "type", "enabled", "area", "rect", "interval",
+    "options"} を持つ dict の並び（widgets.normalize_widgets の形）。
+    """
+    return _normalize_widgets(cfg.get("widgets"))

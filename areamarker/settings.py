@@ -14,6 +14,9 @@
 - フォトフレーム（photoframe 節。対象フォルダと画像の一覧を、
   スクリーンセーバーのように順番・ランダム・おまかせで切り替える。
   間隔・演出・写り方（fit）は全体と画像ごとに設定できる）
+- ウィジェット（widgets 節。時計・カレンダー・システム情報・メモの
+  組み込みと、自作プラグイン（plugin:<名前>）の一覧。追加・削除・
+  有効／無効の切り替えと、選択中のウィジェットの JSON 編集ができる）
 - 解像度（幅・高さ。空欄なら自動）
 - 出力先
 - 監視の間隔（秒）
@@ -715,6 +718,161 @@ def bulk_photoframe_form_values(values: dict) -> dict:
     return result
 
 
+# ------------------------------------------------- ウィジェットの変換
+
+#: 組み込みウィジェットの種別（widgets モジュールの語彙と揃える）。
+WIDGET_TYPES = ("clock", "calendar", "sysinfo", "memo")
+#: 自作プラグインを選ぶときの種別の目印（実際の type は
+#: "plugin:<名前>" になる）。
+WIDGET_TYPE_PLUGIN = "plugin"
+
+
+def _normalize_widgets(raw) -> list:
+    """widgets モジュールの正規化でウィジェットの並びを整える。
+
+    widgets モジュールは別担当の新規モジュールなので、import は
+    使う時点まで遅らせる。
+    """
+    from .widgets import normalize_widgets
+
+    return normalize_widgets(raw)
+
+
+def widgets_to_config(widgets) -> list:
+    """ウィジェットの並びを areamarker.json の widgets 節の形にする
+    （widgets.normalize_widgets の正規化形そのまま）。"""
+    return _normalize_widgets(widgets)
+
+
+def _unique_widget_id(existing_ids, base: str) -> str:
+    """base から始まる、既存と重ならないウィジェット ID を作る。"""
+    candidate = base
+    number = 2
+    while candidate in existing_ids:
+        candidate = f"{base}{number}"
+        number += 1
+    return candidate
+
+
+def add_widget(widgets, type_, plugin_name="") -> list:
+    """ウィジェットを 1 件追加した並びを返す（元の並びは変更しない）。
+
+    type_ は組み込み種別（WIDGET_TYPES）または WIDGET_TYPE_PLUGIN。
+    プラグインのときは plugin_name が必須で、type は
+    "plugin:<名前>" になる。ID は種別（プラグインはその名前）から
+    重ならないように自動で付ける。種別がおかしい場合と、プラグイン
+    の名前が空の場合は ValueError。
+    """
+    current = _normalize_widgets(widgets)
+    body = str(type_).strip() if type_ is not None else ""
+    if body == WIDGET_TYPE_PLUGIN:
+        name = str(plugin_name).strip() if plugin_name is not None else ""
+        if not name:
+            raise ValueError("プラグインの名前を入力してください")
+        widget_type = f"{WIDGET_TYPE_PLUGIN}:{name}"
+        base = name
+    elif body in WIDGET_TYPES:
+        widget_type = body
+        base = body
+    else:
+        raise ValueError(
+            f"ウィジェットの種別は {' / '.join(WIDGET_TYPES)} / "
+            f"{WIDGET_TYPE_PLUGIN} のいずれかにしてください: {type_!r}"
+        )
+    widget_id = _unique_widget_id({w["id"] for w in current}, base)
+    current.append(
+        {
+            "id": widget_id,
+            "type": widget_type,
+            "enabled": True,
+            "area": None,
+            "rect": None,
+            "interval": None,
+            "options": {},
+        }
+    )
+    return _normalize_widgets(current)
+
+
+def remove_widget(widgets, widget_id) -> list:
+    """ID のウィジェットを 1 件外した並びを返す（元の並びは
+    変更しない）。対象が無ければそのまま返す。"""
+    target = str(widget_id)
+    return [
+        dict(entry)
+        for entry in _normalize_widgets(widgets)
+        if entry["id"] != target
+    ]
+
+
+def set_widget_enabled(widgets, widget_id, enabled) -> list:
+    """ID のウィジェットの有効／無効を切り替えた並びを返す
+    （元の並びは変更しない）。対象が無ければそのまま返す。"""
+    target = str(widget_id)
+    result = []
+    for entry in _normalize_widgets(widgets):
+        entry = dict(entry)
+        if entry["id"] == target:
+            entry["enabled"] = bool(enabled)
+        result.append(entry)
+    return result
+
+
+# --------------------------------------- ウィジェットと画面の変換
+
+
+def widgets_form_values(widgets) -> dict:
+    """ウィジェットの並びを画面の入力欄の値にする。
+
+    画面では widgets_json（整形済み JSON テキスト）1 欄で持ち、
+    一覧の表示や追加・削除はこの JSON との変換で賄う。
+    """
+    return {
+        "widgets_json": json.dumps(
+            _normalize_widgets(widgets), ensure_ascii=False, indent=2
+        )
+    }
+
+
+def widgets_from_form(values) -> list:
+    """画面の入力欄の値からウィジェットの並びを作る。
+
+    widgets_json が空欄なら空の並び。JSON が壊れている場合と、
+    JSON が一覧（[...]）でない場合は ValueError（画面側で理由を
+    見せる）。通った JSON は widgets.normalize_widgets で正規化する。
+    """
+    if values is None:
+        values = {}
+    if not isinstance(values, dict):
+        raise ValueError(
+            f"ウィジェットの入力は dict にしてください: {values!r}"
+        )
+    # 欠けている項目は既定の画面の値で補う（古い入力一式でも壊れない）。
+    merged = widgets_form_values(None)
+    merged.update(values)
+    text = merged.get("widgets_json", "")
+    if text is None:
+        text = ""
+    if not isinstance(text, str):
+        raise ValueError(
+            f"ウィジェットの JSON は文字列にしてください: {text!r}"
+        )
+    body = text.strip()
+    if not body:
+        return []
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"ウィジェットの JSON が壊れています: {exc}"
+        ) from exc
+    if not isinstance(parsed, list):
+        raise ValueError(
+            "ウィジェットの JSON は一覧（[...]）にしてください"
+        )
+    return _normalize_widgets(parsed)
+
+
 # ------------------------------------------------------------ 設定の形
 
 
@@ -747,6 +905,7 @@ def default_settings() -> dict:
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "background": DEFAULT_BACKGROUND,
         "photoframe": default_photoframe(),
+        "widgets": [],
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
@@ -801,7 +960,19 @@ def load_settings(path=None) -> dict:
             _load_style(settings, data)
             _load_areas(settings, data)
             _load_photoframe(settings, data)
+            _load_widgets(settings, data)
     return settings
+
+
+def _load_widgets(settings: dict, data: dict) -> None:
+    """生の JSON から widgets 節を読み込む。
+
+    正規化は widgets.normalize_widgets に任せる（不正な項目は
+    そちらで落とし・既定値に倒す。_load_photoframe と同じ考え方）。
+    """
+    if "widgets" not in data:
+        return
+    settings["widgets"] = _normalize_widgets(data.get("widgets"))
 
 
 def _load_photoframe(settings: dict, data: dict) -> None:
@@ -979,6 +1150,7 @@ def settings_to_config(settings: dict) -> dict:
         ),
         "background": parse_background(settings.get("background")),
         "photoframe": photoframe_to_config(settings.get("photoframe")),
+        "widgets": widgets_to_config(settings.get("widgets")),
         "watch_interval": float(
             settings.get("watch_interval", DEFAULT_WATCH_INTERVAL)
         ),
@@ -1066,6 +1238,7 @@ def form_values(settings: dict) -> dict:
         ),
         "background": format_background(settings.get("background")),
         "photoframe": photoframe_form_values(settings.get("photoframe")),
+        "widgets": widgets_form_values(settings.get("widgets")),
         "watch_interval": "%g"
         % float(settings.get("watch_interval", DEFAULT_WATCH_INTERVAL)),
         "animation_enabled": bool(
@@ -1117,6 +1290,7 @@ def settings_from_form(values: dict) -> dict:
         ),
         "background": parse_background(values.get("background", "")),
         "photoframe": photoframe_from_form(values.get("photoframe")),
+        "widgets": widgets_from_form(values.get("widgets")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
@@ -1709,6 +1883,170 @@ def open_settings(config_path=None) -> None:
 
     load_pf_image_panel()
 
+    # ---------------------------------------------------- ウィジェット
+    widget_frame = tk.LabelFrame(root, text="ウィジェット")
+    widget_frame.grid(
+        row=9, column=0, columnspan=3, sticky="ew", padx=8, pady=4
+    )
+
+    # ウィジェットの並びは内部の形（正規化済み）で保持し、一覧と
+    # JSON 編集はこの状態との変換で賄う（変換は非 GUI の関数に寄せる）。
+    widget_state: dict = {"items": widgets_from_form(values["widgets"])}
+
+    tk.Label(widget_frame, text="ウィジェットの一覧").grid(
+        row=0, column=0, sticky="nw", padx=4, pady=2
+    )
+    widgets_box = tk.Listbox(widget_frame, height=5, width=56)
+    widgets_box.grid(row=0, column=1, sticky="w", pady=2)
+    widget_buttons = tk.Frame(widget_frame)
+    widget_buttons.grid(row=0, column=2, sticky="nw", pady=2)
+
+    tk.Label(widget_frame, text="種別").grid(
+        row=1, column=0, sticky="w", padx=4, pady=2
+    )
+    widget_type_var = tk.StringVar(value=WIDGET_TYPES[0])
+    tk.OptionMenu(
+        widget_frame,
+        widget_type_var,
+        *WIDGET_TYPES,
+        WIDGET_TYPE_PLUGIN,
+    ).grid(row=1, column=1, sticky="w", pady=2)
+    plugin_name_var = tk.StringVar(value="")
+    tk.Entry(widget_frame, textvariable=plugin_name_var, width=20).grid(
+        row=1, column=2, sticky="w", pady=2
+    )
+    tk.Label(widget_frame, text="（plugin のとき名前）").grid(
+        row=1, column=3, sticky="w", pady=2
+    )
+
+    tk.Label(widget_frame, text="選択中の JSON").grid(
+        row=2, column=0, sticky="nw", padx=4, pady=2
+    )
+    widget_json_text = tk.Text(widget_frame, height=6, width=56)
+    widget_json_text.grid(row=2, column=1, sticky="w", pady=2)
+    widget_json_buttons = tk.Frame(widget_frame)
+    widget_json_buttons.grid(row=2, column=2, sticky="nw", pady=2)
+
+    def widget_label(entry: dict) -> str:
+        state = "有効" if entry["enabled"] else "無効"
+        return f"{entry['id']} / {entry['type']} / {state}"
+
+    def selected_widget_index():
+        selection = widgets_box.curselection()
+        if not selection:
+            return None
+        index = selection[0]
+        if index >= len(widget_state["items"]):
+            return None
+        return index
+
+    def load_widget_panel() -> None:
+        index = selected_widget_index()
+        widget_json_text.delete("1.0", "end")
+        if index is None:
+            return
+        widget_json_text.insert(
+            "1.0",
+            json.dumps(
+                widget_state["items"][index],
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+
+    def refresh_widgets(keep_index=None) -> None:
+        widgets_box.delete(0, "end")
+        for entry in widget_state["items"]:
+            widgets_box.insert("end", widget_label(entry))
+        if keep_index is not None and 0 <= keep_index < len(
+            widget_state["items"]
+        ):
+            widgets_box.selection_set(keep_index)
+        load_widget_panel()
+
+    def on_widget_select(_event=None) -> None:
+        load_widget_panel()
+
+    widgets_box.bind("<<ListboxSelect>>", on_widget_select)
+
+    def add_widget_gui() -> None:
+        try:
+            widget_state["items"] = add_widget(
+                widget_state["items"],
+                widget_type_var.get(),
+                plugin_name_var.get(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("AreaMarker 設定", str(exc), parent=root)
+            return
+        refresh_widgets(keep_index=len(widget_state["items"]) - 1)
+
+    def remove_widget_gui() -> None:
+        index = selected_widget_index()
+        if index is None:
+            return
+        widget_id = widget_state["items"][index]["id"]
+        widget_state["items"] = remove_widget(
+            widget_state["items"], widget_id
+        )
+        refresh_widgets()
+
+    def toggle_widget_gui() -> None:
+        index = selected_widget_index()
+        if index is None:
+            return
+        entry = widget_state["items"][index]
+        widget_state["items"] = set_widget_enabled(
+            widget_state["items"], entry["id"], not entry["enabled"]
+        )
+        refresh_widgets(keep_index=index)
+
+    def apply_widget_json() -> None:
+        index = selected_widget_index()
+        if index is None:
+            return
+        text = widget_json_text.get("1.0", "end").strip()
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            messagebox.showerror(
+                "AreaMarker 設定",
+                f"ウィジェットの JSON が壊れています: {exc}",
+                parent=root,
+            )
+            return
+        if not isinstance(parsed, dict):
+            messagebox.showerror(
+                "AreaMarker 設定",
+                "ウィジェットの JSON は 1 件分のオブジェクト"
+                "（{...}）にしてください",
+                parent=root,
+            )
+            return
+        items = [dict(entry) for entry in widget_state["items"]]
+        items[index] = parsed
+        widget_state["items"] = widgets_from_form(
+            {"widgets_json": json.dumps(items, ensure_ascii=False)}
+        )
+        refresh_widgets(keep_index=index)
+
+    tk.Button(
+        widget_buttons, text="追加", command=add_widget_gui
+    ).pack(anchor="w", padx=2, pady=2)
+    tk.Button(
+        widget_buttons, text="選んだウィジェットを削除",
+        command=remove_widget_gui,
+    ).pack(anchor="w", padx=2, pady=2)
+    tk.Button(
+        widget_buttons, text="有効／無効を切り替え",
+        command=toggle_widget_gui,
+    ).pack(anchor="w", padx=2, pady=2)
+    tk.Button(
+        widget_json_buttons, text="JSON を反映", command=apply_widget_json
+    ).pack(anchor="w", padx=2, pady=2)
+
+    refresh_widgets()
+
     def gather() -> dict:
         return {
             "width": width_var.get(),
@@ -1726,6 +2064,7 @@ def open_settings(config_path=None) -> None:
             "border_opacity": border_opacity_var.get(),
             "background": background_var.get(),
             "photoframe": gather_photoframe(),
+            "widgets": widgets_form_values(widget_state["items"]),
             "watch_interval": interval_var.get(),
             "animation_enabled": animation_var.get(),
             "animation_frames": frames_var.get(),
@@ -1744,7 +2083,7 @@ def open_settings(config_path=None) -> None:
         )
 
     buttons = tk.Frame(root)
-    buttons.grid(row=9, column=0, columnspan=3, pady=8)
+    buttons.grid(row=10, column=0, columnspan=3, pady=8)
     tk.Button(buttons, text="保存して壁紙を作り直す", command=on_save).pack(
         side="left", padx=4
     )
