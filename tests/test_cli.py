@@ -69,6 +69,11 @@ class PipelineTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+        # 種類別の経路を検査するので、実際のデスクトップ配置に依存させない。
+        positions = mock.patch("areamarker.positions.read_icon_positions", return_value=None)
+        positions.start()
+        self.addCleanup(positions.stop)
+
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.out = os.path.join(self.tmpdir.name, "wall.png")

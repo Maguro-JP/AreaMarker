@@ -359,4 +359,4 @@ class PhotoFrame:
         if self._index >= len(self._cycle):
             self._cycle = build_playlist(self._section, self._rng)
             self._index = 0
-        return self._cycle[self._index]
+        return self.current_slide()

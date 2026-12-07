@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(__file__), os.pardir)
@@ -144,7 +145,7 @@ class HelpersTest(unittest.TestCase):
 
     def test_output_path_and_colors(self):
         cfg = {"output": "a/b.png", "colors": {"x": "#000000"}}
-        self.assertEqual(str(config_mod.output_path(cfg)), "a/b.png")
+        self.assertEqual(config_mod.output_path(cfg), Path("a") / "b.png")
         self.assertEqual(config_mod.color_overrides(cfg), {"x": "#000000"})
         self.assertEqual(
             str(config_mod.output_path({})), config_mod.DEFAULT_OUTPUT
