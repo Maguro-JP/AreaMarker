@@ -214,14 +214,12 @@ def plan_frames(frame_paths, fps=DEFAULT_VIDEO_FPS) -> FramePlan:
     )
 
 
-def render_overlay(groups, width, height, config=None):
-    """エリアだけを透明な RGBA 画像に描く。
+def _layout_panels(groups, width, height, config=None):
+    """エリアのパネル配置を決め、(cfg, panels) を返す（純粋関数）。
 
-    レイアウト（格子の組み方、パネルの形、見出しと物の一覧、
-    フォントと文字の切り詰め）は render.render_wallpaper と同じ
-    規則で、背景の代わりに透明な下地へ描く。エリアが無ければ
-    全て透明な画像を返す（静止画側の「エリアがありません」の
-    案内文は、動画の上では出さない）。
+    panels は (x0, y0, x1, y1, 名前, 色, 物の並び) の並び。
+    render_overlay の描画と area_rects の両方がこの配置を使うため、
+    動画の上に描くエリアと、ウィジェットの area 配置は必ず一致する。
     """
     cfg = dict(_render.DEFAULT_CONFIG)
     if config:
@@ -237,14 +235,6 @@ def render_overlay(groups, width, height, config=None):
         if items and enabled:
             normalised.append((name, color, items, rect))
 
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    if not normalised:
-        return overlay
-    draw = ImageDraw.Draw(overlay)
-
-    title_size = cfg["title_size"] or max(20, height // 34)
-    item_size = cfg["item_size"] or max(15, height // 52)
-
     margin = int(cfg["margin"])
     gap = int(cfg["gap"])
     # render_wallpaper と同じく、rect を持つグループはその位置に、
@@ -258,6 +248,56 @@ def render_overlay(groups, width, height, config=None):
         rows = math.ceil(grid_total / cols)
         cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
         cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
+
+    panels = []
+    grid_i = 0
+    for name, color, items, rect in normalised:
+        if rect is not None:
+            x0, y0, x1, y1 = _render._clamp_rect(rect, width, height)
+        else:
+            col, row = grid_i % cols, grid_i // cols
+            grid_i += 1
+            x0 = margin + col * (cell_w + gap)
+            y0 = margin + row * (cell_h + gap)
+            x1, y1 = x0 + cell_w, y0 + cell_h
+        panels.append((x0, y0, x1, y1, name, color, items))
+    return cfg, panels
+
+
+def area_rects(groups, width, height, config=None):
+    """エリア名 -> パネル矩形 (x0, y0, x1, y1) の対応を返す（純粋関数）。
+
+    配置は render_overlay と同じ規則（_layout_panels を共用）。
+    ウィジェットの area 配置が使う。
+    """
+    _cfg, panels = _layout_panels(groups, width, height, config)
+    return {
+        name: (int(round(x0)), int(round(y0)),
+               int(round(x1)), int(round(y1)))
+        for x0, y0, x1, y1, name, _color, _items in panels
+    }
+
+
+def render_overlay(groups, width, height, config=None):
+    """エリアだけを透明な RGBA 画像に描く。
+
+    レイアウト（格子の組み方、パネルの形、見出しと物の一覧、
+    フォントと文字の切り詰め）は render.render_wallpaper と同じ
+    規則で、背景の代わりに透明な下地へ描く。エリアが無ければ
+    全て透明な画像を返す（静止画側の「エリアがありません」の
+    案内文は、動画の上では出さない）。
+    """
+    cfg, panels = _layout_panels(groups, width, height, config)
+    width = int(width)
+    height = int(height)
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    if not panels:
+        return overlay
+    draw = ImageDraw.Draw(overlay)
+
+    title_size = cfg["title_size"] or max(20, height // 34)
+    item_size = cfg["item_size"] or max(15, height // 52)
 
     # 塗りと枠の見た目は render_wallpaper と同じ解決規則にする。
     fill_alpha = int(cfg["fill_alpha"])
@@ -275,17 +315,7 @@ def render_overlay(groups, width, height, config=None):
     if cfg.get("border_color") is not None:
         border_rgb = _render._parse_color(cfg["border_color"], None)
 
-    panels = []
-    grid_i = 0
-    for name, color, items, rect in normalised:
-        if rect is not None:
-            x0, y0, x1, y1 = _render._clamp_rect(rect, width, height)
-        else:
-            col, row = grid_i % cols, grid_i // cols
-            grid_i += 1
-            x0 = margin + col * (cell_w + gap)
-            y0 = margin + row * (cell_h + gap)
-            x1, y1 = x0 + cell_w, y0 + cell_h
+    for x0, y0, x1, y1, _name, color, items in panels:
         fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
         outline = None
         if cfg["border_enabled"]:
@@ -298,7 +328,6 @@ def render_overlay(groups, width, height, config=None):
                 outline=outline,
                 width=outline_width if outline is not None else 1,
             )
-        panels.append((x0, y0, x1, y1, name, items))
 
     title_fill = _render._parse_color(cfg["title_color"], (255, 255, 255)) \
         + (255,)
@@ -309,7 +338,7 @@ def render_overlay(groups, width, height, config=None):
 
     padding = int(cfg["padding"])
     max_items = int(cfg["max_items"])
-    for x0, y0, x1, _y1, name, items in panels:
+    for x0, y0, x1, _y1, name, _color, items in panels:
         tx = x0 + padding
         inner_w = (x1 - x0) - 2 * padding
         y = y0 + padding

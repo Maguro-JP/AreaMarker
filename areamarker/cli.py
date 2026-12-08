@@ -237,7 +237,7 @@ def _make_widget_layer(cfg: dict, config_path=None):
     """
     specs = widgets_config(cfg)
 
-    def widget_layer(image, area_rects):
+    def widget_layer(image, area_rects, now=None):
         try:
             from .widgets import (
                 default_plugin_dir,
@@ -248,12 +248,47 @@ def _make_widget_layer(cfg: dict, config_path=None):
             plugin_dir = default_plugin_dir(config_path)
             plugin_dirs = (plugin_dir,) if plugin_dir else ()
             loaded = load_widget_instances(specs, plugin_dirs=plugin_dirs)
-            draw_widgets(image, loaded, area_rects)
+            draw_widgets(image, loaded, area_rects, now=now)
         except Exception as exc:  # ウィジェットの失敗で全体は落とさない
             print(f"ウィジェットを描けませんでした: {exc}")
         return image
 
     return widget_layer
+
+
+def _widget_refresh_interval(cfg: dict, config_path=None):
+    """widgets 節の実効の更新間隔の最小値（秒）を返す。無ければ None。
+
+    ライブ壁紙のウィジェット更新タイマーの間隔に使う。読み込み段の
+    例外は握って None に倒す（タイマーが張られなくても、開始時の
+    描画は widget_layer 側で行われる）。
+    """
+    specs = widgets_config(cfg)
+    if not specs:
+        return None
+    try:
+        from .widgets import (
+            default_plugin_dir,
+            load_widget_instances,
+            min_refresh_interval,
+        )
+
+        plugin_dir = default_plugin_dir(config_path)
+        plugin_dirs = (plugin_dir,) if plugin_dir else ()
+        loaded = load_widget_instances(specs, plugin_dirs=plugin_dirs)
+        return min_refresh_interval(loaded)
+    except Exception:
+        return None
+
+
+def _live_widget_args(cfg: dict, config_path=None) -> dict:
+    """ライブ壁紙へ渡すウィジェットの引数を作る（節が無ければ空）。"""
+    if not widgets_config(cfg):
+        return {}
+    return {
+        "widget_layer": _make_widget_layer(cfg, config_path),
+        "widget_interval": _widget_refresh_interval(cfg, config_path),
+    }
 
 
 def build_wallpaper(config: dict | None = None) -> Path:
@@ -360,12 +395,13 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
     )
 
 
-def _start_live(cfg: dict):
+def _start_live(cfg: dict, config_path=None):
     """背景の動画で動く壁紙を始める。
 
     成功したら開始済みの LiveWallpaper を、始められなければ
     LiveResult (ok=False) を返す。エリアは現在のデスクトップ状態
-    から作り、見た目は _style_config を渡す。
+    から作り、見た目は _style_config を渡す。widgets 節があれば、
+    静止画側と同じ widget_layer と更新間隔も渡す。
     """
     from .livewall import start_live_wallpaper
 
@@ -373,7 +409,24 @@ def _start_live(cfg: dict):
         background_video(cfg),
         groups=_current_groups(cfg),
         config=_style_config(cfg),
+        **_live_widget_args(cfg, config_path),
     )
+
+
+def _pump_live(session):
+    """開始済みセッションのメッセージループを別スレッドで回す。
+
+    watch とトレイは開始と常駐が別経路のため、この pump が無いと
+    フレーム描画とウィジェット更新のタイマーの合図が届かない。
+    戻り値はスレッド。セッションの stop() でループは終わる。
+    pump_messages を持たないセッションでは何もせず None を返す。
+    """
+    pump = getattr(session, "pump_messages", None)
+    if not callable(pump):
+        return None
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    return thread
 
 
 def _cmd_build(args) -> int:
@@ -473,6 +526,7 @@ def _cmd_watch(args) -> int:
             print("静止画の監視に切り替えます")
         else:
             live = started
+            _pump_live(live)
             print("動く壁紙の再生を始めました")
 
     if live is None:
@@ -503,6 +557,7 @@ def _cmd_watch(args) -> int:
                 print(f"静止画の壁紙に切り替えました: {updated}")
             else:
                 live = started
+                _pump_live(live)
                 print("変化を検出して動く壁紙を作り直しました")
             return
         updated = build_wallpaper(cfg)
@@ -552,6 +607,7 @@ def _cmd_live(args) -> int:
         video,
         groups=_current_groups(cfg),
         config=_style_config(cfg),
+        **_live_widget_args(cfg, args.config),
     )
     print(f"動く壁紙を再生します: {video}（Ctrl+C で終了）")
     result = session.run()
@@ -594,6 +650,7 @@ class _TrayController:
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._live = None
+        self._live_thread: threading.Thread | None = None
         self._pf_stop: threading.Event | None = None
         self._pf_thread: threading.Thread | None = None
 
@@ -643,6 +700,7 @@ class _TrayController:
         if self._live is not None:
             self._live.stop()
             self._live = None
+        self._live_thread = None
 
     def _restart_live(self):
         """動く壁紙を現在の設定とデスクトップ状態で始し直す。"""
@@ -652,6 +710,9 @@ class _TrayController:
         started = _start_live(self._cfg)
         if not isinstance(started, LiveResult):
             self._live = started
+            # トレイの常駐ではセッションのメッセージループが回らない
+            # ため、タイマーの合図を届ける pump を別スレッドで回す。
+            self._live_thread = _pump_live(started)
 
     def rebuild(self):
         if photoframe_enabled(self._cfg):

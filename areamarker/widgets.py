@@ -325,7 +325,14 @@ def _resolve_builtin(wtype):
                 f"組み込みウィジェット {wtype} の初期化に失敗: {exc}"
     draw, interval, options = _coerce_entry(entry)
     if interval is None:
+        # 実装オブジェクト自身が持つ既定（ClockWidget.DEFAULT_INTERVAL
+        # など）を拾う。
+        interval = _positive_number(
+            getattr(entry, "DEFAULT_INTERVAL", None))
+    if interval is None:
         table = getattr(module, "DEFAULT_INTERVALS", None)
+        if not isinstance(table, dict):
+            table = getattr(module, "WIDGET_INTERVALS", None)
         if isinstance(table, dict):
             interval = _positive_number(table.get(wtype))
     if interval is None:

@@ -35,6 +35,14 @@ mpv 方式では、動画の窓とは別の layered な窓を同じ WorkerW の�
 フレーム方式と一致する。重ね表示の窓にはクリックを素通りさせる
 拡張スタイル（WS_EX_TRANSPARENT 等）を付け、どちらの窓も
 アイコン層の後ろにあるため、アイコンの操作は妨げない。
+
+ウィジェットについて: 静止画側と同じ widget_layer（cli が
+widgets 節から作る描画関数）を渡すと、ライブ壁紙にもウィジェット
+が描かれる。ウィジェットだけを透明な層に描き（refresh_widgets）、
+フレーム方式では描画のたびに現在のフレームへ合成し、mpv 方式では
+エリアの重ね表示の画像へ合成する。タイマー（_TIMER_WIDGETS）が
+ウィジェットの最小の更新間隔で鳴り、そのたびに層を作り直すため、
+時計やカレンダーは手動の操作なしに新しい時刻・日付へ追従する。
 """
 
 from __future__ import annotations
@@ -70,6 +78,8 @@ __all__ = [
     "overlay_ex_style",
     "build_overlay_image",
     "layered_bitmap_bytes",
+    "composite_widget_layer",
+    "combine_overlay_images",
     "WM_SPAWN_WORKERW",
     "OVERLAY_WINDOW_CLASS_NAME",
 ]
@@ -96,6 +106,7 @@ _WM_TIMER = 0x0113
 _WM_ERASEBKGND = 0x0014
 _TIMER_FRAME = 1
 _TIMER_WATCH = 2
+_TIMER_WIDGETS = 3
 _WATCH_INTERVAL_MS = 1000
 _SMTO_NORMAL = 0x0000
 _SWP_NOACTIVATE = 0x0010
@@ -403,6 +414,50 @@ def build_overlay_image(groups, width, height, config=None):
     return image
 
 
+def composite_widget_layer(base_image, widget_image):
+    """動画フレームの上にウィジェットの層を合成した RGB 画像を返す。
+
+    widget_image が None、または大きさが合わない場合は base_image
+    をそのまま返す（入力は変更しない）。
+    """
+    if widget_image is None or base_image is None:
+        return base_image
+    if widget_image.size != base_image.size:
+        return base_image
+    from PIL import Image
+
+    return Image.alpha_composite(
+        base_image.convert("RGBA"), widget_image
+    ).convert("RGB")
+
+
+def combine_overlay_images(area_image, widget_image):
+    """エリアの重ね表示とウィジェットの層を 1 枚に合成する（純粋関数）。
+
+    どちらか一方だけでもよい。両方 None なら None、合成した結果が
+    全て透明なら None を返す。大きさが違う場合は widget_image 側を
+    area_image に合わせて伸縮する。
+    """
+    from PIL import Image
+
+    combined = None
+    for image in (area_image, widget_image):
+        if image is None:
+            continue
+        if combined is None:
+            combined = image
+            continue
+        layer = image
+        if layer.size != combined.size:
+            layer = layer.resize(combined.size)
+        combined = Image.alpha_composite(combined, layer)
+    if combined is None:
+        return None
+    if combined.getchannel("A").getextrema()[1] == 0:
+        return None
+    return combined
+
+
 def layered_bitmap_bytes(image):
     """RGBA 画像を UpdateLayeredWindow 用のバイト列に変える（純粋関数）。
 
@@ -582,7 +637,8 @@ class LiveWallpaper:
 
     def __init__(self, video_path, groups=None, config=None,
                  fps=None, work_dir=None, monitors=None,
-                 monitor_lister=None):
+                 monitor_lister=None, widget_layer=None,
+                 widget_interval=None):
         # monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
         # 省略時は enumerate_monitors() で実機のモニタを列挙する。
         self._monitors_override = monitors
@@ -590,6 +646,14 @@ class LiveWallpaper:
         self.video_path = Path(video_path)
         self.groups = groups
         self.config = config
+        # widget_layer は静止画側と同じ (image, area_rects) へ描く
+        # 呼び出し可能物（cli._make_widget_layer の形）。now を受ける
+        # 3 引数の形でもよい。widget_interval は更新間隔（秒）で、
+        # 省略時は widgets 側の既定に倒す。
+        self._widget_layer = widget_layer
+        self._widget_interval = widget_interval
+        self._widget_image = None    # ウィジェットだけの透明な層
+        self._widget_layer_takes_now = None  # 引数の形の判定結果
         if fps is not None:
             self.fps = float(fps)
         elif config is not None:
@@ -644,6 +708,130 @@ class LiveWallpaper:
             )
         return (0, 0, 0, 0)
 
+    # -- ウィジェット ---------------------------------------------------
+
+    def widget_refresh_interval(self):
+        """ウィジェットの更新間隔（秒）を返す。対象が無ければ None。
+
+        widget_layer が渡されていない場合は None。間隔の指定が
+        無い・不正な場合は widgets 側の既定（DEFAULT_INTERVAL）に倒す。
+        """
+        if self._widget_layer is None:
+            return None
+        interval = self._widget_interval
+        if isinstance(interval, (int, float)) \
+                and not isinstance(interval, bool) and interval > 0:
+            return float(interval)
+        from .widgets import DEFAULT_INTERVAL
+
+        return float(DEFAULT_INTERVAL)
+
+    def _widget_canvas_size(self):
+        """ウィジェットの層の大きさ (幅, 高さ) を決める。
+
+        フレーム方式では合成先のフレームの大きさに合わせ、それ以外
+        （mpv 方式の重ね表示）は全モニタを覆う仮想画面の大きさにする。
+        """
+        if self.backend == "frames" and self._frames:
+            return self._frames[0].size
+        _x, _y, width, height = self.cover_rect()
+        return (width, height)
+
+    def refresh_widgets(self, now=None):
+        """ウィジェットだけを透明な層に描き直して返す。
+
+        描画は widget_layer（静止画側と共用）に任せ、エリアの矩形は
+        video.area_rects で重ね表示と同じ規則で求める。層の作り直し
+        全体が失敗した場合は前回の層を保持して返す（1 つの失敗で
+        ウィジェット表示全体を落とさない。個別ウィジェットの失敗は
+        描画側の draw_widgets が隔離する）。
+        widget_layer が無ければ None。
+        """
+        if self._widget_layer is None:
+            return None
+        width, height = self._widget_canvas_size()
+        if width <= 0 or height <= 0:
+            return self._widget_image
+        from PIL import Image
+
+        layer_image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        rects = _video.area_rects(self.groups, width, height, self.config)
+        try:
+            self._call_widget_layer(layer_image, rects, now)
+        except Exception:
+            return self._widget_image
+        self._widget_image = layer_image
+        return layer_image
+
+    def _call_widget_layer(self, image, area_rects, now):
+        """widget_layer を呼ぶ（now を受ける形と受けない形の両対応）。
+
+        引数の形は最初の呼び出しで判定して覚える。now を渡すのは、
+        タイマーの合図の時刻で描き直すため（試験では時刻を差し替えて
+        表示が追従することを確かめる）。
+        """
+        if self._widget_layer_takes_now is None:
+            import inspect
+
+            try:
+                params = inspect.signature(
+                    self._widget_layer).parameters
+                takes_now = len([
+                    p for p in params.values()
+                    if p.kind in (p.POSITIONAL_ONLY,
+                                  p.POSITIONAL_OR_KEYWORD)
+                ]) >= 3 or any(
+                    p.kind == p.VAR_POSITIONAL for p in params.values()
+                )
+            except (TypeError, ValueError):
+                takes_now = False
+            self._widget_layer_takes_now = takes_now
+        if self._widget_layer_takes_now:
+            self._widget_layer(image, area_rects, now)
+        else:
+            self._widget_layer(image, area_rects)
+
+    def _on_widget_timer(self) -> None:
+        """ウィジェットのタイマーの合図で層を作り直して再表示する。"""
+        image = self.refresh_widgets()
+        if image is None:
+            return
+        if self.backend == "frames":
+            self._paint()
+        elif self.backend == "mpv":
+            self._refresh_overlay_widgets()
+
+    def _build_full_overlay(self):
+        """重ね表示に出す画像（エリア＋ウィジェット）を組み立てる。
+
+        描く物が全て透明なら None。ウィジェットの層が未用意か
+        大きさが合わなければ作り直す。
+        """
+        _x, _y, width, height = self.cover_rect()
+        area_image = build_overlay_image(
+            self.groups, width, height, self.config
+        )
+        widget_image = self._widget_image
+        if self._widget_layer is not None and (
+            widget_image is None or widget_image.size != (width, height)
+        ):
+            widget_image = self.refresh_widgets()
+        return combine_overlay_images(area_image, widget_image)
+
+    def _refresh_overlay_widgets(self) -> None:
+        """mpv 方式で、ウィジェットの更新を重ね表示へ反映する。"""
+        combined = self._build_full_overlay()
+        self._overlay_image = combined
+        if combined is None:
+            return
+        user32 = _user32()
+        if self.overlay_hwnd and user32.IsWindow(self.overlay_hwnd):
+            self._update_overlay()
+        else:
+            self.overlay_hwnd = None
+            if self._create_overlay_window():
+                self._attach_overlay()
+
     # -- 公開 API ------------------------------------------------------
 
     def start(self) -> LiveResult:
@@ -686,6 +874,10 @@ class LiveWallpaper:
             if not played.ok:
                 return played
             self._start_overlay()
+        if backend == "frames":
+            # 最初の描画からウィジェットが出るよう、層を用意する
+            # （mpv 方式では _start_overlay の中で用意される）。
+            self.refresh_widgets()
         self._started_at = time.monotonic()
         message = f"動く壁紙を開始しました（形式: {form}、再生: {backend}）"
         if backend == "mpv":
@@ -734,6 +926,16 @@ class LiveWallpaper:
         finally:
             self.stop()
         return LiveResult(True, "動く壁紙を終了しました")
+
+    def pump_messages(self) -> None:
+        """開始済みセッションのメッセージループだけを回す。
+
+        run() と違い start() は呼ばない。watch やトレイのように
+        開始（start_live_wallpaper）と常駐を別々に扱う経路が、
+        別スレッドでこれを回すことで、フレーム描画とウィジェット
+        更新のタイマーの合図をセッションへ届ける。stop() で終わる。
+        """
+        self._message_loop()
 
     # -- フレーム方式の用意 --------------------------------------------
 
@@ -843,16 +1045,13 @@ class LiveWallpaper:
     def _start_overlay(self) -> None:
         """mpv 方式で、エリアの重ね表示の窓を用意する。
 
-        重ねるエリアが無ければ窓は作らない。窓が作れなくても
-        動画の再生は続ける（重ね表示の有無は self.overlay_hwnd と
-        開始メッセージで分かる形にする）。
+        重ねる物（エリア・ウィジェット）が無ければ窓は作らない。
+        窓が作れなくても動画の再生は続ける（重ね表示の有無は
+        self.overlay_hwnd と開始メッセージで分かる形にする）。
         """
         if not needs_area_overlay(self.backend):
             return
-        _vx, _vy, width, height = self.cover_rect()
-        self._overlay_image = build_overlay_image(
-            self.groups, width, height, self.config
-        )
+        self._overlay_image = self._build_full_overlay()
         if self._overlay_image is None:
             return
         if self._create_overlay_window():
@@ -1084,6 +1283,8 @@ class LiveWallpaper:
                 self._paint()
             elif wparam == _TIMER_WATCH:
                 self._ensure_attached()
+            elif wparam == _TIMER_WIDGETS:
+                self._on_widget_timer()
             return 0
         if msg == _WM_DESTROY:
             return 0
@@ -1103,7 +1304,9 @@ class LiveWallpaper:
         elapsed = time.monotonic() - self._started_at
         index = frame_index_at(elapsed, self._plan.interval,
                                len(self._frames))
-        image = self._frames[index]
+        image = composite_widget_layer(
+            self._frames[index], self._widget_image
+        )
         try:
             from PIL import ImageWin
         except ImportError:
@@ -1127,6 +1330,10 @@ class LiveWallpaper:
         if self.backend == "frames" and self._plan is not None:
             interval_ms = max(10, int(self._plan.interval * 1000))
             user32.SetTimer(self.hwnd, _TIMER_FRAME, interval_ms, None)
+        widget_interval = self.widget_refresh_interval()
+        if widget_interval is not None:
+            widget_ms = max(100, int(widget_interval * 1000))
+            user32.SetTimer(self.hwnd, _TIMER_WIDGETS, widget_ms, None)
 
         class MSG(ctypes.Structure):
             _fields_ = [
@@ -1182,17 +1389,21 @@ class LiveWallpaper:
 
 
 def start_live_wallpaper(video_path, groups=None, config=None,
-                         fps=None, monitors=None,
-                         monitor_lister=None) -> LiveWallpaper | LiveResult:
+                         fps=None, monitors=None, monitor_lister=None,
+                         widget_layer=None,
+                         widget_interval=None) -> LiveWallpaper | LiveResult:
     """動く壁紙を始める入口。
 
     成功したら開始済みの LiveWallpaper を返し（run() で常駐、
     stop() で終了）、始められなければ LiveResult(ok=False) を返す。
     monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
+    widget_layer / widget_interval はウィジェットの描画関数と
+    更新間隔（秒）で、静止画側と共用する。
     """
     session = LiveWallpaper(
         video_path, groups=groups, config=config, fps=fps,
         monitors=monitors, monitor_lister=monitor_lister,
+        widget_layer=widget_layer, widget_interval=widget_interval,
     )
     result = session.start()
     if not result.ok:
