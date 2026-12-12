@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""checkpoint.py（作業の控えと上限の状態）と、フック limit_gate.py のテスト。ネットワークは使わない。"""
+"""checkpoint.py（作業の控えと上限の状態）と、フック limit_gate.py のテスト。ネットワークは使わない。
+
+確かめること:
+  - 控えは、消すまで見せ続け、コミットに入らない。次の一手の無い控えは書けない
+  - 上限の記録は、しばらくのあいだだけ信じる。上限の知らせを覚え、自律のサイクルの、立てる呼び出しだけを止める
+  - ユーザーが指示した作業は止めない。古い記録では止めない。待つ・実装を止める、とは言わない
+  - 戻る時刻を、知らせから読む。人の発言の中の語では止めない
+  - セッションの始めに控えを見せる。害の無い入力と壊れた入力には黙る
+"""
 
 import json
 import os
@@ -22,6 +30,14 @@ HOOK = HERE.parent / "hooks" / "limit_gate.py"
 # 上限で担当が止まったときに、親のターンを始めた知らせの文（本物の形。ID は伏せた）
 NOTICE = ("<task-notification><status>failed</status><summary>Agent \"担当\" failed: Agent terminated early due to an API error: "
           "You've hit your weekly limit · resets Dec 11, 3pm (UTC) (error type rate_limit, HTTP 429)</summary></task-notification>")
+
+
+def live_notice():
+    """戻る時刻が、いまから 3 日先の知らせ。見本の日付のままだと、その日を過ぎたあとに「戻った」と読まれてテストが落ちる。"""
+    when = datetime.fromtimestamp(time.time() + 3 * 86400, timezone.utc)
+    return NOTICE.replace("Dec 11, 3pm (UTC)", f"{when:%b} {when.day}, 3pm (UTC)")
+
+
 ROUTINE = "o/r の long-dev。今日の日付（JST）で次を順にやる。\n1. 報告\n2. まとめ\n3. 開発"
 
 
@@ -111,7 +127,7 @@ class Checkpoint(Base):
 class LimitGate(Base):
     def test_limit_notice_is_remembered_and_spawning_is_stopped_in_the_cycle(self):
         # 上限で止まった知らせを受けたら、自律のサイクルの、エージェントとセッションを立てる呼び出しを止める。ほかのツールは止めない
-        code, out, _ = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": NOTICE})
+        code, out, _ = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": live_notice()})
         self.assertEqual(code, 0)
         self.assertIn("rejected", out)
         self.assertEqual(len(out.strip().splitlines()), 1)
@@ -126,7 +142,7 @@ class LimitGate(Base):
 
     def test_work_the_user_asked_for_is_not_stopped(self):
         # 節約の決まりは、ユーザーが指示した作業を止める理由にならない。注意を 1 行出して通す
-        self.hook({"hook_event_name": "UserPromptSubmit", "prompt": NOTICE})
+        self.hook({"hook_event_name": "UserPromptSubmit", "prompt": live_notice()})
         asked = [human(ROUTINE), notified(), human("B-048 を直して。担当を着けて"), notified()]  # 通知で起きたターンも、前の区切りが人の一言
         for rows, marker in ((asked, True), (asked[2:3], True), ([human(ROUTINE)], False), ([notified()], True)):
             code, out, err = self.spawn(rows, marker=marker)
@@ -157,7 +173,7 @@ class LimitGate(Base):
 
     def test_no_line_tells_to_wait_or_to_stop_implementing(self):
         # 上限は、待つ理由にも、実装を止める理由にもならない。立てられないあいだは、親が自分で実装を続ける
-        _, prompt, _ = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": NOTICE})
+        _, prompt, _ = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": live_notice()})
         _, _, block = self.spawn([human(ROUTINE)])
         _, start, _ = self.hook({"hook_event_name": "SessionStart", "source": "resume"})
         for line in (prompt, block, start):
