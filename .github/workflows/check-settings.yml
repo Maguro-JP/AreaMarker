@@ -1,0 +1,26 @@
+name: Settings tests
+on:
+  pull_request:
+    paths:
+      - 'areamarker/config.py'
+      - 'areamarker/settings.py'
+      - 'tests/test_settings*.py'
+      - '.github/workflows/check-settings.yml'
+      - 'pyproject.toml'
+permissions:
+  contents: read
+jobs:
+  settings:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - run: python -m unittest discover -s tests -p "test_settings*.py"
