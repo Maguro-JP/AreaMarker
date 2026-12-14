@@ -93,6 +93,7 @@ def _is_windows() -> bool:
 # --- Windows 実装（ctypes） -------------------------------------------
 
 # Win32 の定数
+_WM_NULL = 0x0000
 _WM_DESTROY = 0x0002
 _WM_RBUTTONUP = 0x0205
 _WM_APP = 0x8000
@@ -162,9 +163,55 @@ class _MSG(ctypes.Structure):
     ]
 
 
-def _load_icon() -> int:
+def _bind(dll, api: str, result, *args) -> None:
+    function = getattr(dll, api)
+    function.restype = result
+    function.argtypes = args
+
+
+def _bind_user32(user32) -> None:
+    # ctypes assumes C int unless told otherwise. Win64 handles, WPARAM,
+    # LPARAM and LRESULT are pointer-sized, including inside the callback.
+    h, u, i = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int
+    w, l = ctypes.c_size_t, ctypes.c_ssize_t
+    ws, wp = ctypes.c_wchar_p, ctypes.c_void_p
+    pmsg = ctypes.POINTER(_MSG)
+    _bind(user32, "CreatePopupMenu", h)
+    _bind(user32, "AppendMenuW", i, h, u, w, ws)
+    _bind(user32, "TrackPopupMenu", i, h, u, i, i, i, h, wp)
+    _bind(user32, "DestroyMenu", i, h)
+    _bind(user32, "GetCursorPos", i, ctypes.POINTER(_POINT))
+    _bind(user32, "SetForegroundWindow", i, h)
+    _bind(user32, "PostMessageW", i, h, u, w, l)
+    _bind(user32, "PostQuitMessage", None, i)
+    _bind(user32, "DefWindowProcW", l, h, u, w, l)
+    _bind(user32, "RegisterClassW", ctypes.c_ushort, ctypes.POINTER(_WNDCLASSW))
+    _bind(user32, "CreateWindowExW", h, u, ws, ws, u, i, i, i, i, h, h, h, wp)
+    _bind(user32, "DestroyWindow", i, h)
+    _bind(user32, "GetMessageW", i, pmsg, h, u, u)
+    _bind(user32, "TranslateMessage", i, pmsg)
+    _bind(user32, "DispatchMessageW", l, pmsg)
+    _bind(user32, "LoadImageW", h, h, ws, u, i, i, u)
+    _bind(user32, "LoadIconW", h, h, wp)
+    _bind(user32, "MessageBoxW", i, h, ws, ws, u)
+
+
+def _create_menu(user32, watching: bool):
+    menu = user32.CreatePopupMenu()
+    if not menu:
+        raise OSError("トレイメニューを作成できませんでした")
+    try:
+        for item in build_menu(watching):
+            if not user32.AppendMenuW(menu, _MF_STRING, item.command_id, item.label):
+                raise OSError(f"メニュー項目「{item.label}」を追加できませんでした")
+    except Exception:
+        user32.DestroyMenu(menu)
+        raise
+    return menu
+
+
+def _load_icon(user32) -> int:
     """同梱アイコンを読み込む。失敗したら標準アイコンに落とす。"""
-    user32 = ctypes.windll.user32
     path = icon_path()
     if os.path.isfile(path):
         handle = user32.LoadImageW(
@@ -172,7 +219,7 @@ def _load_icon() -> int:
         )
         if handle:
             return handle
-    return user32.LoadIconW(None, ctypes.cast(_IDI_APPLICATION, ctypes.c_wchar_p))
+    return user32.LoadIconW(None, _IDI_APPLICATION)
 
 
 def run_tray(handlers=None) -> TrayResult:
@@ -190,25 +237,30 @@ def run_tray(handlers=None) -> TrayResult:
         )
 
     handlers = dict(handlers or {})
-    user32 = ctypes.windll.user32
-    shell32 = ctypes.windll.shell32
-    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _bind_user32(user32)
+    _bind(kernel32, "GetModuleHandleW", ctypes.c_void_p, ctypes.c_wchar_p)
+    _bind(shell32, "Shell_NotifyIconW", ctypes.c_int,
+          ctypes.c_uint, ctypes.POINTER(_NOTIFYICONDATAW))
 
     state = {"watching": False, "hwnd": None}
 
     def show_menu(hwnd) -> None:
         point = _POINT()
-        user32.GetCursorPos(ctypes.byref(point))
-        menu = user32.CreatePopupMenu()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            raise OSError("メニューを開く位置を取得できませんでした")
+        menu = _create_menu(user32, state["watching"])
         try:
-            for item in build_menu(state["watching"]):
-                user32.AppendMenuW(menu, _MF_STRING, item.command_id, item.label)
             user32.SetForegroundWindow(hwnd)
             command = user32.TrackPopupMenu(
                 menu, _TPM_RIGHTBUTTON | _TPM_RETURNCMD, point.x, point.y, 0, hwnd, None
             )
         finally:
             user32.DestroyMenu(menu)
+            # Win32 requires a benign posted message after a tray popup.
+            user32.PostMessageW(hwnd, _WM_NULL, 0, 0)
         if not command:
             return
         action = dispatch(int(command), handlers, state["watching"])
@@ -228,7 +280,12 @@ def run_tray(handlers=None) -> TrayResult:
     def _wndproc(hwnd, message, wparam, lparam):
         if message == _CALLBACK_MESSAGE:
             if lparam == _WM_RBUTTONUP:
-                show_menu(hwnd)
+                try:
+                    show_menu(hwnd)
+                except Exception as exc:
+                    # The packaged app has no console. Don't silently swallow
+                    # menu creation errors (or an exception in a selected item).
+                    user32.MessageBoxW(hwnd, str(exc), "AreaMarker", 0x10)
             return 0
         if message == _WM_DESTROY:
             user32.PostQuitMessage(0)
@@ -256,7 +313,7 @@ def run_tray(handlers=None) -> TrayResult:
         return TrayResult(False, f"トレイ用ウィンドウの作成に失敗しました (エラー {code})")
     state["hwnd"] = hwnd
 
-    hicon = _load_icon()
+    hicon = _load_icon(user32)
     data = _NOTIFYICONDATAW()
     data.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
     data.hWnd = hwnd
