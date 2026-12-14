@@ -28,7 +28,7 @@ class InstalledPathTest(unittest.TestCase):
     def run_tray(self, *argv):
         paths = []
         def observe(args):
-            paths.append((Path.cwd(), args.config))
+            paths.append((Path.cwd().resolve(), args.config))
             return 0
         with patch.object(cli, "_cmd_tray", side_effect=observe):
             self.assertEqual(cli.main(list(argv)), 0)
@@ -39,7 +39,7 @@ class InstalledPathTest(unittest.TestCase):
         self.assertTrue(self.profile.is_dir())
         saved = settings.load_settings()
         saved["width"] = 640
-        self.assertEqual(settings.save_settings(saved), (self.profile / "areamarker.json").resolve())
+        self.assertEqual(settings.save_settings(saved).resolve(), (self.profile / "areamarker.json").resolve())
         self.assertEqual(settings.load_settings()["width"], 640)
         self.assertFalse((self.initial / "areamarker.json").exists())
 
@@ -71,7 +71,7 @@ class InstalledPathTest(unittest.TestCase):
                 self.assertEqual(cli.main(["--installed"]), 1)
                 tray.assert_not_called()
                 error.assert_called_once()
-                self.assertEqual(Path.cwd(), self.initial.resolve())
+                self.assertEqual(Path.cwd().resolve(), self.initial.resolve())
 
     def test_help_does_not_create_profile(self):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:
