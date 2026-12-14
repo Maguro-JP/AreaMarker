@@ -26,6 +26,7 @@ tray のいずれでも動画や静止画の監視よりフォトフレームの
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import threading
@@ -34,6 +35,7 @@ from pathlib import Path
 
 from .apply import screen_size, set_wallpaper
 from .config import (
+    CONFIG_FILENAME,
     animation_enabled,
     animation_frames,
     area_enabled,
@@ -807,6 +809,33 @@ def _cmd_tray(args) -> int:
     return 0 if result.ok else 1
 
 
+def _prepare_installed_cwd(args) -> None:
+    """Resolve the launching user's folder, not the installer account's."""
+    if not args.installed or args.config is not None:
+        return
+    data_root = os.environ.get("LOCALAPPDATA")
+    if not data_root or not Path(data_root).is_absolute():
+        raise OSError("LOCALAPPDATA を取得できません")
+    profile = Path(data_root) / "Maguro-JP" / "AreaMarker"
+    if not (profile / CONFIG_FILENAME).is_file() and (Path.cwd() / CONFIG_FILENAME).is_file():
+        # Keep the legacy configuration and its relative paths. Do not move it.
+        return
+    profile.mkdir(parents=True, exist_ok=True)
+    os.chdir(profile)
+
+
+def _show_installed_path_error(error: OSError) -> None:
+    message = f"AreaMarker の作業フォルダーを開けません。\n{error}"
+    if os.name == "nt":
+        from ctypes import c_uint, c_void_p, c_wchar_p, windll
+
+        show = windll.user32.MessageBoxW
+        show.argtypes = (c_void_p, c_wchar_p, c_wchar_p, c_uint)
+        show(None, message, "AreaMarker", 0x10)
+    else:
+        print(message)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="areamarker",
@@ -817,6 +846,7 @@ def main(argv=None) -> int:
         default=None,
         help="設定ファイルのパス (既定: ./areamarker.json)",
     )
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("build", help="壁紙画像を作って PNG で保存する")
     sub.add_parser("apply", help="壁紙画像を作ってデスクトップに設定する")
@@ -834,6 +864,11 @@ def main(argv=None) -> int:
         help="タスクトレイに常駐する (Windows のみ)",
     )
     args = parser.parse_args(argv)
+    try:
+        _prepare_installed_cwd(args)
+    except OSError as exc:
+        _show_installed_path_error(exc)
+        return 1
     if args.command is None:
         # 引数なし起動 (exe の直接起動を含む) の既定動作はトレイ常駐
         args.command = "tray"

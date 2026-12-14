@@ -1,0 +1,89 @@
+"""Check the real CLI with actual directories; mock only command dispatch."""
+import contextlib
+import io
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from areamarker import cli, settings
+
+
+class InstalledPathTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name)
+        self.initial = base / "installed"
+        self.initial.mkdir()
+        self.data = base / "local data"
+        self.profile = self.data / "Maguro-JP" / "AreaMarker"
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.initial)
+        env = patch.dict(os.environ, {"LOCALAPPDATA": str(self.data)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_tray(self, *argv):
+        paths = []
+        def observe(args):
+            paths.append((Path.cwd(), args.config))
+            return 0
+        with patch.object(cli, "_cmd_tray", side_effect=observe):
+            self.assertEqual(cli.main(list(argv)), 0)
+        return paths
+
+    def test_clean_shortcut(self):
+        self.assertEqual(self.run_tray("--installed"), [(self.profile.resolve(), None)])
+        self.assertTrue(self.profile.is_dir())
+        saved = settings.load_settings()
+        saved["width"] = 640
+        self.assertEqual(settings.save_settings(saved), (self.profile / "areamarker.json").resolve())
+        self.assertEqual(settings.load_settings()["width"], 640)
+        self.assertFalse((self.initial / "areamarker.json").exists())
+
+    def test_portable_and_explicit_config(self):
+        self.assertEqual(self.run_tray(), [(self.initial.resolve(), None)])
+        self.assertEqual(self.run_tray("--installed", "--config", "other.json"),
+                         [(self.initial.resolve(), "other.json")])
+        self.assertFalse(self.profile.exists())
+
+    def test_existing_config_is_not_moved(self):
+        legacy = self.initial / "areamarker.json"
+        legacy.write_bytes(b"{}")
+        self.assertEqual(self.run_tray("--installed"), [(self.initial.resolve(), None)])
+        self.assertEqual(legacy.read_bytes(), b"{}")
+        self.assertFalse(self.profile.exists())
+        self.profile.mkdir(parents=True)
+        saved = self.profile / "areamarker.json"
+        saved.write_bytes(b'{"video_fps":20}')
+        self.assertEqual(self.run_tray("--installed"), [(self.profile.resolve(), None)])
+        self.assertEqual(saved.read_bytes(), b'{"video_fps":20}')
+        self.assertEqual(legacy.read_bytes(), b"{}")
+
+    def test_invalid_or_blocked_directory_does_not_launch_tray(self):
+        self.data.write_bytes(b"not a directory")
+        for value in ("", "relative/path", str(self.data)):
+            with self.subTest(value=value), patch.dict(os.environ, {"LOCALAPPDATA": value}), \
+                    patch.object(cli, "_cmd_tray") as tray, \
+                    patch.object(cli, "_show_installed_path_error") as error:
+                self.assertEqual(cli.main(["--installed"]), 1)
+                tray.assert_not_called()
+                error.assert_called_once()
+                self.assertEqual(Path.cwd(), self.initial.resolve())
+
+    def test_help_does_not_create_profile(self):
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            cli.main(["--installed", "--help"])
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertFalse(self.profile.exists())
+
+    def test_shortcut_and_postinstall_parameters(self):
+        script = (Path(__file__).resolve().parents[1] / "installer" / "areamarker.iss").read_text(
+            encoding="utf-8"
+        )
+        entries = [line for line in script.splitlines() if 'Filename: "{app}' in line]
+        self.assertEqual(len(entries), 3)
+        self.assertTrue(all('Parameters: "--installed"' in entry for entry in entries))
+        self.assertTrue(all("{localappdata}" not in entry.lower() for entry in entries))
