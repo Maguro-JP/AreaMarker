@@ -26,9 +26,11 @@ tray のいずれでも動画や静止画の監視よりフォトフレームの
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -809,6 +811,54 @@ def _cmd_tray(args) -> int:
     return 0 if result.ok else 1
 
 
+def _seed_installed_config(legacy: Path, target: Path) -> None:
+    """Seed a new user profile without modifying the source or replacing a profile."""
+    try:
+        data = json.loads(legacy.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON object required")
+
+        def original_path(value, expand_user=False):
+            if not isinstance(value, str) or not value:
+                return value
+            path = Path(value)
+            if expand_user:
+                path = path.expanduser()
+            return value if path.is_absolute() else str(legacy.parent / path)
+
+        if "background" in data:
+            data["background"] = original_path(data["background"])
+        photos = data.get("photoframe")
+        if isinstance(photos, dict):
+            if "source_folder" in photos:
+                photos["source_folder"] = original_path(photos["source_folder"], True)
+            if isinstance(photos.get("images"), list):
+                photos["images"] = [original_path(p, True) for p in photos["images"]]
+            if isinstance(photos.get("per_image"), dict):
+                photos["per_image"] = {
+                    original_path(p, True): value for p, value in photos["per_image"].items()
+                }
+        # Relative output remains relative: new rendered files belong in the user profile.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.close()
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    if not target.is_file():
+                        raise
+            finally:
+                stream.close()
+                temporary.unlink(missing_ok=True)
+    except (ValueError, RuntimeError) as exc:
+        raise OSError(f"旧設定を読み込めません: {legacy}: {exc}") from exc
+
+
 def _prepare_installed_cwd(args) -> None:
     """Resolve the launching user's folder, not the installer account's."""
     if not args.installed or args.config is not None:
@@ -817,10 +867,11 @@ def _prepare_installed_cwd(args) -> None:
     if not data_root or not Path(data_root).is_absolute():
         raise OSError("LOCALAPPDATA を取得できません")
     profile = Path(data_root) / "Maguro-JP" / "AreaMarker"
-    if not (profile / CONFIG_FILENAME).is_file() and (Path.cwd() / CONFIG_FILENAME).is_file():
-        # Keep the legacy configuration and its relative paths. Do not move it.
-        return
+    legacy = Path.cwd() / CONFIG_FILENAME
+    target = profile / CONFIG_FILENAME
     profile.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() and legacy.is_file():
+        _seed_installed_config(legacy, target)
     os.chdir(profile)
 
 

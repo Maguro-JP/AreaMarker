@@ -1,6 +1,7 @@
 """Check the real CLI with actual directories; mock only command dispatch."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -49,18 +50,35 @@ class InstalledPathTest(unittest.TestCase):
                          [(self.initial.resolve(), "other.json")])
         self.assertFalse(self.profile.exists())
 
-    def test_existing_config_is_not_moved(self):
+    def test_upgrade_loads_then_saves_in_profile_without_touching_legacy(self):
         legacy = self.initial / "areamarker.json"
-        legacy.write_bytes(b"{}")
-        self.assertEqual(self.run_tray("--installed"), [(self.initial.resolve(), None)])
-        self.assertEqual(legacy.read_bytes(), b"{}")
-        self.assertFalse(self.profile.exists())
-        self.profile.mkdir(parents=True)
-        saved = self.profile / "areamarker.json"
-        saved.write_bytes(b'{"video_fps":20}')
+        original = b'{"width":800,"background":"assets/back.png","output":"result.png","photoframe":{"source_folder":"photos","images":["photos/a.png"],"per_image":{"photos/a.png":{"enabled":false}}}}'
+        legacy.write_bytes(original)
         self.assertEqual(self.run_tray("--installed"), [(self.profile.resolve(), None)])
-        self.assertEqual(saved.read_bytes(), b'{"video_fps":20}')
-        self.assertEqual(legacy.read_bytes(), b"{}")
+        saved = settings.load_settings()
+        self.assertEqual(saved["width"], 800)
+        self.assertEqual(saved["background"], str(self.initial / "assets/back.png"))
+        photo_path = str(self.initial / "photos/a.png")
+        self.assertEqual(saved["photoframe"]["source_folder"], str(self.initial / "photos"))
+        self.assertEqual(saved["photoframe"]["images"], [photo_path])
+        self.assertFalse(saved["photoframe"]["per_image"][photo_path]["enabled"])
+        self.assertEqual(json.loads((self.profile / "areamarker.json").read_text())["output"], "result.png")
+        saved["width"] = 640
+        settings.save_settings(saved)
+        os.chdir(self.initial)
+        self.assertEqual(self.run_tray("--installed"), [(self.profile.resolve(), None)])
+        self.assertEqual(settings.load_settings()["width"], 640)
+        self.assertEqual(legacy.read_bytes(), original)
+
+    def test_malformed_legacy_is_not_replaced(self):
+        legacy = self.initial / "areamarker.json"
+        legacy.write_bytes(b"[")
+        with patch.object(cli, "_cmd_tray") as tray, patch.object(cli, "_show_installed_path_error") as err:
+            self.assertEqual(cli.main(["--installed"]), 1)
+            tray.assert_not_called()
+            err.assert_called_once()
+        self.assertEqual(legacy.read_bytes(), b"[")
+        self.assertFalse((self.profile / "areamarker.json").exists())
 
     def test_invalid_or_blocked_directory_does_not_launch_tray(self):
         self.data.write_bytes(b"not a directory")
@@ -86,4 +104,5 @@ class InstalledPathTest(unittest.TestCase):
         entries = [line for line in script.splitlines() if 'Filename: "{app}' in line]
         self.assertEqual(len(entries), 3)
         self.assertTrue(all('Parameters: "--installed"' in entry for entry in entries))
+        self.assertTrue(all('WorkingDir: "{app}"' in entry for entry in entries))
         self.assertTrue(all("{localappdata}" not in entry.lower() for entry in entries))
