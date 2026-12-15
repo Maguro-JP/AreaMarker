@@ -363,7 +363,8 @@ def _apply_slide(image, frames, cfg: dict):
             time.sleep(1 / 30)
     result = set_wallpaper(out)
     previous = out.parent / (out.stem + "-previous.png")
-    _remember_previous(out, previous)
+    if result.ok:
+        _remember_previous(out, previous)
     return result
 
 
@@ -388,7 +389,10 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
         return _render_slide(slide, cfg)
 
     def apply_slide(image, frames):
-        _apply_slide(image, frames, cfg)
+        result = _apply_slide(image, frames, cfg)
+        if not result.ok:
+            print(result.message)
+        return result.ok
 
     return run_photoframe_cycle(
         section, render_slide, apply_slide, stop_event=stop_event

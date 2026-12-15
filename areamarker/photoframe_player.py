@@ -110,7 +110,8 @@ def run_photoframe_cycle(
     section は photoframe 節（核の normalize を通す前でもよい）。
     render_slide(slide) はその Slide の壁紙画像（PIL Image）を返し、
     apply_slide(image, frames) は演出フレーム列を挟んで画像を
-    表示する。表示の間隔は Slide.interval で、stop_event があれば
+    表示する。False を返したときは表示枚数に含めず再生を止める。
+    表示の間隔は Slide.interval で、stop_event があれば
     event.wait で、無ければ sleep_fn で待つ（どちらも無ければ
     time.sleep）。stop_event が立ったら、待機の途中でも止まる。
     max_slides を渡すとその枚数で止まる（試験用）。
@@ -140,7 +141,8 @@ def run_photoframe_cycle(
             continue
         failed.clear()
         frames = frames_between(previous, image, slide, seed=seed)
-        apply_slide(image, frames)
+        if apply_slide(image, frames) is False:
+            break
         shown += 1
         previous = image
         if max_slides is not None and shown >= max_slides:

@@ -81,7 +81,8 @@ class PipelineTest(unittest.TestCase):
             "colors": {"エリア": "#112233"},
         }
 
-    def test_build_wallpaper_runs_pipeline_in_order(self):
+    @mock.patch.object(cli, "_positioned_groups", return_value=None)
+    def test_build_wallpaper_runs_pipeline_in_order(self, _positioned_groups):
         result = cli.build_wallpaper(self.config)
         self.assertEqual(str(result), self.out)
         self.assertEqual(self.image.saved_to, self.out)
@@ -124,7 +125,8 @@ class PipelineTest(unittest.TestCase):
             code = cli.main(["apply"])
         self.assertEqual(code, 1)
 
-    def test_build_without_config_uses_screen_size(self):
+    @mock.patch.object(cli, "_positioned_groups", return_value=None)
+    def test_build_without_config_uses_screen_size(self, _positioned_groups):
         cfg = {"width": None, "height": None, "output": self.out, "colors": {}}
         with mock.patch.object(cli, "screen_size", return_value=(1600, 900)):
             cli.build_wallpaper(cfg)
