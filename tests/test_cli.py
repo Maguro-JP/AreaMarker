@@ -1,5 +1,7 @@
 """cli.py の試験。scan / areas / render は差し替え (モック) で流れを確かめる。"""
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -259,6 +261,16 @@ class WatchCommandTest(unittest.TestCase):
         self.assertIsNone(first["old_image_path"])
         self.assertIsNotNone(second["old_image_path"])
         self.assertTrue(second["old_image_path"].endswith("-previous.png"))
+
+    def test_watch_rejected_wallpaper_is_not_reported_or_reused(self):
+        self.set_wallpaper = lambda path: ApplyResult(False, "simulated rejection")
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.run_watch()
+        output = stdout.getvalue()
+        self.assertEqual(output.count("壁紙を設定できませんでした: simulated rejection"), 2)
+        self.assertNotIn("壁紙を設定しました", output)
+        self.assertNotIn("壁紙を更新しました", output)
+        self.assertTrue(all(call["old_image_path"] is None for call in self.animated_calls))
 
     def test_watch_loop_receives_config_interval(self):
         code = self.run_watch()

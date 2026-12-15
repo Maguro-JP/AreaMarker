@@ -468,7 +468,8 @@ def _animated_apply(new_path, cfg):
     previous = new_path.parent / (new_path.stem + "-previous.png")
     if not animation_enabled(cfg):
         result = set_wallpaper(new_path)
-        _remember_previous(new_path, previous)
+        if result.ok:
+            _remember_previous(new_path, previous)
         return result
     frames_dir = new_path.parent / (new_path.stem + "-frames")
     old = previous if previous.is_file() else None
@@ -484,8 +485,10 @@ def _animated_apply(new_path, cfg):
         old_image_path=old,
         count=animation_frames(cfg),
     )
-    _remember_previous(new_path, previous)
-    return results[-1] if results else None
+    result = results[-1] if results else None
+    if result is not None and result.ok:
+        _remember_previous(new_path, previous)
+    return result
 
 
 def _cmd_watch(args) -> int:
@@ -529,12 +532,17 @@ def _cmd_watch(args) -> int:
             _pump_live(live)
             print("動く壁紙の再生を始めました")
 
-    if live is None:
+    def refresh_static(success_message):
         out = build_wallpaper(cfg)
         result = _animated_apply(out, cfg)
-        print(f"壁紙を設定しました: {out}")
-        if result is not None and not result.ok:
-            print(result.message)
+        if result is not None and result.ok:
+            print(f"{success_message}: {out}")
+        else:
+            detail = result.message if result is not None else "適用結果がありません"
+            print(f"壁紙を設定できませんでした: {detail}")
+
+    if live is None:
+        refresh_static("壁紙を設定しました")
     print(
         f"デスクトップの変化を監視しています"
         f"（{interval} 秒間隔、Ctrl+C で終了）"
@@ -552,17 +560,13 @@ def _cmd_watch(args) -> int:
                 print(
                     f"動く壁紙を始し直せませんでした: {started.message}"
                 )
-                updated = build_wallpaper(cfg)
-                _animated_apply(updated, cfg)
-                print(f"静止画の壁紙に切り替えました: {updated}")
+                refresh_static("静止画の壁紙に切り替えました")
             else:
                 live = started
                 _pump_live(live)
                 print("変化を検出して動く壁紙を作り直しました")
             return
-        updated = build_wallpaper(cfg)
-        _animated_apply(updated, cfg)
-        print(f"変化を検出して壁紙を更新しました: {updated}")
+        refresh_static("変化を検出して壁紙を更新しました")
 
     try:
         watch_loop(on_change=on_change, interval=interval)
