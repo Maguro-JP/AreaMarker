@@ -632,8 +632,7 @@ class _TrayController:
 
     監視は別スレッドで watch_loop を回し、「監視の開始／停止」で
     開始と停止を切り替える。トレイ側 (tray.run_tray) はメニューの
-    ラベル用の状態を自分で持つため、ここでは実際の開始／停止だけを
-    状態に合わせて行う。
+    ラベルもこのコントローラーの実際の稼働状態を読む。
 
     背景に動画が指定されている場合は、「作り直し」が動く壁紙の
     始し直しになり、「監視の開始／停止」が動く壁紙の再生の
@@ -675,11 +674,43 @@ class _TrayController:
             return True
         if self._pf_thread is not None and self._pf_thread.is_alive():
             return True
-        return self._thread is not None and self._thread.is_alive()
+        return any(t is not None and t.is_alive() for t in (self._thread, self._live_thread))
+
+    def _mode(self):
+        if photoframe_enabled(self._cfg):
+            return "photo"
+        if background_video(self._cfg) is not None:
+            return "video"
+        return "static"
+
+    @staticmethod
+    def _wait_worker(thread):
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+            if thread.is_alive():
+                raise RuntimeError("前の壁紙処理を停止中です。少し待って再試行してください")
+
+    def _stop_static(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+        self._wait_worker(self._thread)
+        self._thread = None
+        self._stop_event = None
+
+    def _stop_all(self):
+        # Send all stop signals before waiting on whichever backend was active.
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._pf_stop is not None:
+            self._pf_stop.set()
+        self._stop_live()
+        self._stop_photoframe()
+        self._stop_static()
 
     def _stop_photoframe(self):
         if self._pf_stop is not None:
             self._pf_stop.set()
+        self._wait_worker(self._pf_thread)
         self._pf_thread = None
         self._pf_stop = None
 
@@ -700,6 +731,7 @@ class _TrayController:
         if self._live is not None:
             self._live.stop()
             self._live = None
+        self._wait_worker(self._live_thread)
         self._live_thread = None
 
     def _restart_live(self):
@@ -708,71 +740,67 @@ class _TrayController:
 
         self._stop_live()
         started = _start_live(self._cfg)
-        if not isinstance(started, LiveResult):
+        if isinstance(started, LiveResult):
+            raise RuntimeError(started.message)
+        else:
             self._live = started
             # トレイの常駐ではセッションのメッセージループが回らない
             # ため、タイマーの合図を届ける pump を別スレッドで回す。
             self._live_thread = _pump_live(started)
 
     def rebuild(self):
-        if photoframe_enabled(self._cfg):
-            self._stop_live()
-            self._start_photoframe()
+        mode = self._mode()
+        if mode != "static":
+            self._stop_all()
+            self._start_current()
             return
-        if background_video(self._cfg) is not None:
-            self._restart_live()
-            return
+        # A normal static rebuild need not stop its own watch worker.
         self._stop_live()
+        self._stop_photoframe()
         out = build_wallpaper(self._cfg)
         _animated_apply(out, self._cfg)
 
     def open_settings(self):
         from .settings import open_settings
 
-        live_was_running = self._live is not None
-        pf_was_running = (
-            self._pf_thread is not None and self._pf_thread.is_alive()
-        )
+        old = self._cfg
+        was_running = self.watching
         open_settings(self._config_path)
-        # 設定が変わっているかもしれないので読み直す
-        self._cfg = load_config(self._config_path)
-        if pf_was_running:
-            # フォトフレームの設定が変わった可能性があるので、
-            # 有効なままなら新しい設定で始し直し、無効になったら止める
-            self._stop_photoframe()
-            if photoframe_enabled(self._cfg):
-                self._start_photoframe()
-        if live_was_running:
-            # 背景の設定が変わった可能性があるので、動画の背景が
-            # 続いている場合だけ新しい設定で始し直す
-            self._stop_live()
-            if background_video(self._cfg) is not None:
-                self._restart_live()
+        new = load_config(self._config_path)
+        if old == new:
+            return
+        self._cfg = new
+        self._stop_all()
+        if was_running:
+            self._start_current()
 
     def toggle_watch(self):
-        if photoframe_enabled(self._cfg):
-            if self._pf_thread is not None and self._pf_thread.is_alive():
-                self._stop_photoframe()
-            else:
-                self._start_photoframe()
-            return
-        if background_video(self._cfg) is not None:
-            if self._live is not None:
-                self._stop_live()
-            else:
-                self._restart_live()
-            return
         if self.watching:
-            self._stop_event.set()
-            self._thread = None
-            self._stop_event = None
+            self._stop_all()
+            return
+        self._stop_all()
+        self._start_current()
+
+    def _start_current(self):
+        mode = self._mode()
+        if mode == "photo":
+            self._start_photoframe()
+            return
+        if mode == "video":
+            self._restart_live()
             return
         from .watch import watch_loop
 
         self._stop_event = threading.Event()
 
+        cfg = self._cfg
+        stop_event = self._stop_event
+
         def on_change(_snapshot):
-            self.rebuild()
+            if not stop_event.is_set():
+                out = build_wallpaper(cfg)
+                if not stop_event.is_set():
+                    _animated_apply(out, cfg)
 
         self._thread = threading.Thread(
             target=watch_loop,
@@ -786,10 +814,7 @@ class _TrayController:
         self._thread.start()
 
     def quit(self):
-        self._stop_photoframe()
-        self._stop_live()
-        if self._stop_event is not None:
-            self._stop_event.set()
+        self._stop_all()
 
 
 def _cmd_tray(args) -> int:
@@ -802,7 +827,7 @@ def _cmd_tray(args) -> int:
     from .tray import run_tray
 
     controller = _TrayController(args.config)
-    result = run_tray(controller.handlers())
+    result = run_tray(controller.handlers(), watching=lambda: controller.watching)
     print(result.message)
     return 0 if result.ok else 1
 

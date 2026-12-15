@@ -371,8 +371,9 @@ class TrayCommandTest(unittest.TestCase):
 
         captured = {}
 
-        def fake_run_tray(handlers=None):
+        def fake_run_tray(handlers=None, *, watching=None):
             captured["handlers"] = handlers
+            captured["watching"] = watching
             return result
 
         with mock.patch.object(cli, "load_config", return_value=self.config), \

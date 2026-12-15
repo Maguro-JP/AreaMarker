@@ -36,7 +36,7 @@ class Library:
 
 
 class TrayWin64Test(unittest.TestCase):
-    def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False):
+    def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False, watching=None):
         hwnd, module, icon = (0x123400000012, 0x234500000056, 0x678900000078) if wide_window else (0x12, 0x56, 0x78)
         menu = 0x567800000034
         wndproc = []
@@ -95,7 +95,7 @@ class TrayWin64Test(unittest.TestCase):
         ):
             # Keep the callback thunk alive just as run_tray does.
             winfun.side_effect = lambda *types: ctypes.CFUNCTYPE(*types)
-            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings")})
+            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings")}, watching=watching)
         self.assertTrue(result.ok, result.message)
         self.assertEqual(destroyed, [menu])
         return added, posted, errors, selected
@@ -107,6 +107,11 @@ class TrayWin64Test(unittest.TestCase):
         self.assertEqual(posted[0][1], 0)
         self.assertEqual(errors, [])
         self.assertEqual(selected, ["settings"])
+
+    def test_popup_reads_authoritative_running_state(self):
+        added, _, errors, _ = self.run_popup(watching=lambda: True)
+        self.assertEqual(added, [(x.command_id, x.label) for x in tray.build_menu(True)])
+        self.assertEqual(errors, [])
 
     def test_wide_module_window_and_icon_handles_preserved(self):
         added, _, errors, selected = self.run_popup(wide_window=True)

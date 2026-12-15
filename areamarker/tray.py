@@ -222,13 +222,13 @@ def _load_icon(user32) -> int:
     return user32.LoadIconW(None, _IDI_APPLICATION)
 
 
-def run_tray(handlers=None) -> TrayResult:
+def run_tray(handlers=None, *, watching=None) -> TrayResult:
     """タスクトレイに常駐し、終了が選ばれるまでメッセージループを回す。
 
     handlers は動作の名前 -> 引数なし呼び出し可能オブジェクトの辞書。
     「終了」では handlers の quit を呼んだ上でループを抜ける。
     「監視の開始／停止」では内部の監視状態を反転させ、次回の
-    メニューのラベルに反映する。
+    メニューのラベルに反映する。watching を指定した場合は実際の稼働状態を表示する。
     Windows 以外では例外にせず TrayResult(ok=False) で知らせる。
     """
     if not _is_windows():
@@ -247,11 +247,14 @@ def run_tray(handlers=None) -> TrayResult:
 
     state = {"watching": False, "hwnd": None}
 
+    def is_watching():
+        return bool(watching()) if watching is not None else state["watching"]
+
     def show_menu(hwnd) -> None:
         point = _POINT()
         if not user32.GetCursorPos(ctypes.byref(point)):
             raise OSError("メニューを開く位置を取得できませんでした")
-        menu = _create_menu(user32, state["watching"])
+        menu = _create_menu(user32, is_watching())
         try:
             user32.SetForegroundWindow(hwnd)
             command = user32.TrackPopupMenu(
@@ -263,8 +266,8 @@ def run_tray(handlers=None) -> TrayResult:
             user32.PostMessageW(hwnd, _WM_NULL, 0, 0)
         if not command:
             return
-        action = dispatch(int(command), handlers, state["watching"])
-        if action == ACTION_TOGGLE_WATCH:
+        action = dispatch(int(command), handlers, is_watching())
+        if action == ACTION_TOGGLE_WATCH and watching is None:
             state["watching"] = not state["watching"]
         elif action == ACTION_QUIT:
             user32.PostMessageW(hwnd, _WM_DESTROY, 0, 0)
