@@ -1072,6 +1072,8 @@ class LiveWallpaper:
 
         user32 = _user32()
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         hinstance = kernel32.GetModuleHandleW(None)
 
         wndproc = ctypes.WINFUNCTYPE(
@@ -1089,7 +1091,7 @@ class LiveWallpaper:
                 ("cbWndExtra", ctypes.c_int),
                 ("hInstance", wintypes.HINSTANCE),
                 ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
+                ("hCursor", wintypes.HANDLE),
                 ("hbrBackground", wintypes.HBRUSH),
                 ("lpszMenuName", wintypes.LPCWSTR),
                 ("lpszClassName", wintypes.LPCWSTR),
@@ -1164,6 +1166,8 @@ class LiveWallpaper:
 
         user32 = _user32()
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         hinstance = kernel32.GetModuleHandleW(None)
 
         wndproc = ctypes.WINFUNCTYPE(
@@ -1181,7 +1185,7 @@ class LiveWallpaper:
                 ("cbWndExtra", ctypes.c_int),
                 ("hInstance", wintypes.HINSTANCE),
                 ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
+                ("hCursor", wintypes.HANDLE),
                 ("hbrBackground", wintypes.HBRUSH),
                 ("lpszMenuName", wintypes.LPCWSTR),
                 ("lpszClassName", wintypes.LPCWSTR),
