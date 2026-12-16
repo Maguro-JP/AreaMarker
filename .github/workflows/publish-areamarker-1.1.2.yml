@@ -136,13 +136,19 @@ jobs:
           "setup=$setup" >> $env:GITHUB_OUTPUT
           Write-Host "Created $setup"
 
+      - name: Stage both Windows packages in a flat artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-packages | Out-Null
+          Copy-Item "${{ steps.zip.outputs.zip }}" -Destination release-packages
+          Copy-Item "${{ steps.setup.outputs.setup }}" -Destination release-packages
+          if ((Get-ChildItem -File release-packages).Count -ne 2) { throw "Missing distribution file" }
+
       - name: Retain both Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: areamarker-1.1.2-windows-packages
-          path: |
-            ${{ steps.zip.outputs.zip }}
-            ${{ steps.setup.outputs.setup }}
+          path: release-packages/*
           if-no-files-found: error
 
   publish:
