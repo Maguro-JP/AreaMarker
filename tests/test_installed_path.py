@@ -80,6 +80,35 @@ class InstalledPathTest(unittest.TestCase):
         self.assertEqual(legacy.read_bytes(), b"[")
         self.assertFalse((self.profile / "areamarker.json").exists())
 
+    def test_upgrade_does_not_copy_or_execute_legacy_widget(self):
+        from areamarker.widgets import default_plugin_dir, load_widget_instances
+
+        legacy_config = self.initial / "areamarker.json"
+        original = b'{"widgets":[{"id":"legacy","type":"plugin:legacy"}]}'
+        legacy_config.write_bytes(original)
+        old_widgets = self.initial / "widgets"
+        old_widgets.mkdir()
+        old_file = old_widgets / "legacy.py"
+        # Valid module; an unexpected import is detected by the loader spy.
+        old_file.write_bytes(b"def draw(ctx): pass\n")
+        self.assertEqual(self.run_tray("--installed"), [(self.profile.resolve(), None)])
+        self.assertEqual(default_plugin_dir(), self.profile / "widgets")
+        self.assertFalse((self.profile / "widgets").exists())
+        with patch("areamarker.widgets._load_plugin_module") as importer:
+            load_widget_instances(cli.load_config()["widgets"])
+            importer.assert_not_called()
+        self.assertEqual(old_file.read_bytes(), b"def draw(ctx): pass\n")
+        self.assertEqual(legacy_config.read_bytes(), original)
+        self.assertEqual(default_plugin_dir(legacy_config), old_widgets)
+
+        # Confirm the documented copy restores the original configured widget.
+        restored = default_plugin_dir()
+        restored.mkdir()
+        (restored / old_file.name).write_bytes(old_file.read_bytes())
+        [widget] = load_widget_instances(cli.load_config()["widgets"])
+        self.assertIsNone(widget.error)
+        self.assertTrue(callable(widget.draw))
+
     def test_invalid_or_blocked_directory_does_not_launch_tray(self):
         self.data.write_bytes(b"not a directory")
         for value in ("", "relative/path", str(self.data)):
