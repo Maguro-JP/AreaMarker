@@ -2,7 +2,7 @@
 #
 # 起動のしかた:
 # - 手動: Actions 画面から tag 入力付きで実行 (workflow_dispatch)。
-#   既に公開済みの Release にも、ここから exe を後付けできる。
+#   既存の Release は変更せず、まだ公開されていないタグだけを対象にする。
 # - v* タグを push したとき: そのタグの Release へ自動で添付する
 #   (Release が無ければ作る)。
 #
@@ -50,9 +50,12 @@ jobs:
       - name: Resolve target tag
         id: tag
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $tag = "${{ inputs.tag }}"
-          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $tag = $env:INPUT_TAG
+          if (-not $tag) { $tag = $env:GITHUB_REF_NAME }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid stable release tag" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "Target tag: $tag"
 
@@ -163,10 +166,6 @@ jobs:
           $zip = "${{ steps.zip.outputs.zip }}"
           $setup = "${{ steps.setup.outputs.setup }}"
           gh release view $tag --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title $tag --generate-notes
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed." }
-          }
-          gh release upload $tag $zip $setup --clobber
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed." }
-          Write-Host "Attached $zip and $setup to release $tag."
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists; refusing to replace assets." }
+          gh release create $tag $zip $setup --verify-tag --title $tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Release with both assets could not be created." }

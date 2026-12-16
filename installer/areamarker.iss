@@ -11,11 +11,9 @@
 ; 未指定のときの既定値は下の #ifndef 側で、版を上げたら
 ; ここも合わせて直すこと。
 ;
-; 中身は zip 版 (AreaMarker-<tag>-windows.zip) と同じ PyInstaller の
-; onedir 一式で、インストール先が Program Files になる点だけが違う。
-; 設定ファイル areamarker.json はカレントディレクトリで探す作りの
-; ため、設定の保存先はインストール先ではなく作業フォルダ側になる
-; (zip 版で任意のフォルダに置いた場合と挙動が違う点に注意)。
+; Setup の入口は --installed を渡す。起動ユーザーの LOCALAPPDATA で
+; 設定と出力を扱い、旧設定があれば元を変更せず新しい保存先へ引き継ぐ。
+; ZIP 版と --config 指定時は従来どおり。
 
 #define MyAppName "AreaMarker"
 #ifndef MyAppVersion
@@ -56,8 +54,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\AreaMarker\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "--installed"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "--installed"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "--installed"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

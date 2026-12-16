@@ -52,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from uuid import uuid4
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -539,6 +540,28 @@ def _user32():
     user32.PeekMessageW.restype = wintypes.BOOL
     user32.TranslateMessage.restype = wintypes.BOOL
     user32.DispatchMessageW.restype = wintypes.LPARAM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.SetTimer.argtypes = [
+        wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p,
+    ]
+    user32.PeekMessageW.argtypes = [
+        ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
     return user32
 
 
@@ -626,6 +649,30 @@ def find_workerw():
     return (None, None)
 
 
+# Keep callbacks alive even if Windows refuses to unregister a live class.
+_NATIVE_CLASS_CALLBACKS = {}
+
+
+def _register_owned_class(user32, template, prefix, callback):
+    name = f"{prefix}_{uuid4().hex}"
+    template.lpszClassName = name
+    template.lpfnWndProc = callback
+    import ctypes
+
+    if not user32.RegisterClassExW(ctypes.byref(template)):
+        return None
+    registration = (name, template.hInstance)
+    _NATIVE_CLASS_CALLBACKS[registration] = callback
+    return registration
+
+
+def _unregister_owned_class(user32, registration):
+    if registration is not None and user32.UnregisterClassW(*registration):
+        _NATIVE_CLASS_CALLBACKS.pop(registration, None)
+        return None
+    return registration
+
+
 class LiveWallpaper:
     """動く壁紙の常駐セッション。
 
@@ -638,12 +685,21 @@ class LiveWallpaper:
     def __init__(self, video_path, groups=None, config=None,
                  fps=None, work_dir=None, monitors=None,
                  monitor_lister=None, widget_layer=None,
-                 widget_interval=None):
+                 widget_interval=None, stop_event=None):
         # monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
         # 省略時は enumerate_monitors() で実機のモニタを列挙する。
         self._monitors_override = monitors
         self._monitor_lister = monitor_lister
-        self.video_path = Path(video_path)
+        self.video_path = Path(video_path) if video_path is not None else None
+        self._effect_mode = (config or {}).get("animated_effect", "off")
+        self._effect = None
+        self._effect_base = None
+        self._effect_overlay = None
+        self._effect_bitmap = None
+        self._effect_error = None
+        self._effect_display_size = None
+        self._effect_frame = -1
+        self._effect_user32 = None
         self.groups = groups
         self.config = config
         # widget_layer は静止画側と同じ (image, area_rects) へ描く
@@ -669,13 +725,13 @@ class LiveWallpaper:
         self.hwnd = None
         self.overlay_hwnd = None   # エリア重ね表示の窓（mpv 方式のみ）
         self._overlay_image = None  # 重ね表示に出す RGBA 画像
-        self._overlay_wndproc_ref = None
+        self._overlay_class_registration = None
         self._mpv_process = None
         self._frames = []          # フレーム方式の PIL Image 列
         self._plan = None          # video.FramePlan
         self._started_at = None
-        self._stop_event = threading.Event()
-        self._wndproc_ref = None   # GC 防止に WNDPROC を保持する
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self._window_class_registration = None
         self._temp_dir = None
 
     # -- モニタ情報 ------------------------------------------------------
@@ -734,6 +790,8 @@ class LiveWallpaper:
         """
         if self.backend == "frames" and self._frames:
             return self._frames[0].size
+        if self.backend == "effect" and self._effect is not None:
+            return self._effect.size
         _x, _y, width, height = self.cover_rect()
         return (width, height)
 
@@ -841,6 +899,8 @@ class LiveWallpaper:
                 False,
                 f"この OS ({sys.platform}) では動く壁紙に対応していません",
             )
+        if self.video_path is None:
+            return self._start_effect()
         if not self.video_path.is_file():
             return LiveResult(
                 False, f"動画ファイルがありません: {self.video_path}"
@@ -887,6 +947,70 @@ class LiveWallpaper:
                 message += "。エリアの重ね表示なし"
         return LiveResult(True, message)
 
+    def _start_effect(self) -> LiveResult:
+        """Start an explicitly requested, video-free effect."""
+        if self._effect_mode not in ("bubble", "jelly"):
+            return LiveResult(False, "アニメーションの種類を指定してください")
+        self.backend = "effect"
+        self._effect_user32 = _user32()
+        self.form, self.workerw = find_workerw()
+        if not self.workerw:
+            return LiveResult(False, "WorkerW が見つかりませんでした（探索に失敗）")
+        try:
+            self._prepare_effect()
+            result = self._create_window()
+            if result.ok:
+                result = self._attach()
+            if result.ok and self._effect_user32.GetParent(self.hwnd) != self.workerw:
+                result = LiveResult(False, "アニメーション壁紙をデスクトップに接続できません")
+            if result.ok and not self._enable_effect_window():
+                result = LiveResult(False, "アニメーション壁紙の描画を初期化できません")
+            if not result.ok:
+                self.stop()
+                return result
+            self._started_at = time.monotonic()
+            return LiveResult(True, "アニメーション壁紙を開始しました")
+        except (OSError, ValueError, ImportError) as exc:
+            self.stop()
+            return LiveResult(False, f"アニメーション壁紙を開始できません: {exc}")
+
+    def _prepare_effect(self) -> None:
+        from PIL import Image, ImageOps
+        from .animated_effects import AnimatedEffect
+
+        _, _, width, height = self.cover_rect()
+        if width <= 0 or height <= 0:
+            raise ValueError("有効なモニター領域がありません")
+        scale = min(1.0, 960 / max(width, height))
+        size = (max(1, round(width * scale)), max(1, round(height * scale)))
+        self._effect = AnimatedEffect(self._effect_mode, size)
+        self._effect_display_size = (width, height)
+        self._effect_base = Image.new("RGBA", size, (17, 24, 39, 255))
+        background = (self.config or {}).get("background_image")
+        if background:
+            with Image.open(background) as source:
+                fitted = ImageOps.fit(source.convert("RGBA"), size, Image.Resampling.LANCZOS)
+                self._effect_base.alpha_composite(fitted)
+        self._effect_overlay = build_overlay_image(self.groups, *size, self.config)
+        self._widget_image = None
+        self.refresh_widgets()
+        self._effect_frame = -1
+        self._effect_bitmap = None
+
+    def _enable_effect_window(self) -> bool:
+        if self.form != "raised":
+            return True
+        from ctypes import wintypes
+
+        fn = _user32().SetLayeredWindowAttributes
+        fn.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        return bool(fn(self.hwnd, 0, 255, 2))  # LWA_ALPHA, opaque GDI surface
+
+    def _effect_timer(self, user32) -> None:
+        if not user32.SetTimer(self.hwnd, _TIMER_FRAME, 34, None):
+            raise OSError("アニメーション用タイマーを開始できません")
+
     def stop(self) -> None:
         """再生を止め、描画ウィンドウを片付ける。"""
         self._stop_event.set()
@@ -905,6 +1029,17 @@ class LiveWallpaper:
             if user32.IsWindow(self.hwnd):
                 user32.DestroyWindow(self.hwnd)
             self.hwnd = None
+        if _is_windows() and (
+            self._overlay_class_registration is not None
+            or self._window_class_registration is not None
+        ):
+            user32 = _user32()
+            self._overlay_class_registration = _unregister_owned_class(
+                user32, self._overlay_class_registration,
+            )
+            self._window_class_registration = _unregister_owned_class(
+                user32, self._window_class_registration,
+            )
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
             self._temp_dir = None
@@ -923,8 +1058,12 @@ class LiveWallpaper:
             self._message_loop()
         except KeyboardInterrupt:
             pass
+        except OSError as exc:
+            return LiveResult(False, str(exc))
         finally:
             self.stop()
+        if self._effect_error is not None:
+            return LiveResult(False, self._effect_error)
         return LiveResult(True, "動く壁紙を終了しました")
 
     def pump_messages(self) -> None:
@@ -971,13 +1110,14 @@ class LiveWallpaper:
 
         user32 = _user32()
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         hinstance = kernel32.GetModuleHandleW(None)
 
         wndproc = ctypes.WINFUNCTYPE(
             wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
             wintypes.WPARAM, wintypes.LPARAM,
         )
-        self._wndproc_ref = wndproc(self._window_proc)
 
         class WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -988,7 +1128,7 @@ class LiveWallpaper:
                 ("cbWndExtra", ctypes.c_int),
                 ("hInstance", wintypes.HINSTANCE),
                 ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
+                ("hCursor", wintypes.HANDLE),
                 ("hbrBackground", wintypes.HBRUSH),
                 ("lpszMenuName", wintypes.LPCWSTR),
                 ("lpszClassName", wintypes.LPCWSTR),
@@ -997,17 +1137,24 @@ class LiveWallpaper:
 
         wcex = WNDCLASSEXW()
         wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wcex.lpfnWndProc = self._wndproc_ref
         wcex.hInstance = hinstance
-        wcex.lpszClassName = WINDOW_CLASS_NAME
-        user32.RegisterClassExW(ctypes.byref(wcex))
+        if self._window_class_registration is None:
+            self._window_class_registration = _register_owned_class(
+                user32, wcex, WINDOW_CLASS_NAME, wndproc(self._window_proc),
+            )
+            if self._window_class_registration is None:
+                return LiveResult(False, "描画ウィンドウクラスを登録できません")
+        class_name, hinstance = self._window_class_registration
 
         ex_style = _WS_EX_LAYERED if self.form == "raised" else 0
         hwnd = user32.CreateWindowExW(
-            ex_style, WINDOW_CLASS_NAME, None, _WS_POPUP,
+            ex_style, class_name, None, _WS_POPUP,
             0, 0, 1, 1, None, None, hinstance, None,
         )
         if not hwnd:
+            self._window_class_registration = _unregister_owned_class(
+                user32, self._window_class_registration,
+            )
             return LiveResult(
                 False,
                 f"描画ウィンドウを作れませんでした"
@@ -1063,13 +1210,14 @@ class LiveWallpaper:
 
         user32 = _user32()
         kernel32 = ctypes.windll.kernel32
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         hinstance = kernel32.GetModuleHandleW(None)
 
         wndproc = ctypes.WINFUNCTYPE(
             wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
             wintypes.WPARAM, wintypes.LPARAM,
         )
-        self._overlay_wndproc_ref = wndproc(self._overlay_window_proc)
 
         class WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -1080,7 +1228,7 @@ class LiveWallpaper:
                 ("cbWndExtra", ctypes.c_int),
                 ("hInstance", wintypes.HINSTANCE),
                 ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HCURSOR),
+                ("hCursor", wintypes.HANDLE),
                 ("hbrBackground", wintypes.HBRUSH),
                 ("lpszMenuName", wintypes.LPCWSTR),
                 ("lpszClassName", wintypes.LPCWSTR),
@@ -1089,16 +1237,23 @@ class LiveWallpaper:
 
         wcex = WNDCLASSEXW()
         wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wcex.lpfnWndProc = self._overlay_wndproc_ref
         wcex.hInstance = hinstance
-        wcex.lpszClassName = OVERLAY_WINDOW_CLASS_NAME
-        user32.RegisterClassExW(ctypes.byref(wcex))
+        if self._overlay_class_registration is None:
+            self._overlay_class_registration = _register_owned_class(
+                user32, wcex, OVERLAY_WINDOW_CLASS_NAME, wndproc(self._overlay_window_proc),
+            )
+            if self._overlay_class_registration is None:
+                return False
+        class_name, hinstance = self._overlay_class_registration
 
         hwnd = user32.CreateWindowExW(
-            overlay_ex_style(), OVERLAY_WINDOW_CLASS_NAME, None,
+            overlay_ex_style(), class_name, None,
             _WS_POPUP, 0, 0, 1, 1, None, None, hinstance, None,
         )
         if not hwnd:
+            self._overlay_class_registration = _unregister_owned_class(
+                user32, self._overlay_class_registration,
+            )
             return False
         self.overlay_hwnd = hwnd
         return True
@@ -1261,6 +1416,25 @@ class LiveWallpaper:
             self.workerw = None
             return
         self.form, self.workerw = form, workerw
+        if self.backend == "effect":
+            try:
+                if not self.hwnd or not user32.IsWindow(self.hwnd):
+                    created = self._create_window()
+                    if not created.ok:
+                        raise OSError(created.message)
+                attached = self._attach()
+                if not attached.ok:
+                    raise OSError(attached.message)
+                if user32.GetParent(self.hwnd) != self.workerw:
+                    raise OSError("アニメーション壁紙をデスクトップに再接続できません")
+                self._prepare_effect()
+                if not self._enable_effect_window():
+                    raise OSError("アニメーション壁紙の描画を再初期化できません")
+                self._effect_timer(user32)
+            except (OSError, ValueError) as exc:
+                self._effect_error = str(exc)
+                self._stop_event.set()
+            return
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             self._create_window()
         self._attach()
@@ -1272,15 +1446,24 @@ class LiveWallpaper:
     def _window_proc(self, hwnd, msg, wparam, lparam):
         import ctypes
 
-        user32 = _user32()
+        user32 = self._effect_user32 if self.backend == "effect" else _user32()
         if msg == _WM_PAINT:
-            self._paint()
+            if self.backend == "effect":
+                from ctypes import wintypes
+                user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+                user32.ValidateRect(hwnd, None)
+                self._paint_effect(repaint=True)
+            else:
+                self._paint()
             return 0
         if msg == _WM_ERASEBKGND:
             return 1
         if msg == _WM_TIMER:
             if wparam == _TIMER_FRAME:
-                self._paint()
+                if self.backend == "effect":
+                    self._paint_effect()
+                else:
+                    self._paint()
             elif wparam == _TIMER_WATCH:
                 self._ensure_attached()
             elif wparam == _TIMER_WIDGETS:
@@ -1289,6 +1472,42 @@ class LiveWallpaper:
         if msg == _WM_DESTROY:
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _paint_effect(self, repaint=False) -> None:
+        try:
+            self._draw_effect(repaint)
+        except Exception as exc:
+            self._effect_error = f"アニメーションを描画できません: {exc}"
+            self._stop_event.set()
+
+    def _draw_effect(self, repaint=False) -> None:
+        if (self._effect is None or self._started_at is None
+                or self._stop_event.is_set() or not self.hwnd):
+            return
+        from PIL import Image, ImageWin
+
+        user32 = self._effect_user32
+        if not (self.workerw and user32.IsWindow(self.workerw)
+                and user32.IsWindow(self.hwnd)):
+            return
+        elapsed = max(0.0, time.monotonic() - self._started_at)
+        frame = int(elapsed * 30)
+        if frame != self._effect_frame:
+            image = Image.alpha_composite(self._effect_base, self._effect.render(elapsed))
+            if self._effect_overlay is not None:
+                image.alpha_composite(self._effect_overlay)
+            if self._widget_image is not None and self._widget_image.size == image.size:
+                image.alpha_composite(self._widget_image)
+            self._effect_bitmap = ImageWin.Dib(image.convert("RGB"))
+            self._effect_frame = frame
+        elif not repaint:
+            return
+        dc = user32.GetDC(self.hwnd)
+        if dc:
+            try:
+                self._effect_bitmap.draw(dc, (0, 0, *self._effect_display_size))
+            finally:
+                user32.ReleaseDC(self.hwnd, dc)
 
     def _paint(self) -> None:
         """フレーム方式のとき、今のフレームをウィンドウへ描く。
@@ -1326,7 +1545,10 @@ class LiveWallpaper:
         from ctypes import wintypes
 
         user32 = _user32()
-        user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
+        if self.backend == "effect":
+            self._effect_timer(user32)
+        else:
+            user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
         if self.backend == "frames" and self._plan is not None:
             interval_ms = max(10, int(self._plan.interval * 1000))
             user32.SetTimer(self.hwnd, _TIMER_FRAME, interval_ms, None)
@@ -1346,7 +1568,13 @@ class LiveWallpaper:
             ]
 
         msg = MSG()
+        check_at = 0.0
         while not self._stop_event.is_set():
+            if self.backend == "effect":
+                now = time.monotonic()
+                if now >= check_at:
+                    self._ensure_attached()
+                    check_at = now + _WATCH_INTERVAL_MS / 1000
             has = user32.PeekMessageW(
                 ctypes.byref(msg), None, 0, 0, 0x0001  # PM_REMOVE
             )

@@ -1,0 +1,95 @@
+name: Installer smoke (Windows, no release)
+on:
+  pull_request:
+    types: [labeled]
+permissions:
+  contents: read
+jobs:
+  setup-smoke:
+    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-release-1.1.2'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+
+      - name: Write PyInstaller launcher
+        shell: pwsh
+        run: |
+          Set-Content -Path launcher.py -Encoding utf8 -Value @'
+          from areamarker.cli import main
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          '@
+
+      - name: Build exe (PyInstaller, windowed, onedir)
+        shell: pwsh
+        run: |
+          python -m PyInstaller `
+            --noconfirm `
+            --clean `
+            --windowed `
+            --name AreaMarker `
+            --icon areamarker/assets/icon.ico `
+            --add-data "areamarker/assets;areamarker/assets" `
+            launcher.py
+
+      - name: Install Inno Setup (if missing)
+        id: inno
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            Write-Host "Inno Setup not found. Installing via Chocolatey."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed." }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found: $iscc" }
+          "iscc=$iscc" >> $env:GITHUB_OUTPUT
+          Write-Host "Using ISCC: $iscc"
+
+      - name: Build installer (Inno Setup)
+        id: setup
+        shell: pwsh
+        run: |
+          $pkg = python -c "import areamarker; print(areamarker.__version__)"
+          $iscc = "${{ steps.inno.outputs.iscc }}"
+          & $iscc "/DMyAppVersion=$pkg" "installer\areamarker.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with code $LASTEXITCODE." }
+          $setup = "dist-installer/AreaMarker-Setup-$pkg.exe"
+          if (-not (Test-Path $setup)) { throw "Installer not found: $setup" }
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+          Write-Host "Created $setup"
+
+      - name: Install and check the built package
+        shell: pwsh
+        run: ./tools/installer-smoke.ps1
+      - name: Actual Explorer WorkerW and effect presentation
+        timeout-minutes: 2
+        shell: pwsh
+        run: python -m tools.native_workerw_smoke
+      - name: Retain installer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: areamarker-installed-smoke
+          path: |
+            dist-installer/AreaMarker-Setup-*.exe
+            ${{ runner.temp }}/areamarker-setup.log
+          retention-days: 3

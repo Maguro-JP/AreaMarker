@@ -57,6 +57,30 @@ DEFAULT_BORDER_OPACITY = 78
 DEFAULT_BACKGROUND = None
 DEFAULT_AREA_ENABLED = True
 
+ANIMATED_EFFECTS = ("off", "bubble", "jelly")
+EFFECT_LABELS = dict(zip(ANIMATED_EFFECTS, ("なし", "泡", "ゼリー")))
+_THEME_NAMES = ("アプリ", "フォルダ", "文書", "画像", "圧縮", "その他")
+_STYLE_THEMES = {
+    "夜明け": (("#6685C5", "#D59056", "#62967E", "#B6779E", "#9F7E62", "#8793AC"), "#FFE9D3", 25, 72, 2),
+    "深海": (("#367DBC", "#45A6AA", "#6D9D89", "#7F79BC", "#426B93", "#8097AF"), "#AFE9F0", 25, 68, 2),
+    "墨と紙": (("#686563", "#857565", "#626F68", "#756D7C", "#946E63", "#7D7D7D"), "#EAE2D9", 13, 84, 2),
+}
+
+
+def theme_style(name: str) -> dict:
+    """Return a fresh appearance-only preset; no source or effects settings."""
+    if name == "標準":
+        return dict(colors={a.name: rgb_to_hex(a.color) for a in DEFAULT_AREAS},
+                    border_color=DEFAULT_BORDER_COLOR, area_opacity=DEFAULT_AREA_OPACITY,
+                    border_opacity=DEFAULT_BORDER_OPACITY, border_width=DEFAULT_BORDER_WIDTH)
+    colors, border, fill, opacity, width = _STYLE_THEMES[name]
+    return dict(colors=dict(zip(_THEME_NAMES, colors)), border_color=border,
+                area_opacity=fill, border_opacity=opacity, border_width=width)
+
+
+def _animated_effect(value) -> str:
+    return value if isinstance(value, str) and value in ANIMATED_EFFECTS else "off"
+
 # フォトフレームの既定値。areamarker.json では photoframe 節に
 # まとめて保存する（実行側＝班Lと共通の形）。
 # order は sequential（順番どおり）/ random（ランダム）/
@@ -908,6 +932,7 @@ def default_settings() -> dict:
         "widgets": [],
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
+        "animated_effect": "off",
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
@@ -957,6 +982,7 @@ def load_settings(path=None) -> dict:
                 and frames >= 2
             ):
                 settings["animation_frames"] = frames
+            settings["animated_effect"] = _animated_effect(data.get("animated_effect"))
             _load_style(settings, data)
             _load_areas(settings, data)
             _load_photoframe(settings, data)
@@ -1157,22 +1183,36 @@ def settings_to_config(settings: dict) -> dict:
         "animation_enabled": bool(
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
+        "animated_effect": _animated_effect(settings.get("animated_effect")),
         "animation_frames": int(
             settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES)
         ),
     }
 
 
-def save_settings(settings: dict, path=None) -> Path:
-    """設定一式を areamarker.json へ書き出し、書き出し先を返す。"""
+def _write_settings(settings: dict, path=None) -> tuple[Path, dict]:
     config_path = _config_path(path)
     data = settings_to_config(settings)
+    # The form has no video FPS field. Keep the current on-disk preference,
+    # not a snapshot from when the form was opened.
+    try:
+        existing = json.loads(config_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and "video_fps" in existing:
+        data["video_fps"] = existing["video_fps"]
     if config_path.parent != Path(""):
         config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    return config_path, data
+
+
+def save_settings(settings: dict, path=None) -> Path:
+    """設定一式を areamarker.json へ書き出し、書き出し先を返す。"""
+    config_path, _ = _write_settings(settings, path)
     return config_path
 
 
@@ -1244,6 +1284,7 @@ def form_values(settings: dict) -> dict:
         "animation_enabled": bool(
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
+        "animated_effect": _animated_effect(settings.get("animated_effect")),
         "animation_frames": str(
             int(settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES))
         ),
@@ -1293,6 +1334,7 @@ def settings_from_form(values: dict) -> dict:
         "widgets": widgets_from_form(values.get("widgets")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
+        "animated_effect": _animated_effect(values.get("animated_effect")),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
 
@@ -1304,8 +1346,7 @@ def apply_form(values: dict, path=None, rebuild=None) -> Path:
     省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
     """
     settings = settings_from_form(values)
-    save_settings(settings, path)
-    cfg = settings_to_config(settings)
+    _, cfg = _write_settings(settings, path)
     if rebuild is None:
         from .cli import build_wallpaper
 
@@ -1362,6 +1403,25 @@ def open_settings(config_path=None) -> None:
     root = tk.Tk()
     root.title("AreaMarker 設定")
 
+    root.rowconfigure(0, weight=1)
+    root.columnconfigure(0, weight=1)
+    viewport = tk.Frame(root)
+    viewport.grid(row=0, column=0, sticky="nsew")
+    viewport.rowconfigure(0, weight=1)
+    viewport.columnconfigure(0, weight=1)
+
+    canvas = tk.Canvas(viewport, highlightthickness=0)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    vertical = tk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+    vertical.grid(row=0, column=1, sticky="ns")
+    horizontal = tk.Scrollbar(viewport, orient="horizontal", command=canvas.xview)
+    horizontal.grid(row=1, column=0, sticky="ew")
+    canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+    form = tk.Frame(canvas)
+    canvas.create_window(0, 0, window=form, anchor="nw")
+    form.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+
     color_vars: dict[str, tk.StringVar] = {}
     swatches: dict[str, tk.Label] = {}
     area_enabled_vars: dict[str, tk.BooleanVar] = {}
@@ -1375,7 +1435,7 @@ def open_settings(config_path=None) -> None:
             color_vars[name].set(color_to_hex(hex_color))
             swatches[name].configure(bg=color_vars[name].get())
 
-    colors_frame = tk.LabelFrame(root, text="エリアの色と表示")
+    colors_frame = tk.LabelFrame(form, text="エリアの色と表示")
     colors_frame.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
     for row, area in enumerate(DEFAULT_AREAS):
         tk.Label(colors_frame, text=area.name).grid(
@@ -1401,7 +1461,7 @@ def open_settings(config_path=None) -> None:
             row=row, column=3, padx=4, pady=2
         )
 
-    style_frame = tk.LabelFrame(root, text="塗りと枠")
+    style_frame = tk.LabelFrame(form, text="塗りと枠")
     style_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
 
     fill_var = tk.BooleanVar(value=values["fill_enabled"])
@@ -1462,14 +1522,36 @@ def open_settings(config_path=None) -> None:
         length=160,
     ).grid(row=1, column=6, sticky="w", pady=2)
 
-    tk.Label(root, text="背景（画像・動画）").grid(
+    design_frame = tk.Frame(style_frame)
+    design_frame.grid(row=2, column=0, columnspan=7, sticky="w", padx=4, pady=4)
+    tk.Label(design_frame, text="デザインテーマ").pack(side="left")
+    theme_var = tk.StringVar(value="標準")
+    tk.OptionMenu(design_frame, theme_var, "標準", *_STYLE_THEMES).pack(side="left")
+
+    def preview_theme() -> None:
+        style = theme_style(theme_var.get())
+        for name, color in style["colors"].items():
+            color_vars[name].set(color)
+            swatches[name].configure(bg=color)
+        border_color_var.set(style["border_color"])
+        border_swatch.configure(bg=style["border_color"])
+        area_opacity_var.set(style["area_opacity"])
+        border_opacity_var.set(style["border_opacity"])
+        border_width_var.set(str(style["border_width"]))
+
+    tk.Button(design_frame, text="配色を反映", command=preview_theme).pack(side="left", padx=4)
+    tk.Label(design_frame, text="リアルタイム演出").pack(side="left", padx=(8, 0))
+    effect_var = tk.StringVar(value=EFFECT_LABELS[values["animated_effect"]])
+    tk.OptionMenu(design_frame, effect_var, *EFFECT_LABELS.values()).pack(side="left")
+
+    tk.Label(form, text="背景（画像・動画）").grid(
         row=2, column=0, sticky="w", padx=8, pady=2
     )
     background_var = tk.StringVar(value=values["background"])
-    tk.Entry(root, textvariable=background_var, width=40).grid(
+    tk.Entry(form, textvariable=background_var, width=40).grid(
         row=2, column=1, sticky="w", pady=2
     )
-    background_buttons = tk.Frame(root)
+    background_buttons = tk.Frame(form)
     background_buttons.grid(row=2, column=2, sticky="w", pady=2)
 
     def pick_background() -> None:
@@ -1493,52 +1575,52 @@ def open_settings(config_path=None) -> None:
         command=lambda: background_var.set(""),
     ).pack(side="left", padx=2)
 
-    tk.Label(root, text="幅（空欄で自動）").grid(
+    tk.Label(form, text="幅（空欄で自動）").grid(
         row=3, column=0, sticky="w", padx=8, pady=2
     )
     width_var = tk.StringVar(value=values["width"])
-    tk.Entry(root, textvariable=width_var, width=12).grid(
+    tk.Entry(form, textvariable=width_var, width=12).grid(
         row=3, column=1, sticky="w", pady=2
     )
-    tk.Label(root, text="高さ（空欄で自動）").grid(
+    tk.Label(form, text="高さ（空欄で自動）").grid(
         row=4, column=0, sticky="w", padx=8, pady=2
     )
     height_var = tk.StringVar(value=values["height"])
-    tk.Entry(root, textvariable=height_var, width=12).grid(
+    tk.Entry(form, textvariable=height_var, width=12).grid(
         row=4, column=1, sticky="w", pady=2
     )
 
-    tk.Label(root, text="出力先").grid(
+    tk.Label(form, text="出力先").grid(
         row=5, column=0, sticky="w", padx=8, pady=2
     )
     output_var = tk.StringVar(value=values["output"])
-    tk.Entry(root, textvariable=output_var, width=40).grid(
+    tk.Entry(form, textvariable=output_var, width=40).grid(
         row=5, column=1, columnspan=2, sticky="w", pady=2
     )
 
-    tk.Label(root, text="監視の間隔（秒）").grid(
+    tk.Label(form, text="監視の間隔（秒）").grid(
         row=6, column=0, sticky="w", padx=8, pady=2
     )
     interval_var = tk.StringVar(value=values["watch_interval"])
-    tk.Entry(root, textvariable=interval_var, width=12).grid(
+    tk.Entry(form, textvariable=interval_var, width=12).grid(
         row=6, column=1, sticky="w", pady=2
     )
 
     animation_var = tk.BooleanVar(value=values["animation_enabled"])
-    tk.Checkbutton(root, text="切り替わりアニメーション", variable=animation_var).grid(
+    tk.Checkbutton(form, text="切り替わりアニメーション", variable=animation_var).grid(
         row=7, column=0, sticky="w", padx=8, pady=2
     )
-    tk.Label(root, text="フレーム数").grid(
+    tk.Label(form, text="フレーム数").grid(
         row=7, column=1, sticky="e", pady=2
     )
     frames_var = tk.StringVar(value=values["animation_frames"])
-    tk.Entry(root, textvariable=frames_var, width=8).grid(
+    tk.Entry(form, textvariable=frames_var, width=8).grid(
         row=7, column=2, sticky="w", pady=2
     )
 
     # ---------------------------------------------------- フォトフレーム
     pf_values = values["photoframe"]
-    pf_frame = tk.LabelFrame(root, text="フォトフレーム")
+    pf_frame = tk.LabelFrame(form, text="フォトフレーム")
     pf_frame.grid(
         row=8, column=0, columnspan=3, sticky="ew", padx=8, pady=4
     )
@@ -1884,7 +1966,7 @@ def open_settings(config_path=None) -> None:
     load_pf_image_panel()
 
     # ---------------------------------------------------- ウィジェット
-    widget_frame = tk.LabelFrame(root, text="ウィジェット")
+    widget_frame = tk.LabelFrame(form, text="ウィジェット")
     widget_frame.grid(
         row=9, column=0, columnspan=3, sticky="ew", padx=8, pady=4
     )
@@ -2067,6 +2149,7 @@ def open_settings(config_path=None) -> None:
             "widgets": widgets_form_values(widget_state["items"]),
             "watch_interval": interval_var.get(),
             "animation_enabled": animation_var.get(),
+            "animated_effect": next((k for k, label in EFFECT_LABELS.items() if label == effect_var.get()), "off"),
             "animation_frames": frames_var.get(),
         }
 
@@ -2083,7 +2166,7 @@ def open_settings(config_path=None) -> None:
         )
 
     buttons = tk.Frame(root)
-    buttons.grid(row=10, column=0, columnspan=3, pady=8)
+    buttons.grid(row=1, column=0, pady=8)
     tk.Button(buttons, text="保存して壁紙を作り直す", command=on_save).pack(
         side="left", padx=4
     )
@@ -2091,4 +2174,10 @@ def open_settings(config_path=None) -> None:
         side="left", padx=4
     )
 
+    root.update_idletasks()
+    width = min(form.winfo_reqwidth() + vertical.winfo_reqwidth() + 12,
+                int(root.winfo_screenwidth() * 0.9))
+    height = min(form.winfo_reqheight() + buttons.winfo_reqheight() + 36,
+                 int(root.winfo_screenheight() * 0.85))
+    root.geometry(f"{width}x{height}")
     root.mainloop()

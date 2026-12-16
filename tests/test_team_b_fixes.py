@@ -48,7 +48,7 @@ class RecursiveCollectTest(unittest.TestCase):
 
     def _relative_names(self, section):
         return [
-            str(Path(p).relative_to(self.folder))
+            Path(p).relative_to(self.folder).as_posix()
             for p in pf.collect_images(section)
         ]
 

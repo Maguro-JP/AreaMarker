@@ -14,6 +14,7 @@ sleep_fn / stop_event を差し替えられるため、試験では実時間も
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 
@@ -24,6 +25,11 @@ from .photoframe import PhotoFrame
 
 #: 収まりが悪いときの地の色（render の背景色に合わせる）
 DEFAULT_BACKGROUND = (24, 26, 32)
+logger = logging.getLogger(__name__)
+
+
+class SlideImageError(OSError):
+    """The slide source could not be opened or decoded."""
 
 
 def fit_image(img, size, fit, background=DEFAULT_BACKGROUND):
@@ -62,7 +68,15 @@ def fit_image(img, size, fit, background=DEFAULT_BACKGROUND):
 
 def load_slide_image(slide, size):
     """Slide の画像を読み、fit に合わせて size に整えた画像を返す。"""
-    with Image.open(slide.path) as img:
+    try:
+        img = Image.open(slide.path)
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise SlideImageError(str(exc)) from exc
+    with img:
+        try:
+            img.load()
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise SlideImageError(str(exc)) from exc
         return fit_image(img, size, slide.fit)
 
 
@@ -96,7 +110,8 @@ def run_photoframe_cycle(
     section は photoframe 節（核の normalize を通す前でもよい）。
     render_slide(slide) はその Slide の壁紙画像（PIL Image）を返し、
     apply_slide(image, frames) は演出フレーム列を挟んで画像を
-    表示する。表示の間隔は Slide.interval で、stop_event があれば
+    表示する。False を返したときは表示枚数に含めず再生を止める。
+    表示の間隔は Slide.interval で、stop_event があれば
     event.wait で、無ければ sleep_fn で待つ（どちらも無ければ
     time.sleep）。stop_event が立ったら、待機の途中でも止まる。
     max_slides を渡すとその枚数で止まる（試験用）。
@@ -107,15 +122,27 @@ def run_photoframe_cycle(
         return 0
     shown = 0
     previous = None
+    failed = set()
     while True:
         if stop_event is not None and stop_event.is_set():
             break
         slide = frame.current_slide()
         if slide is None:
             break
-        image = render_slide(slide)
+        try:
+            image = render_slide(slide)
+        except SlideImageError as exc:
+            if slide.path not in failed:
+                logger.warning("フォトフレーム画像を読み込めません: %s: %s", slide.path, exc)
+            failed.add(slide.path)
+            if len(failed) >= len(frame):
+                break
+            frame.next_slide()
+            continue
+        failed.clear()
         frames = frames_between(previous, image, slide, seed=seed)
-        apply_slide(image, frames)
+        if apply_slide(image, frames) is False:
+            break
         shown += 1
         previous = image
         if max_slides is not None and shown >= max_slides:
