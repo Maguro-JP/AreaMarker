@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   setup-smoke:
-    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-integrated-installer-smoke'
+    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-realtime-effects-themes'
     runs-on: windows-latest
     timeout-minutes: 15
     env:
