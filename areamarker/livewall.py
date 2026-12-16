@@ -52,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from uuid import uuid4
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -545,6 +546,8 @@ def _user32():
         wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
     ]
     user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     user32.DefWindowProcW.argtypes = [
         wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
@@ -646,6 +649,30 @@ def find_workerw():
     return (None, None)
 
 
+# Keep callbacks alive even if Windows refuses to unregister a live class.
+_NATIVE_CLASS_CALLBACKS = {}
+
+
+def _register_owned_class(user32, template, prefix, callback):
+    name = f"{prefix}_{uuid4().hex}"
+    template.lpszClassName = name
+    template.lpfnWndProc = callback
+    import ctypes
+
+    if not user32.RegisterClassExW(ctypes.byref(template)):
+        return None
+    registration = (name, template.hInstance)
+    _NATIVE_CLASS_CALLBACKS[registration] = callback
+    return registration
+
+
+def _unregister_owned_class(user32, registration):
+    if registration is not None and user32.UnregisterClassW(*registration):
+        _NATIVE_CLASS_CALLBACKS.pop(registration, None)
+        return None
+    return registration
+
+
 class LiveWallpaper:
     """動く壁紙の常駐セッション。
 
@@ -698,13 +725,13 @@ class LiveWallpaper:
         self.hwnd = None
         self.overlay_hwnd = None   # エリア重ね表示の窓（mpv 方式のみ）
         self._overlay_image = None  # 重ね表示に出す RGBA 画像
-        self._overlay_wndproc_ref = None
+        self._overlay_class_registration = None
         self._mpv_process = None
         self._frames = []          # フレーム方式の PIL Image 列
         self._plan = None          # video.FramePlan
         self._started_at = None
         self._stop_event = stop_event if stop_event is not None else threading.Event()
-        self._wndproc_ref = None   # GC 防止に WNDPROC を保持する
+        self._window_class_registration = None
         self._temp_dir = None
 
     # -- モニタ情報 ------------------------------------------------------
@@ -1002,6 +1029,17 @@ class LiveWallpaper:
             if user32.IsWindow(self.hwnd):
                 user32.DestroyWindow(self.hwnd)
             self.hwnd = None
+        if _is_windows() and (
+            self._overlay_class_registration is not None
+            or self._window_class_registration is not None
+        ):
+            user32 = _user32()
+            self._overlay_class_registration = _unregister_owned_class(
+                user32, self._overlay_class_registration,
+            )
+            self._window_class_registration = _unregister_owned_class(
+                user32, self._window_class_registration,
+            )
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
             self._temp_dir = None
@@ -1080,7 +1118,6 @@ class LiveWallpaper:
             wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
             wintypes.WPARAM, wintypes.LPARAM,
         )
-        self._wndproc_ref = wndproc(self._window_proc)
 
         class WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -1100,17 +1137,24 @@ class LiveWallpaper:
 
         wcex = WNDCLASSEXW()
         wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wcex.lpfnWndProc = self._wndproc_ref
         wcex.hInstance = hinstance
-        wcex.lpszClassName = WINDOW_CLASS_NAME
-        user32.RegisterClassExW(ctypes.byref(wcex))
+        if self._window_class_registration is None:
+            self._window_class_registration = _register_owned_class(
+                user32, wcex, WINDOW_CLASS_NAME, wndproc(self._window_proc),
+            )
+            if self._window_class_registration is None:
+                return LiveResult(False, "描画ウィンドウクラスを登録できません")
+        class_name, hinstance = self._window_class_registration
 
         ex_style = _WS_EX_LAYERED if self.form == "raised" else 0
         hwnd = user32.CreateWindowExW(
-            ex_style, WINDOW_CLASS_NAME, None, _WS_POPUP,
+            ex_style, class_name, None, _WS_POPUP,
             0, 0, 1, 1, None, None, hinstance, None,
         )
         if not hwnd:
+            self._window_class_registration = _unregister_owned_class(
+                user32, self._window_class_registration,
+            )
             return LiveResult(
                 False,
                 f"描画ウィンドウを作れませんでした"
@@ -1174,7 +1218,6 @@ class LiveWallpaper:
             wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
             wintypes.WPARAM, wintypes.LPARAM,
         )
-        self._overlay_wndproc_ref = wndproc(self._overlay_window_proc)
 
         class WNDCLASSEXW(ctypes.Structure):
             _fields_ = [
@@ -1194,16 +1237,23 @@ class LiveWallpaper:
 
         wcex = WNDCLASSEXW()
         wcex.cbSize = ctypes.sizeof(WNDCLASSEXW)
-        wcex.lpfnWndProc = self._overlay_wndproc_ref
         wcex.hInstance = hinstance
-        wcex.lpszClassName = OVERLAY_WINDOW_CLASS_NAME
-        user32.RegisterClassExW(ctypes.byref(wcex))
+        if self._overlay_class_registration is None:
+            self._overlay_class_registration = _register_owned_class(
+                user32, wcex, OVERLAY_WINDOW_CLASS_NAME, wndproc(self._overlay_window_proc),
+            )
+            if self._overlay_class_registration is None:
+                return False
+        class_name, hinstance = self._overlay_class_registration
 
         hwnd = user32.CreateWindowExW(
-            overlay_ex_style(), OVERLAY_WINDOW_CLASS_NAME, None,
+            overlay_ex_style(), class_name, None,
             _WS_POPUP, 0, 0, 1, 1, None, None, hinstance, None,
         )
         if not hwnd:
+            self._overlay_class_registration = _unregister_owned_class(
+                user32, self._overlay_class_registration,
+            )
             return False
         self.overlay_hwnd = hwnd
         return True
