@@ -57,6 +57,30 @@ DEFAULT_BORDER_OPACITY = 78
 DEFAULT_BACKGROUND = None
 DEFAULT_AREA_ENABLED = True
 
+ANIMATED_EFFECTS = ("off", "bubble", "jelly")
+EFFECT_LABELS = dict(zip(ANIMATED_EFFECTS, ("なし", "泡", "ゼリー")))
+_THEME_NAMES = ("アプリ", "フォルダ", "文書", "画像", "圧縮", "その他")
+_STYLE_THEMES = {
+    "夜明け": (("#6685C5", "#D59056", "#62967E", "#B6779E", "#9F7E62", "#8793AC"), "#FFE9D3", 25, 72, 2),
+    "深海": (("#367DBC", "#45A6AA", "#6D9D89", "#7F79BC", "#426B93", "#8097AF"), "#AFE9F0", 25, 68, 2),
+    "墨と紙": (("#686563", "#857565", "#626F68", "#756D7C", "#946E63", "#7D7D7D"), "#EAE2D9", 13, 84, 2),
+}
+
+
+def theme_style(name: str) -> dict:
+    """Return a fresh appearance-only preset; no source or effects settings."""
+    if name == "標準":
+        return dict(colors={a.name: rgb_to_hex(a.color) for a in DEFAULT_AREAS},
+                    border_color=DEFAULT_BORDER_COLOR, area_opacity=DEFAULT_AREA_OPACITY,
+                    border_opacity=DEFAULT_BORDER_OPACITY, border_width=DEFAULT_BORDER_WIDTH)
+    colors, border, fill, opacity, width = _STYLE_THEMES[name]
+    return dict(colors=dict(zip(_THEME_NAMES, colors)), border_color=border,
+                area_opacity=fill, border_opacity=opacity, border_width=width)
+
+
+def _animated_effect(value) -> str:
+    return value if isinstance(value, str) and value in ANIMATED_EFFECTS else "off"
+
 # フォトフレームの既定値。areamarker.json では photoframe 節に
 # まとめて保存する（実行側＝班Lと共通の形）。
 # order は sequential（順番どおり）/ random（ランダム）/
@@ -908,6 +932,7 @@ def default_settings() -> dict:
         "widgets": [],
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
+        "animated_effect": "off",
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
@@ -957,6 +982,7 @@ def load_settings(path=None) -> dict:
                 and frames >= 2
             ):
                 settings["animation_frames"] = frames
+            settings["animated_effect"] = _animated_effect(data.get("animated_effect"))
             _load_style(settings, data)
             _load_areas(settings, data)
             _load_photoframe(settings, data)
@@ -1157,6 +1183,7 @@ def settings_to_config(settings: dict) -> dict:
         "animation_enabled": bool(
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
+        "animated_effect": _animated_effect(settings.get("animated_effect")),
         "animation_frames": int(
             settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES)
         ),
@@ -1244,6 +1271,7 @@ def form_values(settings: dict) -> dict:
         "animation_enabled": bool(
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
+        "animated_effect": _animated_effect(settings.get("animated_effect")),
         "animation_frames": str(
             int(settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES))
         ),
@@ -1293,6 +1321,7 @@ def settings_from_form(values: dict) -> dict:
         "widgets": widgets_from_form(values.get("widgets")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
+        "animated_effect": _animated_effect(values.get("animated_effect")),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
 
@@ -1480,6 +1509,28 @@ def open_settings(config_path=None) -> None:
         orient="horizontal",
         length=160,
     ).grid(row=1, column=6, sticky="w", pady=2)
+
+    design_frame = tk.Frame(style_frame)
+    design_frame.grid(row=2, column=0, columnspan=7, sticky="w", padx=4, pady=4)
+    tk.Label(design_frame, text="デザインテーマ").pack(side="left")
+    theme_var = tk.StringVar(value="標準")
+    tk.OptionMenu(design_frame, theme_var, "標準", *_STYLE_THEMES).pack(side="left")
+
+    def preview_theme() -> None:
+        style = theme_style(theme_var.get())
+        for name, color in style["colors"].items():
+            color_vars[name].set(color)
+            swatches[name].configure(bg=color)
+        border_color_var.set(style["border_color"])
+        border_swatch.configure(bg=style["border_color"])
+        area_opacity_var.set(style["area_opacity"])
+        border_opacity_var.set(style["border_opacity"])
+        border_width_var.set(str(style["border_width"]))
+
+    tk.Button(design_frame, text="配色を反映", command=preview_theme).pack(side="left", padx=4)
+    tk.Label(design_frame, text="リアルタイム演出").pack(side="left", padx=(8, 0))
+    effect_var = tk.StringVar(value=EFFECT_LABELS[values["animated_effect"]])
+    tk.OptionMenu(design_frame, effect_var, *EFFECT_LABELS.values()).pack(side="left")
 
     tk.Label(form, text="背景（画像・動画）").grid(
         row=2, column=0, sticky="w", padx=8, pady=2
@@ -2086,6 +2137,7 @@ def open_settings(config_path=None) -> None:
             "widgets": widgets_form_values(widget_state["items"]),
             "watch_interval": interval_var.get(),
             "animation_enabled": animation_var.get(),
+            "animated_effect": next((k for k, label in EFFECT_LABELS.items() if label == effect_var.get()), "off"),
             "animation_frames": frames_var.get(),
         }
 
