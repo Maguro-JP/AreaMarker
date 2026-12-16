@@ -1190,16 +1190,29 @@ def settings_to_config(settings: dict) -> dict:
     }
 
 
-def save_settings(settings: dict, path=None) -> Path:
-    """設定一式を areamarker.json へ書き出し、書き出し先を返す。"""
+def _write_settings(settings: dict, path=None) -> tuple[Path, dict]:
     config_path = _config_path(path)
     data = settings_to_config(settings)
+    # The form has no video FPS field. Keep the current on-disk preference,
+    # not a snapshot from when the form was opened.
+    try:
+        existing = json.loads(config_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and "video_fps" in existing:
+        data["video_fps"] = existing["video_fps"]
     if config_path.parent != Path(""):
         config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    return config_path, data
+
+
+def save_settings(settings: dict, path=None) -> Path:
+    """設定一式を areamarker.json へ書き出し、書き出し先を返す。"""
+    config_path, _ = _write_settings(settings, path)
     return config_path
 
 
@@ -1333,8 +1346,7 @@ def apply_form(values: dict, path=None, rebuild=None) -> Path:
     省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
     """
     settings = settings_from_form(values)
-    save_settings(settings, path)
-    cfg = settings_to_config(settings)
+    _, cfg = _write_settings(settings, path)
     if rebuild is None:
         from .cli import build_wallpaper
 

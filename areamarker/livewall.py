@@ -539,6 +539,26 @@ def _user32():
     user32.PeekMessageW.restype = wintypes.BOOL
     user32.TranslateMessage.restype = wintypes.BOOL
     user32.DispatchMessageW.restype = wintypes.LPARAM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DefWindowProcW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    ]
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    user32.SetTimer.argtypes = [
+        wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p,
+    ]
+    user32.PeekMessageW.argtypes = [
+        ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    user32.TranslateMessage.argtypes = [ctypes.c_void_p]
+    user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
     return user32
 
 

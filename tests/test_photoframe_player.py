@@ -147,6 +147,19 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(shown, 0)
         self.assertEqual(self.applied, [])
 
+    def test_cycle_ends_cleanly_when_folder_is_emptied_after_last_slide(self):
+        def empty_after_third_slide(_seconds):
+            if len(self.applied) == 3:
+                for path in self.folder.iterdir():
+                    path.unlink()
+
+        shown = photoframe_player.run_photoframe_cycle(
+            {"enabled": True, "source_folder": str(self.folder), "transition": "cut"},
+            self._render, self._apply, sleep_fn=empty_after_third_slide,
+        )
+        self.assertEqual(shown, 3)
+        self.assertEqual(len(self.applied), 3)
+
     def test_stop_event_stops_cycle(self):
         stop = threading.Event()
         stop.set()

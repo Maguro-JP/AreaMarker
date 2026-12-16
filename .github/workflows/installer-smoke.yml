@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   setup-smoke:
-    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-realtime-effects-themes'
+    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-release-1.1.2'
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -80,6 +80,10 @@ jobs:
       - name: Install and check the built package
         shell: pwsh
         run: ./tools/installer-smoke.ps1
+      - name: Actual Explorer WorkerW and effect presentation
+        timeout-minutes: 2
+        shell: pwsh
+        run: python -m tools.native_workerw_smoke
       - name: Retain installer evidence
         if: always()
         uses: actions/upload-artifact@v4

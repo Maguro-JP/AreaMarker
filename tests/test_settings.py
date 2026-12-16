@@ -241,6 +241,37 @@ class ApplyFormTest(unittest.TestCase):
             self.assertEqual(loaded["width"], 1920)
             self.assertEqual(loaded["colors"]["アプリ"], "#000001")
 
+    def test_apply_form_retains_latest_json_only_video_fps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "areamarker.json"
+            path.write_text('{"video_fps": 24, "width": 1280}', encoding="utf-8")
+            values = settings_mod.form_values(settings_mod.load_settings(path))
+            # Another process may edit options that the form does not expose.
+            path.write_text('{"video_fps": 29.97, "width": 1280}', encoding="utf-8")
+            values["width"] = "1920"
+            rebuild_configs = []
+
+            def rebuild(cfg):
+                rebuild_configs.append(cfg)
+                return path.with_suffix(".png")
+
+            self.assertEqual(settings_mod.apply_form(values, path, rebuild), path.with_suffix(".png"))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("video_fps"), 29.97)
+            self.assertEqual(saved["width"], 1920)
+            self.assertEqual(config_mod.video_fps(config_mod.load_config(path)), 29.97)
+            self.assertEqual(rebuild_configs, [saved])
+
+    def test_save_preserves_fps_without_adding_it_to_new_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "areamarker.json"
+            defaults = settings_mod.default_settings()
+            self.assertEqual(settings_mod.save_settings(defaults, path), path)
+            self.assertNotIn("video_fps", json.loads(path.read_text(encoding="utf-8")))
+            path.write_text('{"video_fps": 24}', encoding="utf-8")
+            self.assertEqual(settings_mod.save_settings(defaults, path), path)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")).get("video_fps"), 24)
+
     def test_apply_form_bad_input_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
