@@ -48,6 +48,8 @@ try {
   $fresh = Join-Path $env:LOCALAPPDATA 'Maguro-JP/AreaMarker/areamarker-wallpaper.png'
   python -c 'from PIL import Image; import sys; im=Image.open(sys.argv[1]); assert im.format=="PNG"; im.verify()' $fresh
   if ($LASTEXITCODE -ne 0) { throw 'Fresh output invalid' }
+  python -m tools.installed_tray_smoke $exe
+  if ($LASTEXITCODE -ne 0) { throw 'Installed shortcut tray interaction failed' }
   if (Test-Path (Join-Path $dir 'areamarker-wallpaper.png')) { throw 'Output in install directory' }
 } finally {
   Move-Item -LiteralPath $fixture -Destination $legacy

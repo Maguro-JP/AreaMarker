@@ -1,6 +1,6 @@
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from areamarker import cli
 
@@ -66,8 +66,10 @@ class TrayModeTransitions(unittest.TestCase):
         from areamarker.livewall import LiveResult
 
         with patch.object(cli, "load_config", return_value={"background": "movie.mp4"}), \
-             patch.object(cli, "_start_live", return_value=LiveResult(False, "not available")):
+             patch("areamarker.livewall.LiveWallpaper",
+                   return_value=Mock(start=Mock(return_value=LiveResult(False, "not available")))) as constructor:
             controller = cli._TrayController()
             with self.assertRaisesRegex(RuntimeError, "not available"):
                 controller.toggle_watch()
             self.assertFalse(controller.watching)
+            constructor.return_value.stop.assert_called_once_with()
