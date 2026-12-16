@@ -1362,6 +1362,25 @@ def open_settings(config_path=None) -> None:
     root = tk.Tk()
     root.title("AreaMarker 設定")
 
+    root.rowconfigure(0, weight=1)
+    root.columnconfigure(0, weight=1)
+    viewport = tk.Frame(root)
+    viewport.grid(row=0, column=0, sticky="nsew")
+    viewport.rowconfigure(0, weight=1)
+    viewport.columnconfigure(0, weight=1)
+
+    canvas = tk.Canvas(viewport, highlightthickness=0)
+    canvas.grid(row=0, column=0, sticky="nsew")
+    vertical = tk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+    vertical.grid(row=0, column=1, sticky="ns")
+    horizontal = tk.Scrollbar(viewport, orient="horizontal", command=canvas.xview)
+    horizontal.grid(row=1, column=0, sticky="ew")
+    canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+
+    form = tk.Frame(canvas)
+    canvas.create_window(0, 0, window=form, anchor="nw")
+    form.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
+
     color_vars: dict[str, tk.StringVar] = {}
     swatches: dict[str, tk.Label] = {}
     area_enabled_vars: dict[str, tk.BooleanVar] = {}
@@ -1375,7 +1394,7 @@ def open_settings(config_path=None) -> None:
             color_vars[name].set(color_to_hex(hex_color))
             swatches[name].configure(bg=color_vars[name].get())
 
-    colors_frame = tk.LabelFrame(root, text="エリアの色と表示")
+    colors_frame = tk.LabelFrame(form, text="エリアの色と表示")
     colors_frame.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
     for row, area in enumerate(DEFAULT_AREAS):
         tk.Label(colors_frame, text=area.name).grid(
@@ -1401,7 +1420,7 @@ def open_settings(config_path=None) -> None:
             row=row, column=3, padx=4, pady=2
         )
 
-    style_frame = tk.LabelFrame(root, text="塗りと枠")
+    style_frame = tk.LabelFrame(form, text="塗りと枠")
     style_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
 
     fill_var = tk.BooleanVar(value=values["fill_enabled"])
@@ -1462,14 +1481,14 @@ def open_settings(config_path=None) -> None:
         length=160,
     ).grid(row=1, column=6, sticky="w", pady=2)
 
-    tk.Label(root, text="背景（画像・動画）").grid(
+    tk.Label(form, text="背景（画像・動画）").grid(
         row=2, column=0, sticky="w", padx=8, pady=2
     )
     background_var = tk.StringVar(value=values["background"])
-    tk.Entry(root, textvariable=background_var, width=40).grid(
+    tk.Entry(form, textvariable=background_var, width=40).grid(
         row=2, column=1, sticky="w", pady=2
     )
-    background_buttons = tk.Frame(root)
+    background_buttons = tk.Frame(form)
     background_buttons.grid(row=2, column=2, sticky="w", pady=2)
 
     def pick_background() -> None:
@@ -1493,52 +1512,52 @@ def open_settings(config_path=None) -> None:
         command=lambda: background_var.set(""),
     ).pack(side="left", padx=2)
 
-    tk.Label(root, text="幅（空欄で自動）").grid(
+    tk.Label(form, text="幅（空欄で自動）").grid(
         row=3, column=0, sticky="w", padx=8, pady=2
     )
     width_var = tk.StringVar(value=values["width"])
-    tk.Entry(root, textvariable=width_var, width=12).grid(
+    tk.Entry(form, textvariable=width_var, width=12).grid(
         row=3, column=1, sticky="w", pady=2
     )
-    tk.Label(root, text="高さ（空欄で自動）").grid(
+    tk.Label(form, text="高さ（空欄で自動）").grid(
         row=4, column=0, sticky="w", padx=8, pady=2
     )
     height_var = tk.StringVar(value=values["height"])
-    tk.Entry(root, textvariable=height_var, width=12).grid(
+    tk.Entry(form, textvariable=height_var, width=12).grid(
         row=4, column=1, sticky="w", pady=2
     )
 
-    tk.Label(root, text="出力先").grid(
+    tk.Label(form, text="出力先").grid(
         row=5, column=0, sticky="w", padx=8, pady=2
     )
     output_var = tk.StringVar(value=values["output"])
-    tk.Entry(root, textvariable=output_var, width=40).grid(
+    tk.Entry(form, textvariable=output_var, width=40).grid(
         row=5, column=1, columnspan=2, sticky="w", pady=2
     )
 
-    tk.Label(root, text="監視の間隔（秒）").grid(
+    tk.Label(form, text="監視の間隔（秒）").grid(
         row=6, column=0, sticky="w", padx=8, pady=2
     )
     interval_var = tk.StringVar(value=values["watch_interval"])
-    tk.Entry(root, textvariable=interval_var, width=12).grid(
+    tk.Entry(form, textvariable=interval_var, width=12).grid(
         row=6, column=1, sticky="w", pady=2
     )
 
     animation_var = tk.BooleanVar(value=values["animation_enabled"])
-    tk.Checkbutton(root, text="切り替わりアニメーション", variable=animation_var).grid(
+    tk.Checkbutton(form, text="切り替わりアニメーション", variable=animation_var).grid(
         row=7, column=0, sticky="w", padx=8, pady=2
     )
-    tk.Label(root, text="フレーム数").grid(
+    tk.Label(form, text="フレーム数").grid(
         row=7, column=1, sticky="e", pady=2
     )
     frames_var = tk.StringVar(value=values["animation_frames"])
-    tk.Entry(root, textvariable=frames_var, width=8).grid(
+    tk.Entry(form, textvariable=frames_var, width=8).grid(
         row=7, column=2, sticky="w", pady=2
     )
 
     # ---------------------------------------------------- フォトフレーム
     pf_values = values["photoframe"]
-    pf_frame = tk.LabelFrame(root, text="フォトフレーム")
+    pf_frame = tk.LabelFrame(form, text="フォトフレーム")
     pf_frame.grid(
         row=8, column=0, columnspan=3, sticky="ew", padx=8, pady=4
     )
@@ -1884,7 +1903,7 @@ def open_settings(config_path=None) -> None:
     load_pf_image_panel()
 
     # ---------------------------------------------------- ウィジェット
-    widget_frame = tk.LabelFrame(root, text="ウィジェット")
+    widget_frame = tk.LabelFrame(form, text="ウィジェット")
     widget_frame.grid(
         row=9, column=0, columnspan=3, sticky="ew", padx=8, pady=4
     )
@@ -2083,7 +2102,7 @@ def open_settings(config_path=None) -> None:
         )
 
     buttons = tk.Frame(root)
-    buttons.grid(row=10, column=0, columnspan=3, pady=8)
+    buttons.grid(row=1, column=0, pady=8)
     tk.Button(buttons, text="保存して壁紙を作り直す", command=on_save).pack(
         side="left", padx=4
     )
@@ -2091,4 +2110,10 @@ def open_settings(config_path=None) -> None:
         side="left", padx=4
     )
 
+    root.update_idletasks()
+    width = min(form.winfo_reqwidth() + vertical.winfo_reqwidth() + 12,
+                int(root.winfo_screenwidth() * 0.9))
+    height = min(form.winfo_reqheight() + buttons.winfo_reqheight() + 36,
+                 int(root.winfo_screenheight() * 0.85))
+    root.geometry(f"{width}x{height}")
     root.mainloop()

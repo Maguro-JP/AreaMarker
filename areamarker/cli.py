@@ -26,14 +26,18 @@ tray のいずれでも動画や静止画の監視よりフォトフレームの
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .apply import screen_size, set_wallpaper
 from .config import (
+    CONFIG_FILENAME,
     animation_enabled,
     animation_frames,
     area_enabled,
@@ -363,7 +367,8 @@ def _apply_slide(image, frames, cfg: dict):
             time.sleep(1 / 30)
     result = set_wallpaper(out)
     previous = out.parent / (out.stem + "-previous.png")
-    _remember_previous(out, previous)
+    if result.ok:
+        _remember_previous(out, previous)
     return result
 
 
@@ -388,7 +393,10 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
         return _render_slide(slide, cfg)
 
     def apply_slide(image, frames):
-        _apply_slide(image, frames, cfg)
+        result = _apply_slide(image, frames, cfg)
+        if not result.ok:
+            print(result.message)
+        return result.ok
 
     return run_photoframe_cycle(
         section, render_slide, apply_slide, stop_event=stop_event
@@ -468,7 +476,8 @@ def _animated_apply(new_path, cfg):
     previous = new_path.parent / (new_path.stem + "-previous.png")
     if not animation_enabled(cfg):
         result = set_wallpaper(new_path)
-        _remember_previous(new_path, previous)
+        if result.ok:
+            _remember_previous(new_path, previous)
         return result
     frames_dir = new_path.parent / (new_path.stem + "-frames")
     old = previous if previous.is_file() else None
@@ -484,8 +493,10 @@ def _animated_apply(new_path, cfg):
         old_image_path=old,
         count=animation_frames(cfg),
     )
-    _remember_previous(new_path, previous)
-    return results[-1] if results else None
+    result = results[-1] if results else None
+    if result is not None and result.ok:
+        _remember_previous(new_path, previous)
+    return result
 
 
 def _cmd_watch(args) -> int:
@@ -529,12 +540,17 @@ def _cmd_watch(args) -> int:
             _pump_live(live)
             print("動く壁紙の再生を始めました")
 
-    if live is None:
+    def refresh_static(success_message):
         out = build_wallpaper(cfg)
         result = _animated_apply(out, cfg)
-        print(f"壁紙を設定しました: {out}")
-        if result is not None and not result.ok:
-            print(result.message)
+        if result is not None and result.ok:
+            print(f"{success_message}: {out}")
+        else:
+            detail = result.message if result is not None else "適用結果がありません"
+            print(f"壁紙を設定できませんでした: {detail}")
+
+    if live is None:
+        refresh_static("壁紙を設定しました")
     print(
         f"デスクトップの変化を監視しています"
         f"（{interval} 秒間隔、Ctrl+C で終了）"
@@ -552,17 +568,13 @@ def _cmd_watch(args) -> int:
                 print(
                     f"動く壁紙を始し直せませんでした: {started.message}"
                 )
-                updated = build_wallpaper(cfg)
-                _animated_apply(updated, cfg)
-                print(f"静止画の壁紙に切り替えました: {updated}")
+                refresh_static("静止画の壁紙に切り替えました")
             else:
                 live = started
                 _pump_live(live)
                 print("変化を検出して動く壁紙を作り直しました")
             return
-        updated = build_wallpaper(cfg)
-        _animated_apply(updated, cfg)
-        print(f"変化を検出して壁紙を更新しました: {updated}")
+        refresh_static("変化を検出して壁紙を更新しました")
 
     try:
         watch_loop(on_change=on_change, interval=interval)
@@ -632,8 +644,7 @@ class _TrayController:
 
     監視は別スレッドで watch_loop を回し、「監視の開始／停止」で
     開始と停止を切り替える。トレイ側 (tray.run_tray) はメニューの
-    ラベル用の状態を自分で持つため、ここでは実際の開始／停止だけを
-    状態に合わせて行う。
+    ラベルもこのコントローラーの実際の稼働状態を読む。
 
     背景に動画が指定されている場合は、「作り直し」が動く壁紙の
     始し直しになり、「監視の開始／停止」が動く壁紙の再生の
@@ -675,11 +686,43 @@ class _TrayController:
             return True
         if self._pf_thread is not None and self._pf_thread.is_alive():
             return True
-        return self._thread is not None and self._thread.is_alive()
+        return any(t is not None and t.is_alive() for t in (self._thread, self._live_thread))
+
+    def _mode(self):
+        if photoframe_enabled(self._cfg):
+            return "photo"
+        if background_video(self._cfg) is not None:
+            return "video"
+        return "static"
+
+    @staticmethod
+    def _wait_worker(thread):
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+            if thread.is_alive():
+                raise RuntimeError("前の壁紙処理を停止中です。少し待って再試行してください")
+
+    def _stop_static(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+        self._wait_worker(self._thread)
+        self._thread = None
+        self._stop_event = None
+
+    def _stop_all(self):
+        # Send all stop signals before waiting on whichever backend was active.
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._pf_stop is not None:
+            self._pf_stop.set()
+        self._stop_live()
+        self._stop_photoframe()
+        self._stop_static()
 
     def _stop_photoframe(self):
         if self._pf_stop is not None:
             self._pf_stop.set()
+        self._wait_worker(self._pf_thread)
         self._pf_thread = None
         self._pf_stop = None
 
@@ -700,6 +743,7 @@ class _TrayController:
         if self._live is not None:
             self._live.stop()
             self._live = None
+        self._wait_worker(self._live_thread)
         self._live_thread = None
 
     def _restart_live(self):
@@ -708,71 +752,67 @@ class _TrayController:
 
         self._stop_live()
         started = _start_live(self._cfg)
-        if not isinstance(started, LiveResult):
+        if isinstance(started, LiveResult):
+            raise RuntimeError(started.message)
+        else:
             self._live = started
             # トレイの常駐ではセッションのメッセージループが回らない
             # ため、タイマーの合図を届ける pump を別スレッドで回す。
             self._live_thread = _pump_live(started)
 
     def rebuild(self):
-        if photoframe_enabled(self._cfg):
-            self._stop_live()
-            self._start_photoframe()
+        mode = self._mode()
+        if mode != "static":
+            self._stop_all()
+            self._start_current()
             return
-        if background_video(self._cfg) is not None:
-            self._restart_live()
-            return
+        # A normal static rebuild need not stop its own watch worker.
         self._stop_live()
+        self._stop_photoframe()
         out = build_wallpaper(self._cfg)
         _animated_apply(out, self._cfg)
 
     def open_settings(self):
         from .settings import open_settings
 
-        live_was_running = self._live is not None
-        pf_was_running = (
-            self._pf_thread is not None and self._pf_thread.is_alive()
-        )
+        old = self._cfg
+        was_running = self.watching
         open_settings(self._config_path)
-        # 設定が変わっているかもしれないので読み直す
-        self._cfg = load_config(self._config_path)
-        if pf_was_running:
-            # フォトフレームの設定が変わった可能性があるので、
-            # 有効なままなら新しい設定で始し直し、無効になったら止める
-            self._stop_photoframe()
-            if photoframe_enabled(self._cfg):
-                self._start_photoframe()
-        if live_was_running:
-            # 背景の設定が変わった可能性があるので、動画の背景が
-            # 続いている場合だけ新しい設定で始し直す
-            self._stop_live()
-            if background_video(self._cfg) is not None:
-                self._restart_live()
+        new = load_config(self._config_path)
+        if old == new:
+            return
+        self._cfg = new
+        self._stop_all()
+        if was_running:
+            self._start_current()
 
     def toggle_watch(self):
-        if photoframe_enabled(self._cfg):
-            if self._pf_thread is not None and self._pf_thread.is_alive():
-                self._stop_photoframe()
-            else:
-                self._start_photoframe()
-            return
-        if background_video(self._cfg) is not None:
-            if self._live is not None:
-                self._stop_live()
-            else:
-                self._restart_live()
-            return
         if self.watching:
-            self._stop_event.set()
-            self._thread = None
-            self._stop_event = None
+            self._stop_all()
+            return
+        self._stop_all()
+        self._start_current()
+
+    def _start_current(self):
+        mode = self._mode()
+        if mode == "photo":
+            self._start_photoframe()
+            return
+        if mode == "video":
+            self._restart_live()
             return
         from .watch import watch_loop
 
         self._stop_event = threading.Event()
 
+        cfg = self._cfg
+        stop_event = self._stop_event
+
         def on_change(_snapshot):
-            self.rebuild()
+            if not stop_event.is_set():
+                out = build_wallpaper(cfg)
+                if not stop_event.is_set():
+                    _animated_apply(out, cfg)
 
         self._thread = threading.Thread(
             target=watch_loop,
@@ -786,10 +826,7 @@ class _TrayController:
         self._thread.start()
 
     def quit(self):
-        self._stop_photoframe()
-        self._stop_live()
-        if self._stop_event is not None:
-            self._stop_event.set()
+        self._stop_all()
 
 
 def _cmd_tray(args) -> int:
@@ -802,9 +839,85 @@ def _cmd_tray(args) -> int:
     from .tray import run_tray
 
     controller = _TrayController(args.config)
-    result = run_tray(controller.handlers())
+    result = run_tray(controller.handlers(), watching=lambda: controller.watching)
     print(result.message)
     return 0 if result.ok else 1
+
+
+def _seed_installed_config(legacy: Path, target: Path) -> None:
+    """Seed a new user profile without modifying the source or replacing a profile."""
+    try:
+        data = json.loads(legacy.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON object required")
+
+        def original_path(value, expand_user=False):
+            if not isinstance(value, str) or not value:
+                return value
+            path = Path(value)
+            if expand_user:
+                path = path.expanduser()
+            return value if path.is_absolute() else str(legacy.parent / path)
+
+        if "background" in data:
+            data["background"] = original_path(data["background"])
+        photos = data.get("photoframe")
+        if isinstance(photos, dict):
+            if "source_folder" in photos:
+                photos["source_folder"] = original_path(photos["source_folder"], True)
+            if isinstance(photos.get("images"), list):
+                photos["images"] = [original_path(p, True) for p in photos["images"]]
+            if isinstance(photos.get("per_image"), dict):
+                photos["per_image"] = {
+                    original_path(p, True): value for p, value in photos["per_image"].items()
+                }
+        # Relative output remains relative: new rendered files belong in the user profile.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.close()
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    if not target.is_file():
+                        raise
+            finally:
+                stream.close()
+                temporary.unlink(missing_ok=True)
+    except (ValueError, RuntimeError) as exc:
+        raise OSError(f"旧設定を読み込めません: {legacy}: {exc}") from exc
+
+
+def _prepare_installed_cwd(args) -> None:
+    """Resolve the launching user's folder, not the installer account's."""
+    if not args.installed or args.config is not None:
+        return
+    data_root = os.environ.get("LOCALAPPDATA")
+    if not data_root or not Path(data_root).is_absolute():
+        raise OSError("LOCALAPPDATA を取得できません")
+    profile = Path(data_root) / "Maguro-JP" / "AreaMarker"
+    legacy = Path.cwd() / CONFIG_FILENAME
+    target = profile / CONFIG_FILENAME
+    profile.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() and legacy.is_file():
+        _seed_installed_config(legacy, target)
+    os.chdir(profile)
+
+
+def _show_installed_path_error(error: OSError) -> None:
+    message = f"AreaMarker の作業フォルダーを開けません。\n{error}"
+    if os.name == "nt":
+        from ctypes import c_uint, c_void_p, c_wchar_p, windll
+
+        show = windll.user32.MessageBoxW
+        show.argtypes = (c_void_p, c_wchar_p, c_wchar_p, c_uint)
+        show(None, message, "AreaMarker", 0x10)
+    else:
+        print(message)
 
 
 def main(argv=None) -> int:
@@ -817,6 +930,7 @@ def main(argv=None) -> int:
         default=None,
         help="設定ファイルのパス (既定: ./areamarker.json)",
     )
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("build", help="壁紙画像を作って PNG で保存する")
     sub.add_parser("apply", help="壁紙画像を作ってデスクトップに設定する")
@@ -834,6 +948,11 @@ def main(argv=None) -> int:
         help="タスクトレイに常駐する (Windows のみ)",
     )
     args = parser.parse_args(argv)
+    try:
+        _prepare_installed_cwd(args)
+    except OSError as exc:
+        _show_installed_path_error(exc)
+        return 1
     if args.command is None:
         # 引数なし起動 (exe の直接起動を含む) の既定動作はトレイ常駐
         args.command = "tray"

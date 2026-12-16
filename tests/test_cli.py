@@ -1,5 +1,7 @@
 """cli.py の試験。scan / areas / render は差し替え (モック) で流れを確かめる。"""
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -79,7 +81,8 @@ class PipelineTest(unittest.TestCase):
             "colors": {"エリア": "#112233"},
         }
 
-    def test_build_wallpaper_runs_pipeline_in_order(self):
+    @mock.patch.object(cli, "_positioned_groups", return_value=None)
+    def test_build_wallpaper_runs_pipeline_in_order(self, _positioned_groups):
         result = cli.build_wallpaper(self.config)
         self.assertEqual(str(result), self.out)
         self.assertEqual(self.image.saved_to, self.out)
@@ -122,7 +125,8 @@ class PipelineTest(unittest.TestCase):
             code = cli.main(["apply"])
         self.assertEqual(code, 1)
 
-    def test_build_without_config_uses_screen_size(self):
+    @mock.patch.object(cli, "_positioned_groups", return_value=None)
+    def test_build_without_config_uses_screen_size(self, _positioned_groups):
         cfg = {"width": None, "height": None, "output": self.out, "colors": {}}
         with mock.patch.object(cli, "screen_size", return_value=(1600, 900)):
             cli.build_wallpaper(cfg)
@@ -260,6 +264,16 @@ class WatchCommandTest(unittest.TestCase):
         self.assertIsNotNone(second["old_image_path"])
         self.assertTrue(second["old_image_path"].endswith("-previous.png"))
 
+    def test_watch_rejected_wallpaper_is_not_reported_or_reused(self):
+        self.set_wallpaper = lambda path: ApplyResult(False, "simulated rejection")
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.run_watch()
+        output = stdout.getvalue()
+        self.assertEqual(output.count("壁紙を設定できませんでした: simulated rejection"), 2)
+        self.assertNotIn("壁紙を設定しました", output)
+        self.assertNotIn("壁紙を更新しました", output)
+        self.assertTrue(all(call["old_image_path"] is None for call in self.animated_calls))
+
     def test_watch_loop_receives_config_interval(self):
         code = self.run_watch()
         self.assertEqual(code, 0)
@@ -371,8 +385,9 @@ class TrayCommandTest(unittest.TestCase):
 
         captured = {}
 
-        def fake_run_tray(handlers=None):
+        def fake_run_tray(handlers=None, *, watching=None):
             captured["handlers"] = handlers
+            captured["watching"] = watching
             return result
 
         with mock.patch.object(cli, "load_config", return_value=self.config), \
