@@ -627,6 +627,29 @@ def _cmd_live(args) -> int:
     return 0 if result.ok else 1
 
 
+def _effect_session(cfg, config_path, effect, stop_event=None):
+    from .livewall import LiveWallpaper
+
+    style = _style_config(cfg)
+    style["animated_effect"] = effect
+    return LiveWallpaper(
+        None, groups=_current_groups(cfg), config=style, stop_event=stop_event,
+        **_live_widget_args(cfg, config_path),
+    )
+
+
+def _cmd_effect(args) -> int:
+    """通常の動画・写真設定を変更せず、明示的にエフェクトを再生する。"""
+    cfg = load_config(args.config)
+    effect = args.style if args.style is not None else cfg.get("animated_effect", "off")
+    if effect not in ("bubble", "jelly"):
+        print("エフェクトを --style bubble または --style jelly で指定してください")
+        return 1
+    result = _effect_session(cfg, args.config, effect).run()
+    print(result.message)
+    return 0 if result.ok else 1
+
+
 def _cmd_settings(args) -> int:
     """設定画面 (settings.open_settings) を開く。"""
     from .settings import open_settings
@@ -664,6 +687,8 @@ class _TrayController:
         self._live_thread: threading.Thread | None = None
         self._pf_stop: threading.Event | None = None
         self._pf_thread: threading.Thread | None = None
+        self._effect_stop: threading.Event | None = None
+        self._effect_thread: threading.Thread | None = None
 
     def handlers(self) -> dict:
         from .tray import (
@@ -686,13 +711,17 @@ class _TrayController:
             return True
         if self._pf_thread is not None and self._pf_thread.is_alive():
             return True
-        return any(t is not None and t.is_alive() for t in (self._thread, self._live_thread))
+        return any(t is not None and t.is_alive() for t in (
+            self._thread, self._live_thread, self._effect_thread,
+        ))
 
     def _mode(self):
         if photoframe_enabled(self._cfg):
             return "photo"
         if background_video(self._cfg) is not None:
             return "video"
+        if self._cfg.get("animated_effect") in ("bubble", "jelly"):
+            return "effect"
         return "static"
 
     @staticmethod
@@ -715,9 +744,58 @@ class _TrayController:
             self._stop_event.set()
         if self._pf_stop is not None:
             self._pf_stop.set()
+        if self._effect_stop is not None:
+            self._effect_stop.set()
         self._stop_live()
         self._stop_photoframe()
         self._stop_static()
+        self._stop_effect()
+
+    def _stop_effect(self):
+        if self._effect_stop is not None:
+            self._effect_stop.set()
+        self._wait_worker(self._effect_thread)
+        self._effect_thread = None
+        self._effect_stop = None
+
+    def _start_effect(self):
+        # Create, pump and destroy the WorkerW child on the same OS thread.
+        from .livewall import LiveResult
+
+        self._stop_effect()
+        stopped, ready = threading.Event(), threading.Event()
+        cfg, path = self._cfg, self._config_path
+        result = None
+
+        def run():
+            nonlocal result
+            session = None
+            try:
+                session = _effect_session(cfg, path, cfg["animated_effect"], stopped)
+                if not stopped.is_set():
+                    result = session.start()
+                ready.set()
+                if result is not None and result.ok and not stopped.is_set():
+                    session.pump_messages()
+            except Exception as exc:
+                if not ready.is_set():
+                    result = LiveResult(False, str(exc))
+                else:
+                    import logging
+                    logging.getLogger(__name__).exception("アニメーション壁紙を停止しました")
+            finally:
+                if session is not None:
+                    session.stop()
+                ready.set()
+
+        self._effect_stop = stopped
+        self._effect_thread = threading.Thread(target=run, daemon=True)
+        self._effect_thread.start()
+        if not ready.wait(1):
+            stopped.set()
+            raise RuntimeError("アニメーション壁紙の開始を確認できません")
+        if result is None or not result.ok:
+            raise RuntimeError(result.message if result is not None else "アニメーション壁紙を開始できません")
 
     def _stop_photoframe(self):
         if self._pf_stop is not None:
@@ -769,6 +847,7 @@ class _TrayController:
         # A normal static rebuild need not stop its own watch worker.
         self._stop_live()
         self._stop_photoframe()
+        self._stop_effect()
         out = build_wallpaper(self._cfg)
         _animated_apply(out, self._cfg)
 
@@ -800,6 +879,9 @@ class _TrayController:
             return
         if mode == "video":
             self._restart_live()
+            return
+        if mode == "effect":
+            self._start_effect()
             return
         from .watch import watch_loop
 
@@ -942,6 +1024,10 @@ def main(argv=None) -> int:
         "live",
         help="背景の動画を動く壁紙として再生し続ける (Windows のみ)",
     )
+    effect_parser = sub.add_parser(
+        "effect", help="泡・ゼリーをリアルタイムの壁紙として再生 (Windows のみ)",
+    )
+    effect_parser.add_argument("--style", choices=("bubble", "jelly"))
     sub.add_parser("settings", help="設定画面を開く")
     sub.add_parser(
         "tray",
@@ -962,6 +1048,8 @@ def main(argv=None) -> int:
         return _cmd_watch(args)
     if args.command == "live":
         return _cmd_live(args)
+    if args.command == "effect":
+        return _cmd_effect(args)
     if args.command == "settings":
         return _cmd_settings(args)
     if args.command == "tray":
