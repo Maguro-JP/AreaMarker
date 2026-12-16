@@ -26,14 +26,18 @@ tray のいずれでも動画や静止画の監視よりフォトフレームの
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from .apply import screen_size, set_wallpaper
 from .config import (
+    CONFIG_FILENAME,
     animation_enabled,
     animation_frames,
     area_enabled,
@@ -807,6 +811,82 @@ def _cmd_tray(args) -> int:
     return 0 if result.ok else 1
 
 
+def _seed_installed_config(legacy: Path, target: Path) -> None:
+    """Seed a new user profile without modifying the source or replacing a profile."""
+    try:
+        data = json.loads(legacy.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON object required")
+
+        def original_path(value, expand_user=False):
+            if not isinstance(value, str) or not value:
+                return value
+            path = Path(value)
+            if expand_user:
+                path = path.expanduser()
+            return value if path.is_absolute() else str(legacy.parent / path)
+
+        if "background" in data:
+            data["background"] = original_path(data["background"])
+        photos = data.get("photoframe")
+        if isinstance(photos, dict):
+            if "source_folder" in photos:
+                photos["source_folder"] = original_path(photos["source_folder"], True)
+            if isinstance(photos.get("images"), list):
+                photos["images"] = [original_path(p, True) for p in photos["images"]]
+            if isinstance(photos.get("per_image"), dict):
+                photos["per_image"] = {
+                    original_path(p, True): value for p, value in photos["per_image"].items()
+                }
+        # Relative output remains relative: new rendered files belong in the user profile.
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+                stream.close()
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    if not target.is_file():
+                        raise
+            finally:
+                stream.close()
+                temporary.unlink(missing_ok=True)
+    except (ValueError, RuntimeError) as exc:
+        raise OSError(f"旧設定を読み込めません: {legacy}: {exc}") from exc
+
+
+def _prepare_installed_cwd(args) -> None:
+    """Resolve the launching user's folder, not the installer account's."""
+    if not args.installed or args.config is not None:
+        return
+    data_root = os.environ.get("LOCALAPPDATA")
+    if not data_root or not Path(data_root).is_absolute():
+        raise OSError("LOCALAPPDATA を取得できません")
+    profile = Path(data_root) / "Maguro-JP" / "AreaMarker"
+    legacy = Path.cwd() / CONFIG_FILENAME
+    target = profile / CONFIG_FILENAME
+    profile.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() and legacy.is_file():
+        _seed_installed_config(legacy, target)
+    os.chdir(profile)
+
+
+def _show_installed_path_error(error: OSError) -> None:
+    message = f"AreaMarker の作業フォルダーを開けません。\n{error}"
+    if os.name == "nt":
+        from ctypes import c_uint, c_void_p, c_wchar_p, windll
+
+        show = windll.user32.MessageBoxW
+        show.argtypes = (c_void_p, c_wchar_p, c_wchar_p, c_uint)
+        show(None, message, "AreaMarker", 0x10)
+    else:
+        print(message)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="areamarker",
@@ -817,6 +897,7 @@ def main(argv=None) -> int:
         default=None,
         help="設定ファイルのパス (既定: ./areamarker.json)",
     )
+    parser.add_argument("--installed", action="store_true", help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("build", help="壁紙画像を作って PNG で保存する")
     sub.add_parser("apply", help="壁紙画像を作ってデスクトップに設定する")
@@ -834,6 +915,11 @@ def main(argv=None) -> int:
         help="タスクトレイに常駐する (Windows のみ)",
     )
     args = parser.parse_args(argv)
+    try:
+        _prepare_installed_cwd(args)
+    except OSError as exc:
+        _show_installed_path_error(exc)
+        return 1
     if args.command is None:
         # 引数なし起動 (exe の直接起動を含む) の既定動作はトレイ常駐
         args.command = "tray"
