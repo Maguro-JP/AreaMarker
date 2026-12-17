@@ -249,7 +249,7 @@ areamarker effect --style jelly
 Release には Windows 用のインストーラー
 （AreaMarker-Setup-1.1.1.exe）が主として添付され、
 exe 一式入りの zip は副として残されています。
-このコードの版は 1.1.1 です。
+このコードの版は 1.1.2 です。
 ゆくゆくは AIOS のデスクトップランチャーの拡張として組み込み、
 ランチャー側の配置情報と連動させる予定です。
 
