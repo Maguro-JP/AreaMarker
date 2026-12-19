@@ -926,6 +926,10 @@ def _cmd_tray(args) -> int:
     return 0 if result.ok else 1
 
 
+class LegacyConfigError(OSError):
+    """The old install-folder settings could not be read; it is left untouched."""
+
+
 def _seed_installed_config(legacy: Path, target: Path) -> None:
     """Seed a new user profile without modifying the source or replacing a profile."""
     try:
@@ -971,7 +975,7 @@ def _seed_installed_config(legacy: Path, target: Path) -> None:
                 stream.close()
                 temporary.unlink(missing_ok=True)
     except (ValueError, RuntimeError) as exc:
-        raise OSError(f"旧設定を読み込めません: {legacy}: {exc}") from exc
+        raise LegacyConfigError(f"旧設定を読み込めません: {legacy}: {exc}") from exc
 
 
 def _prepare_installed_cwd(args) -> None:
@@ -986,18 +990,31 @@ def _prepare_installed_cwd(args) -> None:
     target = profile / CONFIG_FILENAME
     profile.mkdir(parents=True, exist_ok=True)
     if not target.is_file() and legacy.is_file():
-        _seed_installed_config(legacy, target)
+        try:
+            _seed_installed_config(legacy, target)
+        except LegacyConfigError as exc:
+            # Keep the broken file as-is and start from defaults so the user
+            # can still open settings; saving there creates the new profile.
+            _show_message(
+                "以前の設定ファイルを読み込めなかったため、既定の設定で起動します。\n"
+                "元のファイルは変更していません。設定画面で保存すると新しい設定が作られます。\n"
+                f"{exc}",
+                icon=0x30,
+            )
     os.chdir(profile)
 
 
 def _show_installed_path_error(error: OSError) -> None:
-    message = f"AreaMarker の作業フォルダーを開けません。\n{error}"
+    _show_message(f"AreaMarker の作業フォルダーを開けません。\n{error}", icon=0x10)
+
+
+def _show_message(message: str, icon: int) -> None:
     if os.name == "nt":
         from ctypes import c_uint, c_void_p, c_wchar_p, windll
 
         show = windll.user32.MessageBoxW
         show.argtypes = (c_void_p, c_wchar_p, c_wchar_p, c_uint)
-        show(None, message, "AreaMarker", 0x10)
+        show(None, message, "AreaMarker", icon)
     else:
         print(message)
 
