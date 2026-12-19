@@ -1203,11 +1203,40 @@ def _write_settings(settings: dict, path=None) -> tuple[Path, dict]:
         data["video_fps"] = existing["video_fps"]
     if config_path.parent != Path(""):
         config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    _atomic_write_text(
+        config_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     )
     return config_path, data
+
+
+class SettingsSaveError(Exception):
+    """The settings file could not be written; the previous file is kept."""
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write to a temp file in the same folder, then swap it in.
+
+    A failed write (disk full, permission) leaves the previous file intact.
+    """
+    import os
+    import tempfile
+
+    folder = path.parent if str(path.parent) else Path(".")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=folder
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def save_settings(settings: dict, path=None) -> Path:
@@ -1346,7 +1375,10 @@ def apply_form(values: dict, path=None, rebuild=None) -> Path:
     省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
     """
     settings = settings_from_form(values)
-    _, cfg = _write_settings(settings, path)
+    try:
+        _, cfg = _write_settings(settings, path)
+    except OSError as exc:
+        raise SettingsSaveError(str(exc)) from exc
     if rebuild is None:
         from .cli import build_wallpaper
 
@@ -2158,6 +2190,13 @@ def open_settings(config_path=None) -> None:
             out = apply_form(gather(), config_path)
         except ValueError as exc:
             messagebox.showerror("AreaMarker 設定", str(exc), parent=root)
+            return
+        except SettingsSaveError as exc:
+            messagebox.showerror(
+                "AreaMarker 設定",
+                f"設定を保存できませんでした。前の設定はそのまま残っています: {exc}",
+                parent=root,
+            )
             return
         messagebox.showinfo(
             "AreaMarker 設定",

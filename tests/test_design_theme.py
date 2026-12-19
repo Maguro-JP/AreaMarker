@@ -29,9 +29,9 @@ class DesignThemeTest(unittest.TestCase):
         cfg = settings.settings_from_form(original)
         file = Path("areamarker.json")
         with patch.object(Path, "is_file", return_value=True), \
-             patch.object(Path, "write_text") as write:
+             patch.object(settings, "_atomic_write_text") as write:
             settings.save_settings(cfg, file)
-            payload = write.call_args.args[0]
+            payload = write.call_args.args[1]
             with patch.object(Path, "read_text", return_value=payload):
                 loaded = settings.load_settings(file)
         self.assertEqual(loaded["animated_effect"], "jelly")
