@@ -25,15 +25,23 @@ DEFAULT_INTERVAL = 0.5
 DEFAULT_DEBOUNCE = 1.0
 
 
-def snapshot(paths=None) -> Snapshot:
+def _path_key(path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def snapshot(paths=None, ignore=None) -> Snapshot:
     """現在のデスクトップの状態を辞書で返す。
 
     キーは物のパス文字列、値は (種類, 更新時刻 ns, 大きさ)。
     列挙の規則（隠しファイルと desktop.ini の除外など）は
     scan.scan_desktop に従う。読み取りの途中で消えた物は除く。
+    ignore に渡したパス（アプリ自身が書き出す壁紙など）は含めない。
     """
+    skip = {_path_key(p) for p in (ignore or ())}
     result: Snapshot = {}
     for item in scan_desktop(paths):
+        if skip and _path_key(item.path) in skip:
+            continue
         try:
             st = os.stat(item.path)
         except OSError:
@@ -67,6 +75,8 @@ def watch_loop(
     interval: float = DEFAULT_INTERVAL,
     debounce: float = DEFAULT_DEBOUNCE,
     stop_event: threading.Event | None = None,
+    ignore=None,
+    on_error=None,
 ) -> Snapshot:
     """状態を見張り続け、変化が落ち着いたら on_change を呼ぶ。
 
@@ -76,6 +86,11 @@ def watch_loop(
     debounce: 最後の変化からこの秒数静かになったら知らせる（秒）。
     stop_event: セットされるとループを終える。省略時は内部で作る
         （その場合は KeyboardInterrupt まで回り続ける）。
+    ignore: 状態に含めないパス群（自分で書き出す出力が監視を再発火
+        させないようにする）。
+    on_error: on_change が例外を出したときに呼ぶ関数。渡すと監視を
+        止めずに続ける（次の変化で再び on_change を呼ぶ）。省略時は
+        例外をそのまま外へ出す。
 
     最後に確定した状態を返す。
     """
@@ -84,14 +99,14 @@ def watch_loop(
     if stop_event is None:
         stop_event = threading.Event()
 
-    current = snapshot(paths)
+    current = snapshot(paths, ignore)
     latest = current
     last_change_at: float | None = None
 
     while not stop_event.is_set():
         if stop_event.wait(interval):
             break
-        new = snapshot(paths)
+        new = snapshot(paths, ignore)
         if changed(latest, new):
             latest = new
             last_change_at = time.monotonic()
@@ -100,5 +115,10 @@ def watch_loop(
         ):
             current = latest
             last_change_at = None
-            on_change(current)
+            try:
+                on_change(current)
+            except Exception as exc:
+                if on_error is None:
+                    raise
+                on_error(exc)
     return current

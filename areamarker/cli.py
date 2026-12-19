@@ -383,6 +383,16 @@ def _apply_slide(image, frames, cfg: dict, stop_event=None):
     return result
 
 
+def _own_outputs(cfg: dict) -> list[Path]:
+    """Files the app itself writes; the watcher must not react to them."""
+    out = output_path(cfg)
+    return [
+        out,
+        out.parent / (out.stem + "-previous.png"),
+        out.parent / (out.stem + "-frames"),
+    ]
+
+
 def _run_photoframe(cfg: dict, stop_event=None) -> int:
     """フォトフレームの再生を回し、表示した枚数を返す。
 
@@ -590,7 +600,8 @@ def _cmd_watch(args) -> int:
         refresh_static("変化を検出して壁紙を更新しました")
 
     try:
-        watch_loop(on_change=on_change, interval=interval)
+        watch_loop(on_change=on_change, interval=interval,
+                   ignore=_own_outputs(cfg))
     except KeyboardInterrupt:
         print("監視を止めました")
     finally:
@@ -702,6 +713,9 @@ class _TrayController:
         self._pf_thread: threading.Thread | None = None
         self._effect_stop: threading.Event | None = None
         self._effect_thread: threading.Thread | None = None
+        # Set while a settings change still has to be applied (the stop of the
+        # old wallpaper failed). Holds whether it should be running after.
+        self._pending_restart: bool | None = None
 
     def handlers(self) -> dict:
         from .tray import (
@@ -793,6 +807,8 @@ class _TrayController:
             except Exception as exc:
                 if not ready.is_set():
                     result = LiveResult(False, str(exc))
+                    import logging
+                    logging.getLogger(__name__).warning("アニメーション壁紙を開始できません: %s", exc)
                 else:
                     import logging
                     logging.getLogger(__name__).exception("アニメーション壁紙を停止しました")
@@ -805,8 +821,10 @@ class _TrayController:
         self._effect_thread = threading.Thread(target=run, daemon=True)
         self._effect_thread.start()
         if not ready.wait(1):
-            stopped.set()
-            raise RuntimeError("アニメーション壁紙の開始を確認できません")
+            # Slow desktop discovery is normal on some PCs. Leave the worker
+            # running: it starts drawing when ready, or cleans up and logs if
+            # start fails. The tray stays responsive and can still stop it.
+            return
         if result is None or not result.ok:
             raise RuntimeError(result.message if result is not None else "アニメーション壁紙を開始できません")
 
@@ -871,11 +889,15 @@ class _TrayController:
         was_running = self.watching
         open_settings(self._config_path)
         new = load_config(self._config_path)
-        if old == new:
+        if old == new and self._pending_restart is None:
             return
         self._cfg = new
+        if self._pending_restart is None:
+            self._pending_restart = was_running
         self._stop_all()
-        if was_running:
+        should_run = self._pending_restart
+        self._pending_restart = None
+        if should_run:
             self._start_current()
 
     def toggle_watch(self):
@@ -909,15 +931,28 @@ class _TrayController:
                 if not stop_event.is_set():
                     _animated_apply(out, cfg)
 
-        self._thread = threading.Thread(
-            target=watch_loop,
-            kwargs={
-                "on_change": on_change,
-                "interval": watch_interval(self._cfg),
-                "stop_event": self._stop_event,
-            },
-            daemon=True,
-        )
+        def on_error(exc):
+            # Keep watching; the last good wallpaper stays on the desktop and
+            # the next folder change tries again.
+            import logging
+            logging.getLogger(__name__).warning("壁紙を作り直せませんでした: %s", exc)
+
+        def run():
+            # Apply the current settings right away (e.g. a theme just saved),
+            # then follow folder changes.
+            try:
+                on_change(None)
+            except Exception as exc:
+                on_error(exc)
+            watch_loop(
+                on_change=on_change,
+                interval=watch_interval(cfg),
+                stop_event=stop_event,
+                ignore=_own_outputs(cfg),
+                on_error=on_error,
+            )
+
+        self._thread = threading.Thread(target=run, daemon=True)
         self._thread.start()
 
     def quit(self):
