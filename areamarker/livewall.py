@@ -47,6 +47,8 @@ widgets 節から作る描画関数）を渡すと、ライブ壁紙にもウィ
 
 from __future__ import annotations
 
+import logging
+import math
 import shutil
 import subprocess
 import sys
@@ -109,8 +111,10 @@ _TIMER_FRAME = 1
 _TIMER_WATCH = 2
 _TIMER_WIDGETS = 3
 _WATCH_INTERVAL_MS = 1000
+_EFFECT_GROUP_SCAN_LOCK = threading.Lock()  # At most one inventory read across effects.
 _SMTO_NORMAL = 0x0000
 _SWP_NOACTIVATE = 0x0010
+_SWP_NOZORDER = 0x0004
 
 
 @dataclass
@@ -685,7 +689,8 @@ class LiveWallpaper:
     def __init__(self, video_path, groups=None, config=None,
                  fps=None, work_dir=None, monitors=None,
                  monitor_lister=None, widget_layer=None,
-                 widget_interval=None, stop_event=None):
+                 widget_interval=None, stop_event=None,
+                 effect_group_reader=None, effect_group_interval=1.0):
         # monitors / monitor_lister はモニタ情報の差し替え口（試験用）。
         # 省略時は enumerate_monitors() で実機のモニタを列挙する。
         self._monitors_override = monitors
@@ -698,8 +703,19 @@ class LiveWallpaper:
         self._effect_bitmap = None
         self._effect_error = None
         self._effect_display_size = None
+        self._effect_cover_rect = None
         self._effect_frame = -1
         self._effect_user32 = None
+        self._effect_group_reader = effect_group_reader
+        interval = effect_group_interval
+        self._effect_group_interval = (
+            max(1.0, interval) if math.isfinite(interval)
+            and interval <= threading.TIMEOUT_MAX else 1.0
+        )
+        self._effect_group_thread = None
+        self._effect_group_lock = threading.Lock()
+        self._effect_pending_groups = None
+        self._effect_retry_groups = None
         self.groups = groups
         self.config = config
         # widget_layer は静止画側と同じ (image, area_rects) へ描く
@@ -974,11 +990,12 @@ class LiveWallpaper:
             self.stop()
             return LiveResult(False, f"アニメーション壁紙を開始できません: {exc}")
 
-    def _prepare_effect(self) -> None:
+    def _prepare_effect(self, cover=None) -> None:
         from PIL import Image, ImageOps
         from .animated_effects import AnimatedEffect
 
-        _, _, width, height = self.cover_rect()
+        cover = self.cover_rect() if cover is None else cover
+        _, _, width, height = cover
         if width <= 0 or height <= 0:
             raise ValueError("有効なモニター領域がありません")
         scale = min(1.0, 960 / max(width, height))
@@ -996,6 +1013,64 @@ class LiveWallpaper:
         self.refresh_widgets()
         self._effect_frame = -1
         self._effect_bitmap = None
+        self._effect_cover_rect = cover
+
+    def _start_effect_group_worker(self) -> None:
+        if (self._effect_group_reader is None or self._effect_group_thread is not None
+                or self._stop_event.is_set()):
+            return
+        self._effect_group_thread = threading.Thread(
+            target=self._poll_effect_groups, name="AreaMarker effect inventory", daemon=True,
+        )
+        self._effect_group_thread.start()
+
+    def _poll_effect_groups(self) -> None:
+        """Gather inventory off the wallpaper window's message thread."""
+        failed = False
+        while not self._stop_event.wait(self._effect_group_interval):
+            if not _EFFECT_GROUP_SCAN_LOCK.acquire(blocking=False):
+                continue
+            try:
+                groups = self._effect_group_reader()
+                failed = False
+            except Exception:
+                if not failed:
+                    logging.getLogger(__name__).exception("アニメーション壁紙の一覧を取得できません")
+                failed = True
+                continue
+            finally:
+                _EFFECT_GROUP_SCAN_LOCK.release()
+            if groups is not None:
+                with self._effect_group_lock:
+                    if not self._stop_event.is_set():
+                        self._effect_pending_groups = groups
+
+    def _refresh_effect_groups(self) -> None:
+        """Take the latest inventory on the wallpaper window's thread."""
+        with self._effect_group_lock:
+            groups = self._effect_pending_groups
+            self._effect_pending_groups = None
+        if (groups is None or groups == self.groups or self._effect is None
+                or self._stop_event.is_set()):
+            return
+        try:
+            overlay = build_overlay_image(groups, *self._effect.size, self.config)
+        except Exception:
+            if self._effect_retry_groups is not groups:
+                logging.getLogger(__name__).exception("アニメーション壁紙のエリアを更新できません")
+                with self._effect_group_lock:
+                    if self._effect_pending_groups is None and not self._stop_event.is_set():
+                        self._effect_pending_groups = groups
+                        self._effect_retry_groups = groups
+            return
+        if not self._stop_event.is_set():
+            self._effect_retry_groups = None
+            self.groups = groups
+            self._effect_overlay = overlay
+            try:
+                self.refresh_widgets()
+            except Exception:
+                logging.getLogger(__name__).exception("アニメーション壁紙のウィジェットを更新できません")
 
     def _enable_effect_window(self) -> bool:
         if self.form != "raised":
@@ -1014,6 +1089,11 @@ class LiveWallpaper:
     def stop(self) -> None:
         """再生を止め、描画ウィンドウを片付ける。"""
         self._stop_event.set()
+        worker = self._effect_group_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=0.15)
+        with self._effect_group_lock:
+            self._effect_pending_groups = None
         self._stop_mpv()
         if self.overlay_hwnd and _is_windows():
             import ctypes
@@ -1069,10 +1149,10 @@ class LiveWallpaper:
     def pump_messages(self) -> None:
         """開始済みセッションのメッセージループだけを回す。
 
-        run() と違い start() は呼ばない。watch やトレイのように
-        開始（start_live_wallpaper）と常駐を別々に扱う経路が、
-        別スレッドでこれを回すことで、フレーム描画とウィジェット
-        更新のタイマーの合図をセッションへ届ける。stop() で終わる。
+        start() と同じスレッドで呼ぶ。Windows のメッセージと
+        タイマーはウィンドウを作ったスレッドで処理される。
+        別スレッドからは stop_event で終了を通知し、所有側で
+        stop() を呼んでウィンドウを片付ける。
         """
         self._message_loop()
 
@@ -1407,6 +1487,8 @@ class LiveWallpaper:
         parent_ok = alive and self.hwnd and \
             user32.GetParent(self.hwnd) == self.workerw
         if parent_ok:
+            if self.backend == "effect":
+                self._resize_effect_if_needed(user32)
             return
         was_mpv = self.backend == "mpv" and self._mpv_process is not None
         mpv_path = shutil.which("mpv") if was_mpv else None
@@ -1442,6 +1524,23 @@ class LiveWallpaper:
             self._start_mpv(mpv_path)
         self._ensure_overlay_attached()
         self._started_at = time.monotonic()
+
+    def _resize_effect_if_needed(self, user32) -> None:
+        """Refresh the effect canvas if the same desktop changes size."""
+        cover = self.cover_rect()
+        _, _, width, height = cover
+        if cover == self._effect_cover_rect or min(width, height) <= 0:
+            return
+        if not user32.SetWindowPos(
+            self.hwnd, None, 0, 0, width, height,
+            _SWP_NOACTIVATE | _SWP_NOZORDER,
+        ):
+            return  # Leave the previous frame intact and retry on the next watch.
+        try:
+            self._prepare_effect(cover)
+        except (OSError, ValueError, ImportError) as exc:
+            self._effect_error = f"アニメーション壁紙の新しい画面を準備できません: {exc}"
+            self._stop_event.set()
 
     def _window_proc(self, hwnd, msg, wparam, lparam):
         import ctypes
@@ -1547,6 +1646,7 @@ class LiveWallpaper:
         user32 = _user32()
         if self.backend == "effect":
             self._effect_timer(user32)
+            self._start_effect_group_worker()
         else:
             user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
         if self.backend == "frames" and self._plan is not None:
@@ -1574,6 +1674,8 @@ class LiveWallpaper:
                 now = time.monotonic()
                 if now >= check_at:
                     self._ensure_attached()
+                    if self._effect_group_reader is not None:
+                        self._refresh_effect_groups()
                     check_at = now + _WATCH_INTERVAL_MS / 1000
             has = user32.PeekMessageW(
                 ctypes.byref(msg), None, 0, 0, 0x0001  # PM_REMOVE

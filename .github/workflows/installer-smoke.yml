@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   setup-smoke:
-    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-release-1.1.2'
+    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && (github.head_ref == 'dot/area-release-1.1.2' || github.head_ref == 'dot/area-112-live-repair')
     runs-on: windows-latest
     timeout-minutes: 15
     env:
