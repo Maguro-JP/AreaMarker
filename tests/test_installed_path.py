@@ -73,10 +73,12 @@ class InstalledPathTest(unittest.TestCase):
     def test_malformed_legacy_is_not_replaced(self):
         legacy = self.initial / "areamarker.json"
         legacy.write_bytes(b"[")
-        with patch.object(cli, "_cmd_tray") as tray, patch.object(cli, "_show_installed_path_error") as err:
-            self.assertEqual(cli.main(["--installed"]), 1)
-            tray.assert_not_called()
-            err.assert_called_once()
+        # A non-object JSON is kept untouched; launch continues with defaults.
+        with patch.object(cli, "_cmd_tray", return_value=0) as tray, \
+                patch.object(cli, "_show_message") as message:
+            self.assertEqual(cli.main(["--installed"]), 0)
+            tray.assert_called_once()
+            message.assert_called_once()
         self.assertEqual(legacy.read_bytes(), b"[")
         self.assertFalse((self.profile / "areamarker.json").exists())
 
@@ -119,6 +121,24 @@ class InstalledPathTest(unittest.TestCase):
                 tray.assert_not_called()
                 error.assert_called_once()
                 self.assertEqual(Path.cwd().resolve(), self.initial.resolve())
+
+    def test_broken_legacy_config_still_opens_tray_and_settings(self):
+        legacy = self.initial / "areamarker.json"
+        legacy.write_bytes(b"{")
+        for argv, name in ((["--installed"], "_cmd_tray"),
+                           (["--installed"], "_cmd_tray"),
+                           (["--installed", "settings"], "_cmd_settings")):
+            os.chdir(self.initial)
+            with self.subTest(argv=argv), patch.object(cli, name, return_value=0) as cmd, \
+                    patch.object(cli, "_show_message") as message:
+                self.assertEqual(cli.main(argv), 0)
+                cmd.assert_called_once()
+                message.assert_called_once()
+                self.assertIn("既定の設定", message.call_args.args[0])
+                self.assertEqual(Path.cwd().resolve(), self.profile.resolve())
+        self.assertEqual(legacy.read_bytes(), b"{")
+        self.assertFalse((self.profile / "areamarker.json").exists())
+        self.assertEqual([p.name for p in self.profile.iterdir()], [])
 
     def test_help_does_not_create_profile(self):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:

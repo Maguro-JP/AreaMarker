@@ -140,7 +140,11 @@ def run_photoframe_cycle(
             frame.next_slide()
             continue
         failed.clear()
+        if stop_event is not None and stop_event.is_set():
+            break
         frames = frames_between(previous, image, slide, seed=seed)
+        if stop_event is not None and stop_event.is_set():
+            break
         if apply_slide(image, frames) is False:
             break
         shown += 1

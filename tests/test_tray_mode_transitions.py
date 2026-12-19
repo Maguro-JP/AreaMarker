@@ -6,6 +6,13 @@ from areamarker import cli
 
 
 class TrayModeTransitions(unittest.TestCase):
+    def setUp(self):
+        # The static worker applies once on start; keep that off the disk.
+        for name in ("build_wallpaper", "_animated_apply"):
+            patcher = patch.object(cli, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_static_switches_to_photo_and_toggle_stops_it(self):
         static = {"photoframe": {"enabled": False}}
         photo = {"photoframe": {"enabled": True}}

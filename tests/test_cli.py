@@ -171,7 +171,7 @@ class WatchCommandTest(unittest.TestCase):
         render_mod.render_wallpaper = render_wallpaper
 
         def watch_loop(paths=None, on_change=None, interval=0.5,
-                       debounce=1.0, stop_event=None):
+                       debounce=1.0, stop_event=None, ignore=None):
             self.watch_kwargs = {
                 "paths": paths,
                 "interval": interval,
@@ -441,13 +441,16 @@ class TrayCommandTest(unittest.TestCase):
         seen = {}
 
         def fake_watch_loop(paths=None, on_change=None, interval=0.5,
-                            debounce=1.0, stop_event=None):
+                            debounce=1.0, stop_event=None, ignore=None,
+                            on_error=None):
             seen["interval"] = interval
             started.set()
             stop_event.wait(5)
             return {}
 
-        with mock.patch.object(watch_mod, "watch_loop", fake_watch_loop):
+        with mock.patch.object(watch_mod, "watch_loop", fake_watch_loop), \
+             mock.patch.object(cli, "build_wallpaper", return_value=self.out), \
+             mock.patch.object(cli, "_animated_apply"):
             handlers["toggle_watch"]()
             self.assertTrue(started.wait(5))
             self.assertEqual(seen["interval"], 0.25)
