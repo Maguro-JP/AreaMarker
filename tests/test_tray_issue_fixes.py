@@ -111,5 +111,43 @@ class TrayControllerTest(unittest.TestCase):
             c.quit()
 
 
+    def test_slow_failed_effect_start_is_logged(self):
+        from areamarker.livewall import LiveResult
+
+        class Session:
+            def start(self):
+                time.sleep(1.2)
+                return LiveResult(False, "WorkerW not found")
+
+            def pump_messages(self):
+                raise AssertionError("must not pump")
+
+            def stop(self):
+                pass
+
+        with patch.object(cli, "load_config", return_value={"animated_effect": "bubble"}), \
+             patch.object(cli, "_effect_session", return_value=Session()), \
+             self.assertLogs("areamarker.cli", "WARNING") as logs:
+            c = cli._TrayController()
+            c._start_effect()
+            c._effect_thread.join(3)
+        self.assertIn("WorkerW not found", "\n".join(logs.output))
+
+    def test_toggle_clears_pending_restart(self):
+        with patch.object(cli, "load_config", return_value={}), \
+             patch("areamarker.settings.open_settings"):
+            c = cli._TrayController()
+            c._pending_restart = True
+            with patch.object(c, "_stop_all"), patch.object(type(c), "watching", True):
+                c.toggle_watch()
+            with patch.object(c, "_start_current") as start:
+                c.open_settings()
+                start.assert_not_called()
+
+    def test_video_frame_is_an_own_output(self):
+        names = [p.name for p in cli._own_outputs({"output": "x/wall.png"})]
+        self.assertIn("wall-videoframe.png", names)
+
+
 if __name__ == "__main__":
     unittest.main()

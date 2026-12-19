@@ -71,7 +71,8 @@ class StopDuringSlideTest(unittest.TestCase):
              mock.patch.object(cli.time, "sleep"):
             result = cli._apply_slide(Image.new("RGB", (4, 4)), frames, cfg, stop)
         self.assertIsNone(result)
-        self.assertEqual(calls, ["frame_000.png"])
+        # Remaining frames are skipped; the final image replaces the blend.
+        self.assertEqual(calls, ["frame_000.png", "out.png"])
 
     def test_apply_slide_not_started_when_already_stopped(self):
         stop = threading.Event()

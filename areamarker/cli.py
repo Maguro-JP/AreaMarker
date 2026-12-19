@@ -352,7 +352,9 @@ def _apply_slide(image, frames, cfg: dict, stop_event=None):
     順に壁紙へ設定してから最後に本物の壁紙を設定する。設定で
     アニメーションが無効な場合はフレームを挟まずそのまま設定する。
     返り値は最後の set_wallpaper の結果（ApplyResult）。stop_event が
-    立っていたら、まだ始めていないフレームと最終画像を設定せず None を返す。
+    フレームを出す前に立っていたら何も設定せず None を返す。切替の途中で
+    立ったら残りのフレームを飛ばし、混ざった画面を残さないよう最終画像だけ
+    設定して None を返す（停止として扱い、表示枚数には数えない）。
     """
 
     def stopped() -> bool:
@@ -369,13 +371,21 @@ def _apply_slide(image, frames, cfg: dict, stop_event=None):
         frames_dir.mkdir(parents=True, exist_ok=True)
         for index, frame in enumerate(frames):
             if stopped():
+                if index > 0:
+                    _finish_slide(out)
                 return None
             frame_path = frames_dir / f"frame_{index:03d}.png"
             frame.save(frame_path)
             set_wallpaper(frame_path)
             time.sleep(1 / 30)
     if stopped():
+        if frames and animation_enabled(cfg):
+            _finish_slide(out)
         return None
+    return _finish_slide(out)
+
+
+def _finish_slide(out: Path):
     result = set_wallpaper(out)
     previous = out.parent / (out.stem + "-previous.png")
     if result.ok:
@@ -390,6 +400,7 @@ def _own_outputs(cfg: dict) -> list[Path]:
         out,
         out.parent / (out.stem + "-previous.png"),
         out.parent / (out.stem + "-frames"),
+        out.parent / (out.stem + "-videoframe.png"),
     ]
 
 
@@ -716,6 +727,8 @@ class _TrayController:
         # Set while a settings change still has to be applied (the stop of the
         # old wallpaper failed). Holds whether it should be running after.
         self._pending_restart: bool | None = None
+        # One static build at a time (tray "rebuild" vs. the watch thread).
+        self._build_lock = threading.Lock()
 
     def handlers(self) -> dict:
         from .tray import (
@@ -790,7 +803,7 @@ class _TrayController:
         from .livewall import LiveResult
 
         self._stop_effect()
-        stopped, ready = threading.Event(), threading.Event()
+        stopped, ready, timed_out = threading.Event(), threading.Event(), threading.Event()
         cfg, path = self._cfg, self._config_path
         result = None
 
@@ -801,6 +814,11 @@ class _TrayController:
                 session = _effect_session(cfg, path, cfg["animated_effect"], stopped)
                 if not stopped.is_set():
                     result = session.start()
+                if timed_out.is_set() and result is not None and not result.ok:
+                    # The tray already returned; leave a record of why.
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "アニメーション壁紙を開始できません: %s", result.message)
                 ready.set()
                 if result is not None and result.ok and not stopped.is_set():
                     session.pump_messages()
@@ -821,6 +839,7 @@ class _TrayController:
         self._effect_thread = threading.Thread(target=run, daemon=True)
         self._effect_thread.start()
         if not ready.wait(1):
+            timed_out.set()
             # Slow desktop discovery is normal on some PCs. Leave the worker
             # running: it starts drawing when ready, or cleans up and logs if
             # start fails. The tray stays responsive and can still stop it.
@@ -873,14 +892,16 @@ class _TrayController:
         mode = self._mode()
         if mode != "static":
             self._stop_all()
+            self._pending_restart = None
             self._start_current()
             return
         # A normal static rebuild need not stop its own watch worker.
         self._stop_live()
         self._stop_photoframe()
         self._stop_effect()
-        out = build_wallpaper(self._cfg)
-        _animated_apply(out, self._cfg)
+        with self._build_lock:
+            out = build_wallpaper(self._cfg)
+            _animated_apply(out, self._cfg)
 
     def open_settings(self):
         from .settings import open_settings
@@ -903,8 +924,10 @@ class _TrayController:
     def toggle_watch(self):
         if self.watching:
             self._stop_all()
+            self._pending_restart = None
             return
         self._stop_all()
+        self._pending_restart = None
         self._start_current()
 
     def _start_current(self):
@@ -925,11 +948,14 @@ class _TrayController:
         cfg = self._cfg
         stop_event = self._stop_event
 
+        build_lock = self._build_lock
+
         def on_change(_snapshot):
-            if not stop_event.is_set():
-                out = build_wallpaper(cfg)
+            with build_lock:
                 if not stop_event.is_set():
-                    _animated_apply(out, cfg)
+                    out = build_wallpaper(cfg)
+                    if not stop_event.is_set():
+                        _animated_apply(out, cfg)
 
         def on_error(exc):
             # Keep watching; the last good wallpaper stays on the desktop and
