@@ -345,14 +345,21 @@ def _render_slide(slide, cfg: dict):
     return render_wallpaper(_current_groups(cfg), size[0], size[1], style)
 
 
-def _apply_slide(image, frames, cfg: dict):
+def _apply_slide(image, frames, cfg: dict, stop_event=None):
     """スライドの壁紙を、演出フレームを挟んで設定する。
 
     演出フレームは出力先と同じフォルダの <名前>-frames に書き出し、
     順に壁紙へ設定してから最後に本物の壁紙を設定する。設定で
     アニメーションが無効な場合はフレームを挟まずそのまま設定する。
-    返り値は最後の set_wallpaper の結果（ApplyResult）。
+    返り値は最後の set_wallpaper の結果（ApplyResult）。stop_event が
+    立っていたら、まだ始めていないフレームと最終画像を設定せず None を返す。
     """
+
+    def stopped() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    if stopped():
+        return None
     out = output_path(cfg)
     if out.parent != Path(""):
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -361,10 +368,14 @@ def _apply_slide(image, frames, cfg: dict):
         frames_dir = out.parent / (out.stem + "-frames")
         frames_dir.mkdir(parents=True, exist_ok=True)
         for index, frame in enumerate(frames):
+            if stopped():
+                return None
             frame_path = frames_dir / f"frame_{index:03d}.png"
             frame.save(frame_path)
             set_wallpaper(frame_path)
             time.sleep(1 / 30)
+    if stopped():
+        return None
     result = set_wallpaper(out)
     previous = out.parent / (out.stem + "-previous.png")
     if result.ok:
@@ -393,7 +404,9 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
         return _render_slide(slide, cfg)
 
     def apply_slide(image, frames):
-        result = _apply_slide(image, frames, cfg)
+        result = _apply_slide(image, frames, cfg, stop_event)
+        if result is None:
+            return False
         if not result.ok:
             print(result.message)
         return result.ok

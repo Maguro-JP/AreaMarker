@@ -197,6 +197,12 @@ def _is_image_file(path: Path) -> bool:
     return path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
 
 
+def _path_key(path_str: str) -> str:
+    """Identity of an image path: absolute, '..' folded, OS case rules."""
+    expanded = os.path.expanduser(str(path_str))
+    return os.path.normcase(os.path.normpath(os.path.abspath(expanded)))
+
+
 def _per_image_for(section: dict, path_str: str) -> dict:
     """画像パスに対応する per_image の上書きを返す。
 
@@ -205,9 +211,9 @@ def _per_image_for(section: dict, path_str: str) -> dict:
     per_image = section.get("per_image") or {}
     if path_str in per_image:
         return per_image[path_str]
-    normalized = str(Path(path_str))
+    normalized = _path_key(path_str)
     for key, value in per_image.items():
-        if str(Path(key)) == normalized:
+        if _path_key(key) == normalized:
             return value
     return {}
 
@@ -246,7 +252,7 @@ def collect_images(section: dict) -> list[str]:
     seen: set[str] = set()
 
     def add(path_str: str) -> None:
-        key = str(Path(path_str))
+        key = _path_key(path_str)
         if key in seen:
             return
         seen.add(key)
