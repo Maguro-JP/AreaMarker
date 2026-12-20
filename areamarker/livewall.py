@@ -534,6 +534,8 @@ def _user32():
     user32.RegisterClassExW.restype = wintypes.ATOM
     user32.DestroyWindow.restype = wintypes.BOOL
     user32.DefWindowProcW.restype = wintypes.LPARAM
+    user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.ValidateRect.restype = wintypes.BOOL
     user32.GetDC.restype = wintypes.HDC
     user32.ReleaseDC.restype = ctypes.c_int
     user32.SetTimer.restype = ctypes.c_size_t
@@ -1296,7 +1298,10 @@ class LiveWallpaper:
         import ctypes
 
         user32 = _user32()
-        if msg in (_WM_PAINT, _WM_ERASEBKGND, _WM_DESTROY):
+        if msg == _WM_PAINT:
+            user32.ValidateRect(hwnd, None)
+            return 0
+        if msg in (_WM_ERASEBKGND, _WM_DESTROY):
             # 表示は UpdateLayeredWindow が担うので、ここでは
             # 描き直さない。
             return 0
@@ -1448,10 +1453,9 @@ class LiveWallpaper:
 
         user32 = self._effect_user32 if self.backend == "effect" else _user32()
         if msg == _WM_PAINT:
+            # GetDC or an external renderer does not clear the update region.
+            user32.ValidateRect(hwnd, None)
             if self.backend == "effect":
-                from ctypes import wintypes
-                user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
-                user32.ValidateRect(hwnd, None)
                 self._paint_effect(repaint=True)
             else:
                 self._paint()
