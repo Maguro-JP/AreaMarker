@@ -136,7 +136,10 @@ def run_photoframe_cycle(
                 logger.warning("フォトフレーム画像を読み込めません: %s: %s", slide.path, exc)
             failed.add(slide.path)
             if len(failed) >= len(frame):
-                break
+                # Rescan may have removed failed paths from the previous cycle.
+                failed.intersection_update(item.path for item in frame.slides())
+                if len(failed) >= len(frame):
+                    break
             frame.next_slide()
             continue
         failed.clear()

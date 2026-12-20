@@ -50,3 +50,31 @@ class UnreadableSlideTest(unittest.TestCase):
             raise OSError("wallpaper write failed")
         with self.assertRaisesRegex(OSError, "wallpaper write failed"):
             self.play([self.first], failed_apply)
+
+    def test_rescan_drops_failed_paths_from_previous_cycle(self):
+        self.last.unlink()
+        root = self.first.parent
+        new_bad = root / "d.png"
+        new_good = root / "e.png"
+        shown = []
+
+        def apply(image, frames):
+            shown.append(image.getpixel((15, 15)))
+            if len(shown) == 1:
+                self.first.unlink()
+                self.bad.unlink()
+                new_bad.write_bytes(b"broken new photo")
+                Image.new("RGB", (30, 12), "blue").save(new_good)
+
+        with self.assertLogs("areamarker.photoframe_player", level="WARNING") as logs:
+            count = run_photoframe_cycle(
+                {"source_folder": str(root), "order": "sequential",
+                 "transition": "cut", "fit": "contain"},
+                lambda slide: load_slide_image(slide, (30, 30)),
+                apply, sleep_fn=lambda _: None, max_slides=2,
+            )
+        self.assertEqual(count, 2)
+        self.assertEqual(shown, [(255, 0, 0), (0, 0, 255)])
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("b.png", logs.output[0])
+        self.assertIn("d.png", logs.output[1])
