@@ -369,15 +369,27 @@ def _apply_slide(image, frames, cfg: dict, stop_event=None):
     if frames and animation_enabled(cfg):
         frames_dir = out.parent / (out.stem + "-frames")
         frames_dir.mkdir(parents=True, exist_ok=True)
-        for index, frame in enumerate(frames):
+        fps = 30
+        start = time.monotonic()
+        index = 0
+        shown_frame = False
+        while index < len(frames):
             if stopped():
-                if index > 0:
+                if shown_frame:
                     _finish_slide(out)
                 return None
+            # Do not replay expired frames after slow PNG or wallpaper writes.
+            index = max(index, int((time.monotonic() - start) * fps))
+            if index >= len(frames):
+                break
             frame_path = frames_dir / f"frame_{index:03d}.png"
-            frame.save(frame_path)
+            frames[index].save(frame_path)
             set_wallpaper(frame_path)
-            time.sleep(1 / 30)
+            shown_frame = True
+            index += 1
+            remaining = start + index / fps - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
     if stopped():
         if frames and animation_enabled(cfg):
             _finish_slide(out)
