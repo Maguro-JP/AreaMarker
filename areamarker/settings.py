@@ -1213,6 +1213,10 @@ class SettingsSaveError(Exception):
     """The settings file could not be written; the previous file is kept."""
 
 
+class SettingsWallpaperBuildError(Exception):
+    """The settings were saved, but the wallpaper image could not be rebuilt."""
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Write to a temp file in the same folder, then swap it in.
 
@@ -1383,7 +1387,10 @@ def apply_form(values: dict, path=None, rebuild=None) -> Path:
         from .cli import build_wallpaper
 
         rebuild = build_wallpaper
-    return rebuild(cfg)
+    try:
+        return rebuild(cfg)
+    except OSError as exc:
+        raise SettingsWallpaperBuildError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------- GUI
@@ -2195,6 +2202,13 @@ def open_settings(config_path=None) -> None:
             messagebox.showerror(
                 "AreaMarker 設定",
                 f"設定を保存できませんでした。前の設定はそのまま残っています: {exc}",
+                parent=root,
+            )
+            return
+        except SettingsWallpaperBuildError as exc:
+            messagebox.showerror(
+                "AreaMarker 設定",
+                f"設定は保存しましたが、壁紙画像を作り直せませんでした: {exc}",
                 parent=root,
             )
             return
