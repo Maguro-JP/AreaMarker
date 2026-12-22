@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 
-from PIL import Image, ImageChops, ImageDraw, ImageGrab
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageGrab
 
 MODES = ("bubble", "jelly")
 
@@ -45,6 +45,8 @@ ZONE_MIN = 0.6
 EDGE_MIN = 0.9
 #: 続けて撮った 2 枚の間に動く面積の下限。
 MOTION_MIN = 0.001
+#: ウィンドウの周りで判定から外す幅（画素）
+SHADOW = 4
 #: 止めたあと、元の壁紙と違ってよい面積の上限。
 LEFTOVER_MAX = 0.02
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
@@ -103,9 +105,10 @@ def coverage_problems(mask, visible, monitor):
     return []
 
 
-def border_shares(image, rect):
+def border_shares(image, rect, visible):
     """rect の四辺に枠の色がある割合を (上, 下, 左, 右) で返す。
 
+    ほかのウィンドウに隠れた所は数えず、全部隠れた辺は None にする。
     角は丸いので各辺の中央 6 割を、枠の太さの真ん中の 1 列で見る。
     ずれや拡大があれば、その列に枠が来ないので割合が下がる。
     """
@@ -122,9 +125,20 @@ def border_shares(image, rect):
     match = ImageChops.invert(changed_mask(plain, image, 40))
     result = []
     for box in lines:
-        line = match.crop(box)
-        result.append(line.histogram()[255] / (line.width * line.height))
+        result.append(share(match.crop(box), visible.crop(box)))
     return tuple(result)
+
+
+def border_fits(shares):
+    """見えている辺が全部 rect に合っているか。
+
+    縦と横の位置をどちらも確かめるため、縦横それぞれ 1 辺は見えていること。
+    """
+    top, bottom, left, right = shares
+    seen = [value for value in shares if value is not None]
+    return ((top is not None or bottom is not None)
+            and (left is not None or right is not None)
+            and min(seen) >= EDGE_MIN)
 
 
 def border_box(image):
@@ -262,7 +276,8 @@ class Desktop:
                           ((x0 + x1) // 2, (y0 + y1) // 2))
                 if all(self._is_desktop(x, y, known) for x, y in points):
                     draw.rectangle([x0, y0, x1, y1], fill=255)
-        return mask
+        # ウィンドウの縁と影は、当たり判定の外側にも数画素はみ出す。
+        return mask.filter(ImageFilter.MinFilter(SHADOW * 2 + 1))
 
 
 class Session(threading.Thread):
@@ -303,13 +318,13 @@ class Session(threading.Thread):
 # 1 種類ぶんの確認
 # ---------------------------------------------------------------------------
 
-def _wait_for_border(desktop, rect, timeout):
+def _wait_for_border(desktop, rect, visible, timeout):
     """枠が rect に出るまで撮り直す。最後の 1 枚と四辺の割合を返す。"""
     deadline = time.monotonic() + timeout
     while True:
         image = desktop.grab()
-        found = border_shares(image, rect)
-        if min(found) >= EDGE_MIN or time.monotonic() >= deadline:
+        found = border_shares(image, rect, visible)
+        if border_fits(found) or time.monotonic() >= deadline:
             return image, found
         time.sleep(0.1)
 
@@ -352,21 +367,22 @@ def _observe(mode, desktop, session, before, out, rects):
                      coverage_problems(mask, visible, monitor)]
 
     first, second = rects
-    found = border_shares(frames[-1], first)
+    found = border_shares(frames[-1], first, visible)
     print(f"{mode}: area {first} drawn {border_box(frames[-1])}", flush=True)
-    if min(found) < EDGE_MIN:
+    if not border_fits(found):
         problems.append(f"エリアが {first} に描かれていません（四辺 {found}）")
 
     # デスクトップの変化を反映するときと同じ差し替え。動きは止まらない。
     count = wallpaper.frame_count
     wallpaper.update_groups(area_group(_to_screen(desktop, second)))
-    image, found = _wait_for_border(desktop, second, 3)
+    image, found = _wait_for_border(desktop, second, visible, 3)
     image.save(out / f"{mode}-3-updated.png")
     print(f"{mode}: updated area {second} drawn {border_box(image)}",
           flush=True)
-    if min(found) < EDGE_MIN:
+    if not border_fits(found):
         problems.append(f"差し替えたエリアが {second} に出ません（四辺 {found}）")
-    if max(border_shares(image, first)) > 1 - EDGE_MIN:
+    if any((value or 0.0) > 1 - EDGE_MIN
+           for value in border_shares(image, first, visible)):
         problems.append("差し替える前のエリアが残っています")
     time.sleep(0.5)
     if wallpaper.frame_count <= count:

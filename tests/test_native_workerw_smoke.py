@@ -79,15 +79,25 @@ class AreaTests(unittest.TestCase):
             "border_width": smoke.BORDER_WIDTH, "border_opacity": 100})
 
     def test_area_at_the_rect_is_found(self):
-        self.assertGreaterEqual(
-            min(smoke.border_shares(self.draw(RECT), RECT)), smoke.EDGE_MIN)
+        self.assertTrue(self.fits(self.draw(RECT)))
+
+    def fits(self, image, hidden=None):
+        visible = Image.new("L", image.size, 255)
+        if hidden:
+            visible.paste(0, hidden)
+            image.paste((255, 255, 255), hidden)
+        return smoke.border_fits(smoke.border_shares(image, RECT, visible))
+
+    def test_sides_behind_another_window_are_not_judged(self):
+        x0, y0, x1, y1 = RECT
+        image = self.draw(RECT)
+        self.assertTrue(self.fits(image, (x0 - 20, y1 - 20, x1 + 20, y1 + 60)))
+        self.assertFalse(self.fits(image, (x0 - 20, y0 - 20, x1 + 20, y1 + 20)))
 
     def test_shifted_or_scaled_area_is_rejected(self):
         for rect in ((304, 64, 484, 174), (320, 64, 512, 181)):
             with self.subTest(rect=rect):
-                self.assertLess(
-                    min(smoke.border_shares(self.draw(rect), RECT)),
-                    smoke.EDGE_MIN)
+                self.assertFalse(self.fits(self.draw(rect)))
 
     def test_two_test_areas_do_not_overlap(self):
         first, second = smoke.sample_rects(SCREEN)
