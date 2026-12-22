@@ -33,10 +33,14 @@ _UNIT_CIRCLE = Ellipse(Point(0, 0), 1, 1)
 
 
 class EffectLook:
-    """面 1 つの上で、泡・ゼリーを描く筆の一式。"""
+    """面 1 つの上で、泡・ゼリーを描く筆の一式。
 
-    def __init__(self, surface, sim):
+    origin は、sim の (0, 0) を置く面の上の位置（モニターの左上）。
+    """
+
+    def __init__(self, surface, sim, origin=(0, 0)):
         self._surface = surface
+        self._left, self._top = origin
         self._mode = sim.mode
         self._generation = None
         self._colors = sorted({body.color for body in sim.bodies})
@@ -118,7 +122,7 @@ class EffectLook:
         cos, sin = math.cos(angle) * radius, math.sin(angle) * radius
         self._surface.transform(Matrix(
             cos * width, sin * width, -sin * height, cos * height,
-            body.x + x * radius, body.y + y * radius))
+            self._left + body.x + x * radius, self._top + body.y + y * radius))
         self._surface.fill_ellipse(_UNIT_CIRCLE, brush)
 
     def _draw_bubble(self, sim, body) -> None:
@@ -127,7 +131,8 @@ class EffectLook:
         radius_x, radius_y = sim.axes(body)
         # 膜の色の向きを、ゆっくり回す。
         turn = 14 * math.sin(0.35 * sim.time + body.phase)
-        surface.transform(placed(body.x, body.y, radius_x, radius_y, turn))
+        surface.transform(placed(
+            self._left + body.x, self._top + body.y, radius_x, radius_y, turn))
         surface.fill_ellipse(_UNIT_CIRCLE, film)
         line = 0.012 + 1.1 / body.radius
         inner = 1 - line / 2
@@ -146,7 +151,9 @@ class EffectLook:
                   for x, y in sim.outline(body, 24)]
         shape = surface.closed_curve(points)
         try:
-            surface.transform(Matrix(radius, 0, 0, radius, body.x, body.y))
+            surface.transform(Matrix(
+                radius, 0, 0, radius,
+                self._left + body.x, self._top + body.y))
             surface.fill_shape(shape, fill)
             surface.draw_shape(shape, rim, 0.018 + 0.9 / radius)
         finally:

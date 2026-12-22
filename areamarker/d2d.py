@@ -27,6 +27,7 @@ _TARGET_DEFAULT = 0               # GPU（無ければ自動で CPU）
 _TARGET_SOFTWARE = 1
 _PRESENT_IMMEDIATELY = 2          # 待たずに渡す。間隔は呼ぶ側が決める
 _NEAREST = 0
+_ALIASED = 1                      # 切り抜きの縁をぼかさない
 
 
 class GUID(Structure):
@@ -124,6 +125,8 @@ _RT_DRAW_GEOMETRY = 22
 _RT_FILL_GEOMETRY = 23
 _RT_DRAW_BITMAP = 26
 _RT_SET_TRANSFORM = 30
+_RT_PUSH_CLIP = 45
+_RT_POP_CLIP = 46
 _RT_CLEAR = 47
 _RT_BEGIN_DRAW = 48
 _RT_END_DRAW = 49
@@ -211,6 +214,9 @@ class Surface:
         self._begin = _method(target, _RT_BEGIN_DRAW, None)
         self._end = _method(target, _RT_END_DRAW, _HRESULT, c_void_p, c_void_p)
         self._clear = _method(target, _RT_CLEAR, None, POINTER(Color))
+        self._push_clip = _method(
+            target, _RT_PUSH_CLIP, None, POINTER(Rect), c_uint32)
+        self._pop_clip = _method(target, _RT_POP_CLIP, None)
         self._set_transform = _method(target, _RT_SET_TRANSFORM, None, POINTER(Matrix))
         self._fill_ellipse = _method(
             target, _RT_FILL_ELLIPSE, None, POINTER(Ellipse), c_void_p)
@@ -233,7 +239,10 @@ class Surface:
         self._target = c_void_p()
 
     def recreate(self) -> None:
-        """面を作り直す。作ってあった筆と画像は全て使えなくなる。"""
+        """面を作り直す。作ってあった筆と画像は全て使えなくなる。
+
+        作れずに例外を投げたあとは、この Surface を close() して捨てる。
+        """
         self._drop_target()
         self._create_target()
 
@@ -356,6 +365,19 @@ class Surface:
         self._begin()
         self._set_transform(byref(IDENTITY))
         self._clear(byref(Color(*clear)))
+
+    def push_clip(self, left, top, width, height) -> None:
+        """pop_clip() までの描画を、この矩形の中だけに限る。"""
+        self._set_transform(byref(IDENTITY))
+        self._push_clip(byref(Rect(left, top, left + width, top + height)),
+                        _ALIASED)
+
+    def pop_clip(self) -> None:
+        self._pop_clip()
+
+    def fill(self, color) -> None:
+        """今の切り抜きの中（無ければ面の全体）を 1 色で塗る。"""
+        self._clear(byref(Color(*color)))
 
     def end(self) -> bool:
         """描いた物を窓へ出す。False なら、面を作り直したので描き直す。"""

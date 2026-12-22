@@ -1,52 +1,57 @@
-"""動画を再生する「動く壁紙」（WorkerW 方式）。
+"""デスクトップの上で動く壁紙。泡・ゼリーと、動画の 2 種類がある。
 
-方式（Wallpaper Engine / Lively Wallpaper が使う確立した技術）:
+どちらも、アイコンの後ろ・静止画の壁紙の手前に自分の窓を置いて描く。
+窓を置く場所は Windows の版で違うので、find_desktop が見分ける。
 
-1. Progman に未公開メッセージ 0x052C を送ると、アイコン層
-   （SHELLDLL_DefView）の後ろに WorkerW ウィンドウが作られる。
-2. 自分の描画ウィンドウを SetParent でその WorkerW の子にすると、
-   アイコンの後ろ・静止画の壁紙の手前に描ける。
-3. そのウィンドウの中で動画を再生する。mpv があれば --wid で
-   埋め込み、無ければ ffmpeg で取り出したフレームを順に描く
-   （video.py の取り出しと重ね描きを使う落とし先）。
-4. Windows 11 の raised desktop（SHELLDLL_DefView が layered な
-   子になる形）では 0x052C の wParam=0xD, lParam=0x1 が必要で、
-   描画ウィンドウに WS_EX_LAYERED が要る場合がある。
-5. Explorer が再起動すると WorkerW は消えるので、常駐中は見張って
-   付け直す。
+- raised（Windows 11 24H2 以降）: Progman（デスクトップの窓）が
+  WS_EX_NOREDIRECTIONBITMAP を持つ。自分の窓は Progman の子にし、
+  アイコンの層（SHELLDLL_DefView）のすぐ下に置く。Progman 自身は絵を
+  持たないため、子の窓は WS_EX_LAYERED（不透明度 255）でないと映らない。
+- classic（それより前）: Progman に未公開メッセージ 0x052C を送ると、
+  アイコンの後ろに WorkerW という窓ができる。自分の窓はその子にする。
 
-注意: このモジュールの Windows 経路は実機での動作が未検証。
-開発環境（Linux）では実行できないため、探索手順の分岐や再生計画
-などの純粋な部分を分けて試験し、Win32 の呼び出しは薄く保つ。
+Explorer が再起動するとどちらの親も消え、自分の窓も一緒に消える。
+動いている間は 1 秒ごとに見張り、消えていたら作り直して付け直す。
+
+泡・ゼリーについて: 画像も動画も作らず、毎コマ Direct2D で窓へ直接
+描く。1 コマの中身は animated_effects、動きは effect_sim、見た目は
+effect_look が持ち、ここは窓とデスクトップとの関係だけを持つ。
+窓を作る・描く・片付けるは全て start() を呼んだスレッドで行い、
+stop() と update_groups() だけは、ほかのスレッドから呼んでもよい。
+
+動画について: mpv があれば --wid で埋め込み、無ければ ffmpeg で
+取り出したフレームを順に描く（video.py の取り出しと重ね描きを使う
+落とし先）。
+
+注意: 本物の Windows での動作は未確認。Win32 の呼び出しは薄く保ち、
+場所の見分け方や再生計画などの純粋な部分を分けて試験する。
 Windows 以外・失敗時は例外にせず LiveResult(ok=False) で理由を返す。
 
 マルチモニタについて: モニタは Monitor の列として列挙し
 （enumerate_monitors、Windows では EnumDisplayMonitors）、描画
 ウィンドウと重ね表示の窓は全モニタを覆う仮想画面全体に広げる。
-モニタが 1 台のときは仮想画面 = 主画面で、従来と同じ配置になる。
 列挙できない場合は GetSystemMetrics の主画面に倒れる。
 
-エリアの描画について: フレーム方式の落とし先では
+動画の上のエリアについて: フレーム方式の落とし先では
 video.composite_frames で動画フレームの上にエリアを重ねる。
-mpv 方式では、動画の窓とは別の layered な窓を同じ WorkerW の子
-として動画の窓より手前に置き、video.render_overlay が作る
-エリアだけの透明画像を UpdateLayeredWindow で表示する。
-区切りは render_overlay の規則で決まるため、静止画の壁紙や
-フレーム方式と一致する。重ね表示の窓にはクリックを素通りさせる
-拡張スタイル（WS_EX_TRANSPARENT 等）を付け、どちらの窓も
-アイコン層の後ろにあるため、アイコンの操作は妨げない。
+mpv 方式では、動画の窓とは別の layered な窓を同じ親の子として
+動画の窓より手前に置き、video.render_overlay が作るエリアだけの
+透明画像を UpdateLayeredWindow で表示する。区切りは render_overlay
+の規則で決まるため、静止画の壁紙と一致する。重ね表示の窓には
+クリックを素通りさせる拡張スタイル（WS_EX_TRANSPARENT 等）を付け、
+どちらの窓もアイコン層の後ろにあるため、アイコンの操作は妨げない。
 
-ウィジェットについて: 静止画側と同じ widget_layer（cli が
-widgets 節から作る描画関数）を渡すと、ライブ壁紙にもウィジェット
-が描かれる。ウィジェットだけを透明な層に描き（refresh_widgets）、
-フレーム方式では描画のたびに現在のフレームへ合成し、mpv 方式では
-エリアの重ね表示の画像へ合成する。タイマー（_TIMER_WIDGETS）が
-ウィジェットの最小の更新間隔で鳴り、そのたびに層を作り直すため、
+動画の上のウィジェットについて: 静止画側と同じ widget_layer（cli が
+widgets 節から作る描画関数）で、ウィジェットだけを透明な層に描き
+（refresh_widgets）、フレームか重ね表示の画像へ合成する。タイマー
+（_TIMER_WIDGETS）が最小の更新間隔で鳴るたびに層を作り直すため、
 時計やカレンダーは手動の操作なしに新しい時刻・日付へ追従する。
 """
 
 from __future__ import annotations
 
+import functools
+import logging
 import shutil
 import subprocess
 import sys
@@ -58,7 +63,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import dpi as _dpi
 from . import video as _video
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "LiveResult",
@@ -69,10 +77,10 @@ __all__ = [
     "monitor_placements",
     "enumerate_monitors",
     "start_live_wallpaper",
-    "find_workerw",
-    "message_variants",
+    "DesktopPlace",
+    "find_desktop",
     "find_candidates",
-    "choose_workerw",
+    "choose_place",
     "choose_backend",
     "frame_index_at",
     "needs_area_overlay",
@@ -88,6 +96,9 @@ __all__ = [
 #: Progman に WorkerW を作らせる未公開メッセージ
 WM_SPAWN_WORKERW = 0x052C
 
+#: そのメッセージに付ける値 (wParam, lParam)。新旧どちらの並びでも通じる
+SPAWN_WORKERW_ARGS = (0xD, 0x1)
+
 #: 描画ウィンドウのクラス名
 WINDOW_CLASS_NAME = "AreaMarkerLiveWallpaper"
 
@@ -99,18 +110,40 @@ _WS_CHILD = 0x40000000
 _WS_VISIBLE = 0x10000000
 _WS_POPUP = 0x80000000
 _WS_EX_LAYERED = 0x00080000
+_WS_EX_NOREDIRECTIONBITMAP = 0x00200000
 _WS_EX_TRANSPARENT = 0x00000020
 _WS_EX_NOACTIVATE = 0x08000000
 _WM_DESTROY = 0x0002
 _WM_PAINT = 0x000F
 _WM_TIMER = 0x0113
 _WM_ERASEBKGND = 0x0014
+_WM_DISPLAYCHANGE = 0x007E
 _TIMER_FRAME = 1
 _TIMER_WATCH = 2
 _TIMER_WIDGETS = 3
 _WATCH_INTERVAL_MS = 1000
 _SMTO_NORMAL = 0x0000
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
 _SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
+_GWL_STYLE = -16
+_GWL_EXSTYLE = -20
+_GW_HWNDPREV = 3
+_LWA_ALPHA = 0x00000002
+_RDW_ALL = 0x0001 | 0x0004 | 0x0080   # INVALIDATE | ERASE | ALLCHILDREN
+_QS_ALLINPUT = 0x04FF
+_MWMO_INPUTAVAILABLE = 0x0004
+
+# 泡・ゼリーの見張りと、描けなくなったときの待ち方（秒）
+_CHECK_INTERVAL = 1.0
+_RETRY_INTERVAL = 0.25
+_IDLE_WAIT = 0.2
+# 窓はあるのに描けない状態がこれだけ続いたら、直らない失敗とみなす。
+# 画面の切り替えや GPU の復帰の間は、短い失敗が普通に起きるため待つ。
+_TROUBLE_LIMIT = 5.0
+# 描いても誰にも見えない状態: 画面のロック中と、全画面の Direct3D
+_HIDDEN_STATES = (1, 3)
 
 
 @dataclass
@@ -291,16 +324,17 @@ def _enumerate_monitors_windows(user32=None) -> list:
 # progman_children は Progman の子の列挙順。
 # ---------------------------------------------------------------------------
 
-def message_variants():
-    """0x052C に試す (形式名, wParam, lParam) の並びを返す。
+@dataclass(frozen=True)
+class DesktopPlace:
+    """動く壁紙の窓を置く場所。
 
-    先頭が従来形 (0, 0)、次が Windows 11 の raised desktop 形
-    (0xD, 0x1)。探索はこの順に試す。
+    form は "raised" か "classic"。parent は親にする窓。below は、この窓の
+    すぐ下に置く相手（raised のアイコンの層。classic では None）。
     """
-    return (
-        ("classic", 0, 0),
-        ("raised", 0xD, 0x1),
-    )
+
+    form: str
+    parent: int
+    below: int | None = None
 
 
 def find_candidates(top_windows, progman_children):
@@ -338,19 +372,22 @@ def find_candidates(top_windows, progman_children):
     return {"classic": classic, "raised": raised}
 
 
-def choose_workerw(candidates, prefer):
-    """候補と優先する形式から (形式名, hwnd) を決める（純粋関数）。
+def choose_place(progman, ex_style, top_windows, progman_children):
+    """窓の事実から DesktopPlace を決める（純粋関数）。無ければ None。
 
-    prefer の形式を先に取り、無ければもう一方に落とす。
-    どちらも無ければ (None, None)。
+    並びは Windows の版の番号ではなく、Progman の拡張スタイル
+    ex_style で見分ける。raised のときは、最上位の WorkerW を探さない
+    （壁紙と関係のない窓を掴むため）。
     """
-    order = ("raised", "classic") if prefer == "raised" \
-        else ("classic", "raised")
-    for form in order:
-        hwnd = candidates.get(form)
-        if hwnd:
-            return (form, hwnd)
-    return (None, None)
+    if ex_style & _WS_EX_NOREDIRECTIONBITMAP:
+        for hwnd, class_name, _has in progman_children or ():
+            if class_name == "SHELLDLL_DefView":
+                return DesktopPlace("raised", progman, hwnd)
+        return None
+    candidates = find_candidates(top_windows, progman_children)
+    # アイコンの層が Progman に残っているなら、その隣の WorkerW が確か。
+    parent = candidates["raised"] or candidates["classic"]
+    return DesktopPlace("classic", parent) if parent else None
 
 
 def choose_backend(mpv_path, ffmpeg_ok):
@@ -489,12 +526,17 @@ def layered_bitmap_bytes(image):
 # Windows 経路（ctypes）。実機未検証。
 # ---------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=1)
 def _user32():
-    """ctypes.windll.user32 に、このモジュールが使う関数の型を付けて返す。"""
+    """user32 に、このモジュールが使う関数の型を付けて返す。
+
+    共用の ctypes.windll ではなく自分用に読み込む。use_last_error を
+    付けないと、ctypes.get_last_error() が失敗の番号を返さないため。
+    """
     import ctypes
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.FindWindowW.restype = wintypes.HWND
     user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
     user32.FindWindowExW.restype = wintypes.HWND
@@ -562,7 +604,63 @@ def _user32():
     ]
     user32.TranslateMessage.argtypes = [ctypes.c_void_p]
     user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
+    user32.SetLayeredWindowAttributes.argtypes = [
+        wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD,
+    ]
+    user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetClientRect.argtypes = [
+        wintypes.HWND, ctypes.POINTER(wintypes.RECT),
+    ]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.MapWindowPoints.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.POINTER(wintypes.POINT),
+        wintypes.UINT,
+    ]
+    user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    user32.RedrawWindow.argtypes = [
+        wintypes.HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT,
+    ]
+    user32.MsgWaitForMultipleObjectsEx.argtypes = [
+        wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    user32.MsgWaitForMultipleObjectsEx.restype = wintypes.DWORD
     return user32
+
+
+@functools.lru_cache(maxsize=None)
+def _library(name):
+    """毎コマ呼ぶ関数のために、読み込んだ DLL を使い回す。"""
+    import ctypes
+
+    return ctypes.WinDLL(name)
+
+
+def _dwm_flush() -> bool:
+    """画面の次の更新まで待つ。待てなければ False。"""
+    try:
+        return _library("dwmapi").DwmFlush() == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def _screen_is_hidden() -> bool:
+    """画面のロック中か、全画面の Direct3D のアプリが動いているか。
+
+    全画面の普通の窓（2）は、別のモニターに壁紙が見えていることが
+    あるので含めない。
+    """
+    import ctypes
+
+    state = ctypes.c_int(0)
+    try:
+        result = _library("shell32").SHQueryUserNotificationState(
+            ctypes.byref(state))
+    except (OSError, AttributeError):
+        return False
+    return result == 0 and state.value in _HIDDEN_STATES
 
 
 def _class_name(user32, hwnd):
@@ -620,33 +718,45 @@ def _gather_facts(user32):
     return progman, top_windows, children
 
 
-def find_workerw():
-    """WorkerW を探して (形式名, hwnd) を返す（Windows 専用）。
+def find_desktop():
+    """窓を置く場所を探して DesktopPlace を返す（Windows 専用）。
 
-    見つからなければ (None, None)。message_variants() の順に
-    0x052C を送ってから事実を集め直し、直前に送った形式を優先して
-    choose_workerw で決める。Windows 以外では (None, None)。
+    デスクトップがまだ無い（Explorer の再起動中など）ときと、Windows
+    以外では None。
     """
     if not _is_windows():
-        return (None, None)
+        return None
     import ctypes
 
     user32 = _user32()
     progman = user32.FindWindowW("Progman", None)
     if not progman:
-        return (None, None)
-    for form, wparam, lparam in message_variants():
-        result = ctypes.c_size_t(0)
-        user32.SendMessageTimeoutW(
-            progman, WM_SPAWN_WORKERW, wparam, lparam,
-            _SMTO_NORMAL, 1000, ctypes.byref(result),
-        )
-        _progman, top_windows, children = _gather_facts(user32)
-        candidates = find_candidates(top_windows, children)
-        chosen_form, hwnd = choose_workerw(candidates, prefer=form)
-        if hwnd:
-            return (chosen_form, hwnd)
-    return (None, None)
+        return None
+    result = ctypes.c_size_t(0)
+    user32.SendMessageTimeoutW(
+        progman, WM_SPAWN_WORKERW, *SPAWN_WORKERW_ARGS,
+        _SMTO_NORMAL, 1000, ctypes.byref(result),
+    )
+    progman, top_windows, children = _gather_facts(user32)
+    if not progman:
+        return None
+    ex_style = user32.GetWindowLongW(progman, _GWL_EXSTYLE)
+    return choose_place(progman, ex_style, top_windows, children)
+
+
+def _dispatch_messages(user32, limit=None) -> int:
+    """このスレッドに届いているメッセージを処理し、その数を返す。"""
+    import ctypes
+    from ctypes import wintypes
+
+    message = wintypes.MSG()
+    count = 0
+    while (limit is None or count < limit) and user32.PeekMessageW(
+            ctypes.byref(message), None, 0, 0, 0x0001):  # PM_REMOVE
+        user32.TranslateMessage(ctypes.byref(message))
+        user32.DispatchMessageW(ctypes.byref(message))
+        count += 1
+    return count
 
 
 # Keep callbacks alive even if Windows refuses to unregister a live class.
@@ -676,10 +786,17 @@ def _unregister_owned_class(user32, registration):
 class LiveWallpaper:
     """動く壁紙の常駐セッション。
 
-    start() で WorkerW を探して描画ウィンドウを付け、動画の再生を
-    始める。run() はメッセージループを回し続け、WorkerW が消えたら
+    start() で描画ウィンドウをデスクトップに付け、再生を始める。
+    run() はメッセージループを回し続け、付けた先が消えたら
     （Explorer の再起動）付け直す。stop() で終わる。
     Windows 以外では start() が LiveResult(ok=False) を返す。
+
+    video_path が None なら、config の animated_effect（"bubble" か
+    "jelly"）を描く。次の 3 つは外から読んでよい。
+
+    - form: 窓を置いた場所の形式（"raised" か "classic"）
+    - frame_count: 泡・ゼリーを描いたコマの数
+    - failure: 泡・ゼリーが途中で自分から止まった理由。無ければ None
     """
 
     def __init__(self, video_path, groups=None, config=None,
@@ -692,14 +809,16 @@ class LiveWallpaper:
         self._monitor_lister = monitor_lister
         self.video_path = Path(video_path) if video_path is not None else None
         self._effect_mode = (config or {}).get("animated_effect", "off")
-        self._effect = None
-        self._effect_base = None
-        self._effect_overlay = None
-        self._effect_bitmap = None
-        self._effect_error = None
-        self._effect_display_size = None
-        self._effect_frame = -1
-        self._effect_user32 = None
+        self.failure = None
+        self.frame_count = 0
+        self._scene = None           # animated_effects.EffectScene
+        self._surface = None         # d2d.Surface。描けない間は None
+        self._painters = {}          # 層の名前 -> LayerPainter
+        self._owner_thread = None    # 窓を作ったスレッド
+        self._check_at = 0.0         # 次にデスクトップを確かめる時刻
+        self._trouble_since = None   # 描けなくなった時刻
+        self._resting = False        # 見えないので描画を休んでいる
+        self._repaint = False        # 休んでいる間に描き直しを頼まれた
         self.groups = groups
         self.config = config
         # widget_layer は静止画側と同じ (image, area_rects) へ描く
@@ -720,7 +839,8 @@ class LiveWallpaper:
             self.fps = _video.DEFAULT_VIDEO_FPS
         self.work_dir = Path(work_dir) if work_dir else None
         self.backend = None
-        self.workerw = None
+        self.workerw = None        # 親にした窓（raised では Progman）
+        self._below = None         # この窓のすぐ下に置く（raised だけ）
         self.form = None
         self.hwnd = None
         self.overlay_hwnd = None   # エリア重ね表示の窓（mpv 方式のみ）
@@ -790,8 +910,6 @@ class LiveWallpaper:
         """
         if self.backend == "frames" and self._frames:
             return self._frames[0].size
-        if self.backend == "effect" and self._effect is not None:
-            return self._effect.size
         _x, _y, width, height = self.cover_rect()
         return (width, height)
 
@@ -912,12 +1030,12 @@ class LiveWallpaper:
             return LiveResult(False, reason)
         self.backend = backend
 
-        form, workerw = find_workerw()
-        if not workerw:
+        place = find_desktop()
+        if place is None:
             return LiveResult(
                 False, "WorkerW が見つかりませんでした（探索に失敗）"
             )
-        self.form, self.workerw = form, workerw
+        self._use_place(place)
 
         if backend == "frames":
             prepared = self._prepare_frames()
@@ -939,7 +1057,7 @@ class LiveWallpaper:
             # （mpv 方式では _start_overlay の中で用意される）。
             self.refresh_widgets()
         self._started_at = time.monotonic()
-        message = f"動く壁紙を開始しました（形式: {form}、再生: {backend}）"
+        message = f"動く壁紙を開始しました（形式: {self.form}、再生: {backend}）"
         if backend == "mpv":
             if self.overlay_hwnd:
                 message += "。エリアの重ね表示つき"
@@ -947,73 +1065,321 @@ class LiveWallpaper:
                 message += "。エリアの重ね表示なし"
         return LiveResult(True, message)
 
+    def update_groups(self, groups) -> None:
+        """エリアの一覧を差し替える。どのスレッドから呼んでもよい。
+
+        泡・ゼリーでは、エリアとウィジェットの層だけを裏で作り直し、
+        でき次第差し替える。動きは止まらず、最初にも戻らない。
+        動画では、次に重ね表示を作り直すときから使われる。
+        """
+        self.groups = groups
+        for painter in list(self._painters.values()):
+            painter.request()
+
+    def _use_place(self, place) -> None:
+        self.form, self.workerw = place.form, place.parent
+        self._below = place.below
+
+    # -- 泡・ゼリー ------------------------------------------------------
+
     def _start_effect(self) -> LiveResult:
-        """Start an explicitly requested, video-free effect."""
+        """泡・ゼリーを始める。最初の 1 コマが描けてから成功を返す。"""
         if self._effect_mode not in ("bubble", "jelly"):
             return LiveResult(False, "アニメーションの種類を指定してください")
         self.backend = "effect"
-        self._effect_user32 = _user32()
-        self.form, self.workerw = find_workerw()
-        if not self.workerw:
-            return LiveResult(False, "WorkerW が見つかりませんでした（探索に失敗）")
+        self._owner_thread = threading.get_ident()
         try:
-            self._prepare_effect()
-            result = self._create_window()
-            if result.ok:
-                result = self._attach()
-            if result.ok and self._effect_user32.GetParent(self.hwnd) != self.workerw:
-                result = LiveResult(False, "アニメーション壁紙をデスクトップに接続できません")
-            if result.ok and not self._enable_effect_window():
-                result = LiveResult(False, "アニメーション壁紙の描画を初期化できません")
-            if not result.ok:
-                self.stop()
-                return result
-            self._started_at = time.monotonic()
-            return LiveResult(True, "アニメーション壁紙を開始しました")
-        except (OSError, ValueError, ImportError) as exc:
+            with _dpi.physical_pixels():
+                self._open_effect()
+        except Exception as exc:
+            logger.exception("アニメーション壁紙を開始できません")
             self.stop()
             return LiveResult(False, f"アニメーション壁紙を開始できません: {exc}")
+        return LiveResult(
+            True, f"アニメーション壁紙を開始しました（形式: {self.form}）")
 
-    def _prepare_effect(self) -> None:
-        from PIL import Image, ImageOps
-        from .animated_effects import AnimatedEffect
+    def _open_effect(self) -> None:
+        from .animated_effects import EffectScene
 
-        _, _, width, height = self.cover_rect()
-        if width <= 0 or height <= 0:
-            raise ValueError("有効なモニター領域がありません")
-        scale = min(1.0, 960 / max(width, height))
-        size = (max(1, round(width * scale)), max(1, round(height * scale)))
-        self._effect = AnimatedEffect(self._effect_mode, size)
-        self._effect_display_size = (width, height)
-        self._effect_base = Image.new("RGBA", size, (17, 24, 39, 255))
-        background = (self.config or {}).get("background_image")
-        if background:
-            with Image.open(background) as source:
-                fitted = ImageOps.fit(source.convert("RGBA"), size, Image.Resampling.LANCZOS)
-                self._effect_base.alpha_composite(fitted)
-        self._effect_overlay = build_overlay_image(self.groups, *size, self.config)
-        self._widget_image = None
-        self.refresh_widgets()
-        self._effect_frame = -1
-        self._effect_bitmap = None
+        place = find_desktop()
+        if place is None:
+            raise OSError("デスクトップの窓が見つかりません")
+        self._scene = EffectScene(
+            self._effect_mode, self._screen_layout(), self.config)
+        # 窓を出してから待たせないよう、画像は先に作る。
+        self._start_painters()
+        self._open_window(place)
+        # 面は、できた直後に作り直しを求めることがある。
+        for _ in range(3):
+            if self._draw_frame(0):
+                return
+        raise OSError("最初の 1 コマを描けませんでした")
 
-    def _enable_effect_window(self) -> bool:
+    def _screen_layout(self):
+        """今のモニターの並び。大きさが分からなければ ValueError。"""
+        from .animated_effects import ScreenLayout
+
+        return ScreenLayout.from_monitors(
+            self.monitors() or [self.cover_rect()])
+
+    def _start_painters(self) -> None:
+        """エリアとウィジェットを別スレッドで描き始め、最初の分を待つ。"""
+        from .animated_effects import LayerPainter, area_tiles, widget_tiles
+
+        # 層は、どの並びに合わせて作ったかと組にして渡す（_take_layers）。
+        def paint_areas():
+            layout = self._scene.layout
+            return layout, area_tiles(self.groups, layout, self.config)
+
+        def draw_widgets(image, rects):
+            self._call_widget_layer(image, rects, None)
+
+        def paint_widgets():
+            layout = self._scene.layout
+            return layout, widget_tiles(
+                draw_widgets, self.groups, layout, self.config)
+
+        areas = LayerPainter(paint_areas, name="エリア")
+        self._painters = {"areas": areas}
+        interval = self.widget_refresh_interval()
+        if interval is not None:
+            self._painters["widgets"] = LayerPainter(
+                paint_widgets, max(0.1, interval), name="ウィジェット")
+        for painter in self._painters.values():
+            painter.start()
+        if not areas.wait_first(10):
+            raise OSError("エリアの用意が終わりません")
+        if areas.error is not None:
+            raise areas.error
+        # ウィジェットは利用者の作った物もあり、遅くても待ち続けない。
+        if interval is not None:
+            self._painters["widgets"].wait_first(1)
+
+    def _take_layers(self) -> None:
+        """でき上がった層を受け取る。古い並びに合わせた物は捨てる。"""
+        for name, painter in self._painters.items():
+            made = painter.take()
+            if made is not None and made[0] == self._scene.layout:
+                self._scene.set_tiles(name, made[1])
+
+    def _open_window(self, place) -> None:
+        """場所に合わせた窓を新しく作って付け、描く面を用意する。"""
+        self._use_place(place)
+        self._destroy_window()
+        for step in (self._create_window, self._attach):
+            result = step()
+            if not result.ok:
+                raise OSError(result.message)
+        if _user32().GetParent(self.hwnd) != self.workerw:
+            raise OSError("アニメーション壁紙をデスクトップに接続できません")
+        self._open_surface()
+
+    def _open_surface(self) -> None:
+        from .d2d import Surface
+
+        layout = self._scene.layout
+        self._surface = Surface(self.hwnd, layout.width, layout.height)
+
+    def _drop_surface(self) -> None:
+        surface, self._surface = self._surface, None
+        if surface is not None:
+            surface.close()
+
+    def _destroy_window(self) -> None:
+        self._drop_surface()
+        hwnd, self.hwnd = self.hwnd, None
+        if hwnd and _user32().IsWindow(hwnd):
+            _user32().DestroyWindow(hwnd)
+
+    def _window_is_placed(self) -> bool:
+        """窓と親が両方生きていて、つながっているか。"""
+        user32 = _user32()
+        return bool(
+            self.hwnd and user32.IsWindow(self.hwnd)
+            and self.workerw and user32.IsWindow(self.workerw)
+            and user32.GetParent(self.hwnd) == self.workerw)
+
+    def _draw_frame(self, seconds) -> bool:
+        """動きを seconds 秒進めて 1 コマ描く。False なら描き直しが要る。"""
+        self._take_layers()
+        self._scene.advance(seconds)
+        self._surface.begin()
+        self._scene.draw(self._surface)
+        if not self._surface.end():
+            return False
+        self.frame_count += 1
+        self._repaint = False
+        return True
+
+    def _try_frame(self, seconds, now) -> bool:
+        """1 コマ描く。描けなければ、直し方を決めて False を返す。
+
+        親ごと消えたのなら付け直しに任せる。デスクトップがあるのに
+        描けない状態が _TROUBLE_LIMIT 秒続いたら、failure に理由を
+        入れて終わる。
+        """
+        reason = "描画の面が定まりません"
+        try:
+            if self._draw_frame(seconds):
+                self._trouble_since = None
+                return True
+        except OSError as exc:
+            reason = str(exc)
+            self._drop_surface()
+        self._note_trouble(reason, now)
+        return False
+
+    def _note_trouble(self, reason, now) -> None:
+        self._check_at = min(self._check_at, now + _RETRY_INTERVAL)
+        if not _user32().IsWindow(self.workerw):
+            self._trouble_since = None
+            return
+        if self._trouble_since is None:
+            self._trouble_since = now
+        elif now - self._trouble_since >= _TROUBLE_LIMIT:
+            self._fail(f"アニメーションを描画できません: {reason}")
+
+    def _fail(self, reason) -> None:
+        logger.error("アニメーション壁紙を止めます: %s", reason)
+        self.failure = reason
+        self._stop_event.set()
+
+    def _check_desktop(self, now) -> None:
+        """窓がデスクトップの正しい場所にあるか確かめ、違えば直す。"""
+        self._resting = _screen_is_hidden()
+        if self._resting:
+            self._trouble_since = None
+        try:
+            if not self._window_is_placed():
+                self._drop_surface()
+                place = find_desktop()
+                if place is None:
+                    return          # Explorer が戻るまで待つ
+                self._refresh_layout()
+                self._open_window(place)
+            else:
+                self._keep_order()
+                if self._refresh_layout():
+                    self._drop_surface()
+                self._fit_window()
+                if self._surface is None:
+                    self._open_surface()
+        except OSError as exc:
+            self._drop_surface()
+            self._note_trouble(str(exc), now)
+
+    def _refresh_layout(self) -> bool:
+        """モニターの並びが変わっていたら合わせる。変わったかを返す。"""
+        try:
+            layout = self._screen_layout()
+        except ValueError:
+            return False            # 画面の切り替えの途中。次の回に任せる
+        if layout == self._scene.layout:
+            return False
+        self._scene.relayout(layout)
+        for painter in self._painters.values():
+            painter.request()
+        return True
+
+    def _keep_order(self) -> None:
+        """raised で、アイコンの層のすぐ下にいるようにする。"""
         if self.form != "raised":
-            return True
-        from ctypes import wintypes
+            return
+        user32 = _user32()
+        if not user32.IsWindow(self._below):
+            self._below = user32.FindWindowExW(
+                self.workerw, None, "SHELLDLL_DefView", None)
+        if self._below and \
+                user32.GetWindow(self.hwnd, _GW_HWNDPREV) != self._below:
+            user32.SetWindowPos(
+                self.hwnd, self._below, 0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
-        fn = _user32().SetLayeredWindowAttributes
-        fn.argtypes = [wintypes.HWND, wintypes.COLORREF, wintypes.BYTE, wintypes.DWORD]
-        fn.restype = wintypes.BOOL
-        return bool(fn(self.hwnd, 0, 255, 2))  # LWA_ALPHA, opaque GDI surface
+    def _fit_window(self) -> None:
+        """窓の大きさを、モニターの並びに合わせる。"""
+        from ctypes import byref, wintypes
 
-    def _effect_timer(self, user32) -> None:
-        if not user32.SetTimer(self.hwnd, _TIMER_FRAME, 34, None):
-            raise OSError("アニメーション用タイマーを開始できません")
+        user32 = _user32()
+        rect = wintypes.RECT()
+        user32.GetClientRect(self.hwnd, byref(rect))
+        layout = self._scene.layout
+        if (rect.right, rect.bottom) != (layout.width, layout.height):
+            user32.SetWindowPos(
+                self.hwnd, self._below, *self._child_origin(),
+                layout.width, layout.height, _SWP_NOACTIVATE)
+
+    def _child_origin(self) -> tuple:
+        """仮想画面の左上が、親の窓の中でどこに当たるか。"""
+        from ctypes import byref, wintypes
+
+        x, y, _width, _height = self.cover_rect()
+        point = wintypes.POINT(x, y)
+        _user32().MapWindowPoints(None, self.workerw, byref(point), 1)
+        return point.x, point.y
+
+    def _run_effect(self) -> None:
+        """stop() されるか描けなくなるまで描き続け、最後に片付ける。"""
+        if threading.get_ident() != self._owner_thread:
+            raise RuntimeError("start() と同じスレッドで呼んでください")
+        try:
+            with _dpi.physical_pixels():
+                self._effect_loop()
+        except Exception as exc:
+            logger.exception("アニメーション壁紙が止まりました")
+            self._fail(f"アニメーションを続けられません: {exc}")
+        finally:
+            self.stop()
+
+    def _effect_loop(self) -> None:
+        from .animated_effects import FramePacer
+
+        user32 = _user32()
+        clock = time.perf_counter
+        pacer = FramePacer(_dwm_flush, clock)
+        self._check_at = last = clock()
+        while not self._stop_event.is_set():
+            # 親が Explorer の窓なので、メッセージを溜めるとデスクトップの
+            # 操作まで待たせる。毎コマ空にする。
+            _dispatch_messages(user32)
+            now = clock()
+            if now >= self._check_at:
+                self._check_at = now + _CHECK_INTERVAL
+                self._check_desktop(now)
+            if self._surface is None or (self._resting and not self._repaint):
+                user32.MsgWaitForMultipleObjectsEx(
+                    0, None, int(_IDLE_WAIT * 1000),
+                    _QS_ALLINPUT, _MWMO_INPUTAVAILABLE)
+                last = clock()      # 休んだ時間は、動きを進めない
+                continue
+            self._try_frame(now - last, now)
+            last = now
+            pacer.wait()
+
+    def _close_effect(self) -> None:
+        """窓・描く面・別スレッドを片付ける。何度呼んでもよい。"""
+        for painter in self._painters.values():
+            painter.stop()
+        self._painters = {}
+        had_window = bool(self.hwnd)
+        self._destroy_window()
+        user32 = _user32()
+        self._window_class_registration = _unregister_owned_class(
+            user32, self._window_class_registration)
+        if had_window and user32.IsWindow(self.workerw):
+            # 最後の 1 コマが残らないよう、親に壁紙を描き直させる。
+            user32.RedrawWindow(self.workerw, None, None, _RDW_ALL)
 
     def stop(self) -> None:
-        """再生を止め、描画ウィンドウを片付ける。"""
+        """再生を止め、描画ウィンドウを片付ける。
+
+        窓は作ったスレッドしか壊せない。泡・ゼリーをほかのスレッドから
+        止めたときは合図だけを送り、片付けは描画のループが行う。
+        """
         self._stop_event.set()
+        if self.backend == "effect":
+            if threading.get_ident() == self._owner_thread:
+                self._close_effect()
+            return
         self._stop_mpv()
         if self.overlay_hwnd and _is_windows():
             import ctypes
@@ -1055,15 +1421,15 @@ class LiveWallpaper:
         if not result.ok:
             return result
         try:
-            self._message_loop()
+            self.pump_messages()
         except KeyboardInterrupt:
             pass
         except OSError as exc:
             return LiveResult(False, str(exc))
         finally:
             self.stop()
-        if self._effect_error is not None:
-            return LiveResult(False, self._effect_error)
+        if self.failure is not None:
+            return LiveResult(False, self.failure)
         return LiveResult(True, "動く壁紙を終了しました")
 
     def pump_messages(self) -> None:
@@ -1073,8 +1439,13 @@ class LiveWallpaper:
         開始（start_live_wallpaper）と常駐を別々に扱う経路が、
         別スレッドでこれを回すことで、フレーム描画とウィジェット
         更新のタイマーの合図をセッションへ届ける。stop() で終わる。
+        泡・ゼリーでは start() と同じスレッドで呼ぶ。自分から止まった
+        ときは、戻ったあとの failure に理由が入っている。
         """
-        self._message_loop()
+        if self.backend == "effect":
+            self._run_effect()
+        else:
+            self._message_loop()
 
     # -- フレーム方式の用意 --------------------------------------------
 
@@ -1164,24 +1535,33 @@ class LiveWallpaper:
         return LiveResult(True, "")
 
     def _attach(self) -> LiveResult:
-        """描画ウィンドウを WorkerW の子にして画面いっぱいに広げる。"""
+        """描画ウィンドウを親の子にして、画面いっぱいに広げる。
+
+        子の窓としての形は、SetParent より先に整える。あとから変えると、
+        Windows が親の側の扱い（座標や重なり）を直さないため。
+        """
         import ctypes
 
         user32 = _user32()
-        _GWL_STYLE = -16
-        user32.SetParent(self.hwnd, self.workerw)
         style = user32.GetWindowLongW(self.hwnd, _GWL_STYLE)
         user32.SetWindowLongW(
-            self.hwnd, _GWL_STYLE,
-            (style & ~_WS_POPUP) | _WS_CHILD | _WS_VISIBLE,
+            self.hwnd, _GWL_STYLE, (style & ~_WS_POPUP) | _WS_CHILD,
         )
-        # 子窓の座標は親（WorkerW）のクライアント原点基準で、その
-        # 原点は仮想画面の原点に当たる。全モニタを覆うよう、原点
-        # (0, 0) から仮想画面全体の大きさに広げる。モニタ 1 台では
-        # 従来どおり主画面いっぱいになる。
+        if self.form == "raised" and not user32.SetLayeredWindowAttributes(
+                self.hwnd, 0, 255, _LWA_ALPHA):
+            return LiveResult(
+                False,
+                f"描画ウィンドウを不透明にできません"
+                f"（エラー {ctypes.get_last_error()}）",
+            )
+        user32.SetParent(self.hwnd, self.workerw)
+        # 親のクライアント原点は仮想画面の原点に当たるので、(0, 0) から
+        # 仮想画面全体の大きさに広げる。
         _vx, _vy, width, height = self.cover_rect()
+        x, y = self._child_origin() if self.backend == "effect" else (0, 0)
         user32.SetWindowPos(
-            self.hwnd, None, 0, 0, width, height, _SWP_NOACTIVATE,
+            self.hwnd, self._below, x, y, width, height,
+            _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
         )
         if not user32.IsWindow(self.workerw):
             return LiveResult(False, "WorkerW が既に消えています")
@@ -1259,10 +1639,8 @@ class LiveWallpaper:
         return True
 
     def _attach_overlay(self) -> None:
-        """重ね表示の窓を WorkerW の子にし、動画の窓より手前に置く。"""
+        """重ね表示の窓を動画の窓と同じ親に付け、その手前に置く。"""
         user32 = _user32()
-        _GWL_STYLE = -16
-        _HWND_TOP = 0
         user32.SetParent(self.overlay_hwnd, self.workerw)
         style = user32.GetWindowLongW(self.overlay_hwnd, _GWL_STYLE)
         user32.SetWindowLongW(
@@ -1271,10 +1649,10 @@ class LiveWallpaper:
         )
         # 動画の窓と同じく、全モニタを覆う仮想画面全体に広げる。
         _vx, _vy, width, height = self.cover_rect()
-        # 同じ親の中での重なり順を一番手前にして、動画の窓より
-        # 上に描かれるようにする。
+        # 同じ親の中で一番手前（raised ではアイコンの層のすぐ下）に
+        # して、動画の窓より上に描かれるようにする。
         user32.SetWindowPos(
-            self.overlay_hwnd, _HWND_TOP, 0, 0, width, height,
+            self.overlay_hwnd, self._below, 0, 0, width, height,
             _SWP_NOACTIVATE,
         )
         self._update_overlay()
@@ -1411,30 +1789,11 @@ class LiveWallpaper:
         was_mpv = self.backend == "mpv" and self._mpv_process is not None
         mpv_path = shutil.which("mpv") if was_mpv else None
         self._stop_mpv()
-        form, workerw = find_workerw()
-        if not workerw:
+        place = find_desktop()
+        if place is None:
             self.workerw = None
             return
-        self.form, self.workerw = form, workerw
-        if self.backend == "effect":
-            try:
-                if not self.hwnd or not user32.IsWindow(self.hwnd):
-                    created = self._create_window()
-                    if not created.ok:
-                        raise OSError(created.message)
-                attached = self._attach()
-                if not attached.ok:
-                    raise OSError(attached.message)
-                if user32.GetParent(self.hwnd) != self.workerw:
-                    raise OSError("アニメーション壁紙をデスクトップに再接続できません")
-                self._prepare_effect()
-                if not self._enable_effect_window():
-                    raise OSError("アニメーション壁紙の描画を再初期化できません")
-                self._effect_timer(user32)
-            except (OSError, ValueError) as exc:
-                self._effect_error = str(exc)
-                self._stop_event.set()
-            return
+        self._use_place(place)
         if not self.hwnd or not user32.IsWindow(self.hwnd):
             self._create_window()
         self._attach()
@@ -1444,26 +1803,23 @@ class LiveWallpaper:
         self._started_at = time.monotonic()
 
     def _window_proc(self, hwnd, msg, wparam, lparam):
-        import ctypes
-
-        user32 = self._effect_user32 if self.backend == "effect" else _user32()
+        user32 = _user32()
         if msg == _WM_PAINT:
             if self.backend == "effect":
-                from ctypes import wintypes
-                user32.ValidateRect.argtypes = [wintypes.HWND, ctypes.c_void_p]
+                # 絵は描画のループが出す。ここでは頼まれた印だけを残す。
                 user32.ValidateRect(hwnd, None)
-                self._paint_effect(repaint=True)
+                self._repaint = True
             else:
                 self._paint()
             return 0
+        if msg in (_WM_DISPLAYCHANGE, _WM_DESTROY):
+            # 次の見張りを待たずに、大きさや付けた先を確かめ直す。
+            self._check_at = 0.0
         if msg == _WM_ERASEBKGND:
             return 1
         if msg == _WM_TIMER:
             if wparam == _TIMER_FRAME:
-                if self.backend == "effect":
-                    self._paint_effect()
-                else:
-                    self._paint()
+                self._paint()
             elif wparam == _TIMER_WATCH:
                 self._ensure_attached()
             elif wparam == _TIMER_WIDGETS:
@@ -1472,42 +1828,6 @@ class LiveWallpaper:
         if msg == _WM_DESTROY:
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
-
-    def _paint_effect(self, repaint=False) -> None:
-        try:
-            self._draw_effect(repaint)
-        except Exception as exc:
-            self._effect_error = f"アニメーションを描画できません: {exc}"
-            self._stop_event.set()
-
-    def _draw_effect(self, repaint=False) -> None:
-        if (self._effect is None or self._started_at is None
-                or self._stop_event.is_set() or not self.hwnd):
-            return
-        from PIL import Image, ImageWin
-
-        user32 = self._effect_user32
-        if not (self.workerw and user32.IsWindow(self.workerw)
-                and user32.IsWindow(self.hwnd)):
-            return
-        elapsed = max(0.0, time.monotonic() - self._started_at)
-        frame = int(elapsed * 30)
-        if frame != self._effect_frame:
-            image = Image.alpha_composite(self._effect_base, self._effect.render(elapsed))
-            if self._effect_overlay is not None:
-                image.alpha_composite(self._effect_overlay)
-            if self._widget_image is not None and self._widget_image.size == image.size:
-                image.alpha_composite(self._widget_image)
-            self._effect_bitmap = ImageWin.Dib(image.convert("RGB"))
-            self._effect_frame = frame
-        elif not repaint:
-            return
-        dc = user32.GetDC(self.hwnd)
-        if dc:
-            try:
-                self._effect_bitmap.draw(dc, (0, 0, *self._effect_display_size))
-            finally:
-                user32.ReleaseDC(self.hwnd, dc)
 
     def _paint(self) -> None:
         """フレーム方式のとき、今のフレームをウィンドウへ描く。
@@ -1541,14 +1861,8 @@ class LiveWallpaper:
             user32.ReleaseDC(self.hwnd, hdc)
 
     def _message_loop(self) -> None:
-        import ctypes
-        from ctypes import wintypes
-
         user32 = _user32()
-        if self.backend == "effect":
-            self._effect_timer(user32)
-        else:
-            user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
+        user32.SetTimer(self.hwnd, _TIMER_WATCH, _WATCH_INTERVAL_MS, None)
         if self.backend == "frames" and self._plan is not None:
             interval_ms = max(10, int(self._plan.interval * 1000))
             user32.SetTimer(self.hwnd, _TIMER_FRAME, interval_ms, None)
@@ -1557,31 +1871,8 @@ class LiveWallpaper:
             widget_ms = max(100, int(widget_interval * 1000))
             user32.SetTimer(self.hwnd, _TIMER_WIDGETS, widget_ms, None)
 
-        class MSG(ctypes.Structure):
-            _fields_ = [
-                ("hwnd", wintypes.HWND),
-                ("message", wintypes.UINT),
-                ("wParam", wintypes.WPARAM),
-                ("lParam", wintypes.LPARAM),
-                ("time", wintypes.DWORD),
-                ("pt", wintypes.POINT),
-            ]
-
-        msg = MSG()
-        check_at = 0.0
         while not self._stop_event.is_set():
-            if self.backend == "effect":
-                now = time.monotonic()
-                if now >= check_at:
-                    self._ensure_attached()
-                    check_at = now + _WATCH_INTERVAL_MS / 1000
-            has = user32.PeekMessageW(
-                ctypes.byref(msg), None, 0, 0, 0x0001  # PM_REMOVE
-            )
-            if has:
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
-            else:
+            if not _dispatch_messages(user32, limit=1):
                 time.sleep(0.01)
 
     # -- mpv ------------------------------------------------------------
