@@ -50,7 +50,25 @@ class SurfaceTest(unittest.TestCase):
             c = color.contents
             self.seen["clear"] = (c.r, c.g, c.b, c.a)
 
+        # 形の描き口。閉じる結果は sink_results で変えられる。
+        self.sink_results = []
+        self.sink = FakeCom(self.log, "sink", {
+            5: (None, [d2d.Point, c_uint32],
+                lambda start, kind: self.seen.update(begin=(start.x, start.y, kind))),
+            7: (None, [POINTER(d2d.Bezier), c_uint32],
+                lambda _segments, count: self.seen.update(beziers=count)),
+            8: (None, [c_uint32], lambda end: self.seen.update(end=end)),
+            9: (c_int32, [],
+                lambda: self.sink_results.pop(0) if self.sink_results else 0),
+        })
+        self.path = FakeCom(self.log, "path", {
+            17: (c_int32, [POINTER(c_void_p)], self.hand_out(self.sink)),
+        })
+        self.image = FakeCom(self.log, "image")
+
         self.target = FakeCom(self.log, "target", {
+            4: (c_int32, [d2d.SizeU, c_void_p, c_uint32, POINTER(d2d.BitmapProperties),
+                          POINTER(c_void_p)], self.hand_out(self.image)),
             30: (None, [c_void_p], None),
             45: (None, [POINTER(d2d.Rect), c_uint32], clip),
             46: (None, [], None),
@@ -71,6 +89,7 @@ class SurfaceTest(unittest.TestCase):
             return result
 
         self.factory = FakeCom(self.log, "factory", {
+            10: (c_int32, [POINTER(c_void_p)], self.hand_out(self.path)),
             14: (c_int32, [POINTER(d2d.RenderTargetProperties),
                            POINTER(d2d.HwndRenderTargetProperties), POINTER(c_void_p)],
                  create_target),
@@ -83,6 +102,14 @@ class SurfaceTest(unittest.TestCase):
                 return 0
         self.library = Library
         self.library.D2D1CreateFactory = _Function(self.library.D2D1CreateFactory)
+
+    @staticmethod
+    def hand_out(thing):
+        """作った物を、最後の引数の置き場所へ渡す関数。"""
+        def create(*args):
+            args[-1][0] = thing.address
+            return 0
+        return create
 
     def surface(self):
         return d2d.Surface(1234, 640, 360, _library=self.library)
@@ -112,6 +139,37 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual((surface.generation, self.released("target")), (2, 1))
         surface.begin()
         self.assertTrue(surface.end())
+
+    def test_shape_is_begun_closed_and_its_sink_let_go(self):
+        """毎コマ作る物なので、描き口も形も 1 つ残らず手放す。"""
+        surface = self.surface()
+        del self.log[:]
+        shape = surface.closed_curve([(1, 2), (5, 2), (5, 6), (1, 6)])
+        self.assertEqual(self.log, [
+            ("factory", 10), ("path", 17),
+            ("sink", 5), ("sink", 7), ("sink", 8), ("sink", 9), ("sink", 2)])
+        self.assertEqual(self.seen["begin"], (1, 2, 0))
+        self.assertEqual((self.seen["beziers"], self.seen["end"]), (4, 1))
+        surface.release_shape(shape)
+        self.assertEqual(self.released("path"), 1)
+
+    def test_shape_that_cannot_be_made_leaves_nothing(self):
+        surface = self.surface()
+        self.sink_results = [-1]
+        with self.assertRaises(d2d.D2DError):
+            surface.closed_curve([(1, 2), (5, 2), (5, 6)])
+        self.assertEqual((self.released("sink"), self.released("path")), (1, 1))
+
+    def test_each_image_is_let_go_exactly_once(self):
+        surface = self.surface()
+        old = surface.bitmap(bytes(16), 2, 2)
+        surface.discard(old)
+        self.assertEqual(self.released("image"), 1)
+        surface.discard(old)
+        self.assertEqual(self.released("image"), 1)
+        surface.bitmap(bytes(16), 2, 2)
+        surface.close()
+        self.assertEqual(self.released("image"), 2)
 
     def test_other_failures_carry_the_code(self):
         surface = self.surface()

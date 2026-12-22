@@ -1,9 +1,11 @@
 """泡・ゼリーを動かす側（トレイのスレッドと、窓の置き方・付け直し）の試験。"""
+import contextlib
 import ctypes
 import logging
 import threading
 import time as real_time
 import unittest
+from ctypes import wintypes
 from unittest.mock import Mock, patch
 
 from areamarker import animated_effects, cli, d2d, livewall
@@ -69,6 +71,8 @@ class FakeDesktop:
         self.alive = {PROGMAN, DEFVIEW, WORKER}
         self.parent = {}
         self.above = {}          # 窓 -> すぐ上の窓
+        self.origin = {}         # 親の窓 -> クライアント領域の左上（画面の座標）
+        self.place = {}          # 子の窓 -> 親の中での左上
         self.size = {}
         self.style = {}
         self.log = []
@@ -112,12 +116,30 @@ class FakeDesktop:
         self.above[hwnd] = after
         if not flags & livewall._SWP_NOSIZE:
             self.size[hwnd] = (width, height)
+        if not flags & livewall._SWP_NOMOVE:
+            self.place[hwnd] = (x, y)
 
     def GetWindow(self, hwnd, _which):
         return self.above.get(hwnd)
 
-    def GetClientRect(self, hwnd, rect):
-        rect._obj.right, rect._obj.bottom = self.size[hwnd]
+    def MapWindowPoints(self, source, target, point, _count):
+        assert source is None, "画面の座標からの変換だけを真似ている"
+        left, top = self.origin.get(target, (0, 0))
+        point._obj.x -= left
+        point._obj.y -= top
+        return 1
+
+    def rect_on_screen(self, hwnd):
+        """子の窓が画面のどこにあるか（左, 上, 右, 下）。親と一緒に動く。"""
+        left, top = self.origin.get(self.parent[hwnd], (0, 0))
+        x, y = self.place[hwnd]
+        width, height = self.size[hwnd]
+        return left + x, top + y, left + x + width, top + y + height
+
+    def GetWindowRect(self, hwnd, rect):
+        box = rect._obj
+        box.left, box.top, box.right, box.bottom = self.rect_on_screen(hwnd)
+        return 1
 
     def DestroyWindow(self, hwnd):
         self.log.append(("DestroyWindow", (hwnd,)))
@@ -272,6 +294,49 @@ class EffectSessionTest(unittest.TestCase):
         self.assertNotIn("SetLayeredWindowAttributes", self.desktop.names())
         self.assertEqual(self.desktop.parent[self.session.hwnd], WORKER)
 
+    def test_window_covers_a_screen_left_of_and_above_the_main_one(self):
+        # Progman の左上は仮想画面の左上に、WorkerW は主画面の左上にある場合。
+        for place, origin in ((RAISED, (-800, -120)), (CLASSIC, (0, 0))):
+            with self.subTest(form=place.form):
+                self.setUp()
+                self.place = place
+                self.desktop.origin[place.parent] = origin
+                self.screens = [(-800, -120, 800, 600), (0, 0, 640, 360)]
+                self.assertTrue(self.session.start().ok)
+                self.assertEqual(
+                    self.desktop.rect_on_screen(self.session.hwnd), (-800, -120, 640, 480))
+
+    def test_real_pixels_are_used_from_the_start_to_the_end(self):
+        """窓を置く間も描き続ける間も、拡大率に左右されない座標で扱う。"""
+        inside, seen = [], []
+
+        @contextlib.contextmanager
+        def physical_pixels():
+            inside.append(True)
+            try:
+                yield
+            finally:
+                inside.pop()
+
+        def find():
+            seen.append(("find", bool(inside)))
+            return self.place
+
+        def draw(*_args):
+            seen.append(("draw", bool(inside)))
+        with patch.object(livewall._dpi, "physical_pixels", physical_pixels), \
+                patch.object(livewall, "find_desktop", find), \
+                patch.object(animated_effects.EffectScene, "draw", draw):
+            self.assertTrue(self.session.start().ok)
+            self.assertEqual(seen, [("find", True), ("draw", True)])
+            del seen[:]
+            self.steps = [self.frames(3),
+                          lambda: self.session._stop_event.set() or True]
+            self.session.pump_messages()
+            self.assertGreaterEqual(len(seen), 3)
+            self.assertEqual(set(seen), {("draw", True)})
+        self.assertEqual(inside, [])
+
     def test_wallpaper_is_repainted_after_the_end(self):
         for place in (CLASSIC, RAISED):
             with self.subTest(form=place.form):
@@ -335,6 +400,103 @@ class EffectSessionTest(unittest.TestCase):
             self.assertEqual(sum(not s.closed for s in FakeSurface.made), 1)
         self.play(self.frames(3), self.do(change), self.after(1.5),
                   self.frames(3), self.do(check))
+
+    def test_window_returns_when_explorer_moves_the_parent_late(self):
+        """モニターの知らせのあとで親が動いても、窓は仮想画面を覆い直す。"""
+        for place in (RAISED, CLASSIC):
+            with self.subTest(form=place.form):
+                self.setUp()
+                self.place = place
+
+                def plug_in():
+                    self.screens = [(-400, 0, 400, 360), (0, 0, 640, 360)]
+
+                def move_parent():
+                    self.desktop.origin[place.parent] = (-400, 0)
+
+                def covers():
+                    self.assertEqual(
+                        self.desktop.rect_on_screen(self.session.hwnd), (-400, 0, 640, 360))
+                self.play(self.frames(3), self.do(plug_in), self.after(1.5), self.do(covers),
+                          self.do(move_parent), self.after(1.5), self.do(covers))
+
+    def test_window_in_the_right_place_is_left_alone(self):
+        moves = []
+
+        def note():
+            moves.append(self.desktop.names().count("SetWindowPos"))
+        self.play(self.frames(3), self.do(note), self.after(3.5), self.do(note))
+        self.assertEqual(moves[0], moves[1])
+
+    def test_windows_messages_bring_the_next_check_forward(self):
+        """1 秒ごとの見張りを待たずに、画面の変化と窓の消失に追い付く。"""
+        def resize():
+            self.screens = [(0, 0, 800, 600)]
+            self.session._window_proc(
+                self.session.hwnd, livewall._WM_DISPLAYCHANGE, 0, 0)
+
+        def resized():
+            self.assertEqual(self.desktop.size[self.session.hwnd], (800, 600))
+
+        def destroy():
+            hwnd = self.session.hwnd
+            self.desktop.DestroyWindow(hwnd)
+            self.session._window_proc(hwnd, livewall._WM_DESTROY, 0, 0)
+
+        def rebuilt():
+            self.assertIn(self.session.hwnd, self.desktop.alive)
+
+        def checked():
+            """見張りが済んだ直後。次の見張りまで 1 秒近くある。"""
+            return self.session._check_at - self.now > 0.9
+        self.play(self.frames(3), checked, self.do(resize), self.after(0.1), self.do(resized),
+                  checked, self.do(destroy), self.after(0.1), self.do(rebuilt))
+
+    def test_paint_request_is_answered_even_while_resting(self):
+        counts = []
+
+        def note():
+            counts.append(self.session.frame_count)
+
+        def ask():
+            hwnd = self.session.hwnd
+            self.assertEqual(
+                self.session._window_proc(hwnd, livewall._WM_PAINT, 0, 0), 0)
+            # 済んだと答えないと、Windows は同じ頼みを送り続ける。
+            self.assertIn(("ValidateRect", (hwnd, None)), self.desktop.log)
+        self.play(
+            self.do(lambda: setattr(self, "hidden", True)), self.after(1.5),
+            self.do(note), self.do(ask), self.after(3), self.do(note))
+        self.assertEqual(counts[1] - counts[0], 1)
+
+    def test_layers_made_for_an_old_layout_are_thrown_away(self):
+        self.assertTrue(self.session.start().ok)
+        scene = self.session._scene
+        old = scene.layout
+        made = []
+        self.session._painters["areas"].stop()
+        self.session._painters = {"areas": Mock(take=lambda: made.pop())}
+        scene.relayout(animated_effects.ScreenLayout.from_monitors([(0, 0, 320, 200)]))
+        with patch.object(scene, "set_tiles") as put:
+            made.append((old, ("古い絵",)))
+            self.session._take_layers()
+            put.assert_not_called()
+            made.append((scene.layout, ("今の絵",)))
+            self.session._take_layers()
+            put.assert_called_once_with("areas", ("今の絵",))
+
+    def test_time_asleep_is_not_counted_as_trouble(self):
+        def fail():
+            FakeSurface.broken = d2d.D2DError("GPU の都合", -1)
+
+        def sleep():
+            self.now += 20
+
+        def heal():
+            FakeSurface.broken = None
+        self.play(self.frames(3), self.do(fail), self.after(0.6), self.do(sleep),
+                  self.after(0.5), self.do(heal), self.frames(5))
+        self.assertIsNone(self.session.failure)
 
     def test_short_trouble_is_waited_out(self):
         def fail():
@@ -414,6 +576,44 @@ class EffectSessionTest(unittest.TestCase):
             return [(t.left, t.top) for t in tiles] == [(10, 20)]
         self.play(self.frames(3), self.do(change), arrived, self.do(
             lambda: self.assertIs(self.session._scene.sims[0], sims[0])))
+
+
+class CreateWindowTest(unittest.TestCase):
+    def test_only_the_raised_desktop_gets_a_layered_window(self):
+        """raised の親の下では、重ね合わせの窓でないと画面に出ない。"""
+        for place, layered in ((RAISED, True), (CLASSIC, False)):
+            with self.subTest(form=place.form):
+                user32, windll = Mock(), Mock()
+                user32.CreateWindowExW.return_value = 77
+                windll.kernel32.GetModuleHandleW.return_value = 1
+                session = livewall.LiveWallpaper(
+                    None, config={"animated_effect": "bubble"})
+                session._use_place(place)
+                with patch.object(livewall, "_user32", lambda: user32), \
+                        patch.object(livewall, "_register_owned_class",
+                                     lambda *_: ("class", 1)), \
+                        patch.object(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE, create=True), \
+                        patch.object(ctypes, "windll", windll, create=True):
+                    self.assertTrue(session._create_window().ok)
+                self.assertEqual(session.hwnd, 77)
+                ex_style = user32.CreateWindowExW.call_args.args[0]
+                self.assertEqual(bool(ex_style & 0x00080000), layered)
+
+
+class HiddenScreenTest(unittest.TestCase):
+    def test_rests_only_when_locked_or_in_exclusive_full_screen(self):
+        """全画面の窓（2）や普段の状態（5）では、壁紙が見えている。"""
+        def answer(state, result=0):
+            def query(out):
+                ctypes.cast(out, ctypes.POINTER(wintypes.INT))[0] = state
+                return result
+            return lambda _name: Mock(SHQueryUserNotificationState=query)
+        for state in range(1, 8):
+            with self.subTest(state=state), \
+                    patch.object(livewall, "_library", answer(state)):
+                self.assertEqual(livewall._screen_is_hidden(), state in (1, 3))
+        with patch.object(livewall, "_library", answer(1, result=-1)):
+            self.assertFalse(livewall._screen_is_hidden())
 
 
 class ErrorNumberTest(unittest.TestCase):

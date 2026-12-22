@@ -142,6 +142,8 @@ _IDLE_WAIT = 0.2
 # 窓はあるのに描けない状態がこれだけ続いたら、直らない失敗とみなす。
 # 画面の切り替えや GPU の復帰の間は、短い失敗が普通に起きるため待つ。
 _TROUBLE_LIMIT = 5.0
+# 1 回の失敗で上の時間に足す上限。描き直しの間隔より長くとる。
+_TROUBLE_STEP = 1.0
 # 描いても誰にも見えない状態: 画面のロック中と、全画面の Direct3D
 _HIDDEN_STATES = (1, 3)
 
@@ -610,10 +612,10 @@ def _user32():
     user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
     user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
     user32.GetWindow.restype = wintypes.HWND
-    user32.GetClientRect.argtypes = [
+    user32.GetWindowRect.argtypes = [
         wintypes.HWND, ctypes.POINTER(wintypes.RECT),
     ]
-    user32.GetClientRect.restype = wintypes.BOOL
+    user32.GetWindowRect.restype = wintypes.BOOL
     user32.MapWindowPoints.argtypes = [
         wintypes.HWND, wintypes.HWND, ctypes.POINTER(wintypes.POINT),
         wintypes.UINT,
@@ -816,7 +818,8 @@ class LiveWallpaper:
         self._painters = {}          # 層の名前 -> LayerPainter
         self._owner_thread = None    # 窓を作ったスレッド
         self._check_at = 0.0         # 次にデスクトップを確かめる時刻
-        self._trouble_since = None   # 描けなくなった時刻
+        self._trouble_at = None      # 最後に描けなかった時刻
+        self._trouble_time = 0.0     # 描けないまま過ぎた秒数
         self._resting = False        # 見えないので描画を休んでいる
         self._repaint = False        # 休んでいる間に描き直しを頼まれた
         self.groups = groups
@@ -1221,7 +1224,7 @@ class LiveWallpaper:
         reason = "描画の面が定まりません"
         try:
             if self._draw_frame(seconds):
-                self._trouble_since = None
+                self._trouble_at = None
                 return True
         except OSError as exc:
             reason = str(exc)
@@ -1230,13 +1233,21 @@ class LiveWallpaper:
         return False
 
     def _note_trouble(self, reason, now) -> None:
+        """描けなかったことを記し、長く続いていたら終わらせる。
+
+        PC が眠っていた時間も時計は進む。起きた直後の GPU の立ち直りを
+        待てるよう、1 回の失敗で足す時間には上限を付ける。
+        """
         self._check_at = min(self._check_at, now + _RETRY_INTERVAL)
         if not _user32().IsWindow(self.workerw):
-            self._trouble_since = None
+            self._trouble_at = None
             return
-        if self._trouble_since is None:
-            self._trouble_since = now
-        elif now - self._trouble_since >= _TROUBLE_LIMIT:
+        if self._trouble_at is None:
+            self._trouble_time = 0.0
+        else:
+            self._trouble_time += min(now - self._trouble_at, _TROUBLE_STEP)
+        self._trouble_at = now
+        if self._trouble_time >= _TROUBLE_LIMIT:
             self._fail(f"アニメーションを描画できません: {reason}")
 
     def _fail(self, reason) -> None:
@@ -1248,7 +1259,7 @@ class LiveWallpaper:
         """窓がデスクトップの正しい場所にあるか確かめ、違えば直す。"""
         self._resting = _screen_is_hidden()
         if self._resting:
-            self._trouble_since = None
+            self._trouble_at = None
         try:
             if not self._window_is_placed():
                 self._drop_surface()
@@ -1296,14 +1307,21 @@ class LiveWallpaper:
                 _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
     def _fit_window(self) -> None:
-        """窓の大きさを、モニターの並びに合わせる。"""
+        """窓の場所と大きさを、モニターの並びに合わせる。
+
+        窓は親と一緒に動く。Explorer が親を動かすのは、モニターの並びが
+        変わったあとになることがあるので、大きさだけでなく、今いる画面上の
+        場所も毎回確かめる。
+        """
         from ctypes import byref, wintypes
 
         user32 = _user32()
         rect = wintypes.RECT()
-        user32.GetClientRect(self.hwnd, byref(rect))
+        user32.GetWindowRect(self.hwnd, byref(rect))
         layout = self._scene.layout
-        if (rect.right, rect.bottom) != (layout.width, layout.height):
+        left, top, _width, _height = self.cover_rect()
+        if (rect.left, rect.top, rect.right, rect.bottom) != (
+                left, top, left + layout.width, top + layout.height):
             user32.SetWindowPos(
                 self.hwnd, self._below, *self._child_origin(),
                 layout.width, layout.height, _SWP_NOACTIVATE)
