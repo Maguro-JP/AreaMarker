@@ -160,6 +160,18 @@ class SurfaceTest(unittest.TestCase):
             surface.closed_curve([(1, 2), (5, 2), (5, 6)])
         self.assertEqual((self.released("sink"), self.released("path")), (1, 1))
 
+    def test_brush_is_placed_with_a_matrix(self):
+        def place(matrix):
+            m = matrix.contents
+            self.seen["brush"] = (m.a, m.d, m.e, m.f)
+
+        brush = FakeCom(self.log, "brush", {
+            5: (None, [POINTER(d2d.Matrix)], place)})
+        d2d.Surface.place_brush(
+            c_void_p(brush.address), d2d.Matrix(2, 0, 0, 3, 40, 50))
+        self.assertIn(("brush", 5), self.log)
+        self.assertEqual(self.seen["brush"], (2, 3, 40, 50))
+
     def test_each_image_is_let_go_exactly_once(self):
         surface = self.surface()
         old = surface.bitmap(bytes(16), 2, 2)
@@ -215,6 +227,12 @@ class SmoothCurveTest(unittest.TestCase):
         points = [(0, 0), (4, 0), (4, 4), (0, 4)]
         ends = [(s.p3.x, s.p3.y) for s in d2d.smooth_segments(points)]
         self.assertEqual(ends, points[1:] + points[:1])
+        # 角の前後の点を結ぶ向きに、辺の 1/6 だけ出た所が曲げ具合を決める。
+        first = d2d.smooth_segments(points)[0]
+        self.assertAlmostEqual(first.p1.x, 4 / 6, places=5)
+        self.assertAlmostEqual(first.p1.y, -4 / 6, places=5)
+        self.assertAlmostEqual(first.p2.x, 4 - 4 / 6, places=5)
+        self.assertAlmostEqual(first.p2.y, -4 / 6, places=5)
         with self.assertRaises(ValueError):
             d2d.smooth_segments(points[:2])
 

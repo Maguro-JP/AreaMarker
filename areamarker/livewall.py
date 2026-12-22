@@ -823,6 +823,8 @@ class LiveWallpaper:
         self._resting = False        # 見えないので描画を休んでいる
         self._repaint = False        # 休んでいる間に描き直しを頼まれた
         self.groups = groups
+        # 泡・ゼリーのエリアと、その座標を読んだときの主モニターの位置の組。
+        self._placed_groups = (groups, (0, 0))
         self.config = config
         # widget_layer は静止画側と同じ (image, area_rects) へ描く
         # 呼び出し可能物（cli._make_widget_layer の形）。now を受ける
@@ -1072,10 +1074,13 @@ class LiveWallpaper:
         """エリアの一覧を差し替える。どのスレッドから呼んでもよい。
 
         泡・ゼリーでは、エリアとウィジェットの層だけを裏で作り直し、
-        でき次第差し替える。動きは止まらず、最初にも戻らない。
+        でき次第差し替える。変わっていないエリアの揺れは止まらず、
+        最初にも戻らない。変わったエリアは、ゼリーなら大きく揺れる。
         動画では、次に重ね表示を作り直すときから使われる。
         """
         self.groups = groups
+        if self._scene is not None:
+            self._placed_groups = (groups, self._primary_origin())
         for painter in list(self._painters.values()):
             painter.request()
 
@@ -1109,6 +1114,7 @@ class LiveWallpaper:
             raise OSError("デスクトップの窓が見つかりません")
         self._scene = EffectScene(
             self._effect_mode, self._screen_layout(), self.config)
+        self._placed_groups = (self.groups, self._scene.layout.primary[:2])
         # 窓を出してから待たせないよう、画像は先に作る。
         self._start_painters()
         self._open_window(place)
@@ -1125,14 +1131,37 @@ class LiveWallpaper:
         return ScreenLayout.from_monitors(
             self.monitors() or [self.cover_rect()])
 
+    def _primary_origin(self) -> tuple:
+        """エリアの座標の中で、主モニターの左上が今どこにあるか。"""
+        try:
+            with _dpi.physical_pixels():
+                layout = self._screen_layout()
+        except ValueError:
+            layout = self._scene.layout     # 画面の切り替えの途中
+        return layout.primary[:2]
+
+    def _groups_on(self, layout):
+        """エリアの一覧を、layout の座標に直して返す。
+
+        エリアの座標は仮想画面の左上から測るので、左や上にモニターが増減
+        すると、置き場所が同じでも値がずれる。読んだときと描くときの違いを
+        ここで埋め、並びが変わった直後に別の場所へ描かないようにする。
+        """
+        from .animated_effects import shift_groups
+
+        groups, (left, top) = self._placed_groups
+        dx, dy = layout.primary[0] - left, layout.primary[1] - top
+        return shift_groups(groups, dx, dy) if dx or dy else groups
+
     def _start_painters(self) -> None:
         """エリアとウィジェットを別スレッドで描き始め、最初の分を待つ。"""
-        from .animated_effects import LayerPainter, area_tiles, widget_tiles
+        from .animated_effects import LayerPainter, area_layer, widget_tiles
 
         # 層は、どの並びに合わせて作ったかと組にして渡す（_take_layers）。
         def paint_areas():
             layout = self._scene.layout
-            return layout, area_tiles(self.groups, layout, self.config)
+            return layout, area_layer(
+                self._groups_on(layout), layout, self.config)
 
         def draw_widgets(image, rects):
             self._call_widget_layer(image, rects, None)
@@ -1140,7 +1169,7 @@ class LiveWallpaper:
         def paint_widgets():
             layout = self._scene.layout
             return layout, widget_tiles(
-                draw_widgets, self.groups, layout, self.config)
+                draw_widgets, self._groups_on(layout), layout, self.config)
 
         areas = LayerPainter(paint_areas, name="エリア")
         self._painters = {"areas": areas}
@@ -1162,7 +1191,11 @@ class LiveWallpaper:
         """でき上がった層を受け取る。古い並びに合わせた物は捨てる。"""
         for name, painter in self._painters.items():
             made = painter.take()
-            if made is not None and made[0] == self._scene.layout:
+            if made is None or made[0] != self._scene.layout:
+                continue
+            if name == "areas":
+                self._scene.set_areas(made[1])
+            else:
                 self._scene.set_tiles(name, made[1])
 
     def _open_window(self, place) -> None:

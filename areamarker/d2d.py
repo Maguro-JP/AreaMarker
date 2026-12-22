@@ -12,6 +12,7 @@ Direct2D は Windows に最初から入っている描画の部品で、GPU が�
 from __future__ import annotations
 
 import ctypes
+from array import array
 from ctypes import POINTER, Structure, byref, c_float, c_uint32, c_void_p
 
 _PROTOTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
@@ -109,6 +110,7 @@ class Bezier(Structure):
 _RELEASE = 2
 _FACTORY_CREATE_PATH = 10
 _FACTORY_CREATE_HWND_TARGET = 14
+_BRUSH_SET_TRANSFORM = 5
 _PATH_OPEN = 17
 _SINK_BEGIN_FIGURE = 5
 _SINK_ADD_BEZIERS = 7
@@ -119,7 +121,6 @@ _RT_CREATE_SOLID_BRUSH = 8
 _RT_CREATE_STOPS = 9
 _RT_CREATE_LINEAR_BRUSH = 10
 _RT_CREATE_RADIAL_BRUSH = 11
-_RT_DRAW_ELLIPSE = 20
 _RT_FILL_ELLIPSE = 21
 _RT_DRAW_GEOMETRY = 22
 _RT_FILL_GEOMETRY = 23
@@ -220,9 +221,6 @@ class Surface:
         self._set_transform = _method(target, _RT_SET_TRANSFORM, None, POINTER(Matrix))
         self._fill_ellipse = _method(
             target, _RT_FILL_ELLIPSE, None, POINTER(Ellipse), c_void_p)
-        self._draw_ellipse = _method(
-            target, _RT_DRAW_ELLIPSE, None, POINTER(Ellipse), c_void_p,
-            c_float, c_void_p)
         self._fill_geometry = _method(
             target, _RT_FILL_GEOMETRY, None, c_void_p, c_void_p, c_void_p)
         self._draw_geometry = _method(
@@ -309,6 +307,11 @@ class Surface:
                "筆を作れません")
         return self._keep(brush)
 
+    @staticmethod
+    def place_brush(brush, matrix) -> None:
+        """筆の座標から面の座標への変換を決める。次に変えるまで効く。"""
+        _method(brush, _BRUSH_SET_TRANSFORM, None, POINTER(Matrix))(byref(matrix))
+
     def bitmap(self, data, width, height, opaque=False):
         """BGRA（アルファを乗算済み）のバイト列から、描ける画像を作る。"""
         if len(data) != width * height * 4:
@@ -394,9 +397,6 @@ class Surface:
     def fill_ellipse(self, ellipse, brush) -> None:
         self._fill_ellipse(byref(ellipse), brush)
 
-    def draw_ellipse(self, ellipse, brush, width) -> None:
-        self._draw_ellipse(byref(ellipse), brush, width, None)
-
     def fill_shape(self, path, brush) -> None:
         self._fill_geometry(path, brush, None)
 
@@ -414,17 +414,14 @@ def smooth_segments(points):
     count = len(points)
     if count < 3:
         raise ValueError("閉じた形には 3 つ以上の点が要ります")
-    segments = (Bezier * count)()
+    # 毎コマ、全てのエリアの輪郭で呼ぶ。構造体を 1 つずつ作らず、並びを
+    # 数の列で組み立ててまとめて渡す。
+    values = array("f")
+    (bx, by), (sx, sy), (ex, ey) = points[-1], points[0], points[1]
     for index in range(count):
-        before = points[index - 1]
-        start = points[index]
-        end = points[(index + 1) % count]
-        after = points[(index + 2) % count]
-        segments[index] = Bezier(
-            Point(start[0] + (end[0] - before[0]) / 6,
-                  start[1] + (end[1] - before[1]) / 6),
-            Point(end[0] - (after[0] - start[0]) / 6,
-                  end[1] - (after[1] - start[1]) / 6),
-            Point(*end),
-        )
-    return segments
+        ax, ay = points[(index + 2) % count]
+        values.extend((
+            sx + (ex - bx) / 6, sy + (ey - by) / 6,
+            ex - (ax - sx) / 6, ey - (ay - sy) / 6, ex, ey))
+        bx, by, sx, sy, ex, ey = sx, sy, ex, ey, ax, ay
+    return (Bezier * count).from_buffer(values)

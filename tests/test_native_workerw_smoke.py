@@ -7,7 +7,7 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
-from areamarker.render import render_wallpaper
+from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from tools import native_workerw_smoke as smoke
 
 SIZE = (640, 400)
@@ -71,15 +71,65 @@ class CoverageTests(unittest.TestCase):
 
 
 class AreaTests(unittest.TestCase):
-    """実際の描き方（render）で描いた枠を、道具が読めること。"""
+    """実際の輪郭の計算（effect_sim）で描いた枠を、道具が読めること。"""
 
-    def draw(self, rect):
-        return render_wallpaper(smoke.area_group(rect), *SIZE, {
-            "border_color": smoke.BORDER_COLOR,
-            "border_width": smoke.BORDER_WIDTH, "border_opacity": 100})
+    def draw(self, rect, mode="jelly", seconds=0.0):
+        sim = EffectSim(mode, seed=1)
+        sim.update([AreaPanel("A", rect, SCREEN, (0, 255, 0), ("x",))])
+        for _ in range(round(seconds / 0.05)):
+            sim.step(0.05)
+        image = _plain((150, 90, 20))
+        points = sim.outline(sim.bodies[0], smoke.BORDER_WIDTH / 2)
+        ImageDraw.Draw(image).line(
+            points + points[:2], fill=smoke.BORDER_COLOR,
+            width=smoke.BORDER_WIDTH, joint="curve")
+        return image
 
-    def test_area_at_the_rect_is_found(self):
-        self.assertTrue(self.fits(self.draw(RECT)))
+    def test_wobbling_area_at_the_rect_is_found_at_any_moment(self):
+        for mode in MODES:
+            for step in range(20):
+                with self.subTest(mode=mode, step=step):
+                    self.assertTrue(self.fits(self.draw(RECT, mode, step * 0.15)))
+
+    def test_fine_screens_are_judged_with_wider_bands(self):
+        self.assertEqual(smoke.fineness((0, 0, 1024, 768)), 1)
+        for size in ((3840, 2160), (2160, 3840)):
+            screen = (0, 0, *size)
+            scale = smoke.fineness(screen)
+            self.assertEqual(scale, 2)
+            visible = Image.new("L", size, 255)
+            for mode in MODES:
+                for rect in smoke.sample_rects(screen):
+                    for step in range(7):
+                        sim = EffectSim(mode, seed=1)
+                        sim.update([AreaPanel(
+                            "A", rect, screen, (0, 255, 0), ("x",), scale)])
+                        for _ in range(step * 10):
+                            sim.step(0.05)
+                        image = Image.new("RGB", size, (150, 90, 20))
+                        points = sim.outline(sim.bodies[0], smoke.BORDER_WIDTH / 2)
+                        ImageDraw.Draw(image).line(
+                            points + points[:2], fill=smoke.BORDER_COLOR,
+                            width=smoke.BORDER_WIDTH, joint="curve")
+                        with self.subTest(size=size, mode=mode, rect=rect, step=step):
+                            self.assertTrue(smoke.border_fits(
+                                smoke.border_shares(image, rect, visible, scale)))
+
+    def test_motion_is_measured_around_the_outline(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                first, later = (self.draw(RECT, mode, t) for t in (3, 3.25))
+                self.assertGreaterEqual(
+                    smoke.outline_motion(first, later, _everywhere()),
+                    smoke.MOTION_MIN)
+                self.assertEqual(
+                    smoke.outline_motion(first, first, _everywhere()), 0)
+        # 縁が見つからない画面と、縁から離れた所の変化は、動きに数えない。
+        self.assertEqual(smoke.outline_motion(
+            _plain((9, 9, 9)), later, _everywhere()), 0)
+        far = first.copy()
+        far.paste((255, 255, 255), (0, 300, 200, 400))
+        self.assertEqual(smoke.outline_motion(first, far, _everywhere()), 0)
 
     def fits(self, image, hidden=None):
         visible = Image.new("L", image.size, 255)
@@ -91,17 +141,18 @@ class AreaTests(unittest.TestCase):
     def test_sides_behind_another_window_are_not_judged(self):
         x0, y0, x1, y1 = RECT
         image = self.draw(RECT)
-        self.assertTrue(self.fits(image, (x0 - 20, y1 - 20, x1 + 20, y1 + 60)))
-        self.assertFalse(self.fits(image, (x0 - 20, y0 - 20, x1 + 20, y1 + 20)))
+        self.assertTrue(self.fits(image, (x0 - 50, y1 - 20, x1 + 50, y1 + 60)))
+        self.assertFalse(self.fits(image, (x0 - 50, y0 - 50, x1 + 50, y1 + 50)))
 
     def test_shifted_or_scaled_area_is_rejected(self):
-        for rect in ((304, 64, 484, 174), (320, 64, 512, 181)):
+        for rect in ((360, 120, 540, 230), (375, 75, 600, 212)):
             with self.subTest(rect=rect):
                 self.assertFalse(self.fits(self.draw(rect)))
 
     def test_two_test_areas_do_not_overlap(self):
-        first, second = smoke.sample_rects(SCREEN)
-        self.assertLess(first[3], second[1])
+        # CI の画面の大きさで、縁を探す帯どうしも重ならないこと。
+        first, second = smoke.sample_rects((0, 0, 1024, 768))
+        self.assertLess(first[3] + smoke.BORDER_OUT, second[1] - smoke.BORDER_OUT)
 
 
 class SessionTests(unittest.TestCase):

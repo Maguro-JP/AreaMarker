@@ -43,8 +43,16 @@ MIN_VISIBLE = 0.5
 ZONE_MIN = 0.6
 #: 画面の端の 1 列は、ほぼ全部が覆われていること。
 EDGE_MIN = 0.9
-#: 続けて撮った 2 枚の間に動く面積の下限。
-MOTION_MIN = 0.001
+#: エリアの縁の周りで動きを見る幅と、続けて撮った 2 枚の間に、そこで動く
+#: 面積の下限。動くのは体だけなので、画面全体の割合では薄まってしまう。
+MOTION_REACH = 12
+MOTION_MIN = 0.01
+#: 枠が rect の辺から離れてよい幅（外側、内側の画素）。泡・ゼリーの縁は、
+#: ふだんから少し外へ張り出し、その上で揺れるため。
+BORDER_OUT, BORDER_IN = 40, 8
+#: 上の幅はどれも、短い辺がこの画素数までの画面での値。揺れ幅は画面の
+#: 細かさに合わせて広がるので、それより細かい画面では同じ割合で広げる。
+USUAL_HEIGHT = 1080
 #: ウィンドウの周りで判定から外す幅（画素）
 SHADOW = 4
 #: 止めたあと、元の壁紙と違ってよい面積の上限。
@@ -105,27 +113,60 @@ def coverage_problems(mask, visible, monitor):
     return []
 
 
-def border_shares(image, rect, visible):
-    """rect の四辺に枠の色がある割合を (上, 下, 左, 右) で返す。
+def border_mask(image):
+    """枠の色の画素を 255 にした L 画像を返す。"""
+    plain = Image.new("RGB", image.size, BORDER_COLOR)
+    return ImageChops.invert(changed_mask(plain, image, 40))
 
-    ほかのウィンドウに隠れた所は数えず、全部隠れた辺は None にする。
-    角は丸いので各辺の中央 6 割を、枠の太さの真ん中の 1 列で見る。
-    ずれや拡大があれば、その列に枠が来ないので割合が下がる。
+
+def fineness(monitor):
+    """monitor（左, 上, 右, 下）で、縁を探す幅に掛ける倍率。"""
+    left, top, right, bottom = monitor
+    return max(1.0, min(right - left, bottom - top) / USUAL_HEIGHT)
+
+
+def outline_motion(before, after, visible, scale=1.0):
+    """体の縁の周りで、2 枚の間に動いた割合。縁が見えなければ 0。
+
+    エリアの場所を知らなくても測れるよう、縁は枠の色から見つける。
+    """
+    near = border_mask(before)
+    # 1 画素ずつ広げる。一度に広げるのと同じ結果で、細かい画面でも速い。
+    for _ in range(round(MOTION_REACH * scale)):
+        near = near.filter(ImageFilter.MaxFilter(3))
+    return share(changed_mask(before, after, MOVED),
+                 ImageChops.darker(near, visible)) or 0.0
+
+
+def border_shares(image, rect, visible, scale=1.0):
+    """rect の四辺に沿って枠が見つかる割合を (上, 下, 左, 右) で返す。
+
+    角は丸いので各辺の中央 6 割を見る。縁は揺れるため、辺に沿った 1 画素
+    ごとに、BORDER_OUT と BORDER_IN の幅の帯の中に枠の色があるかを数える。
+    帯がほかのウィンドウに掛かる所は数えず、全部隠れた辺は None にする。
     """
     x0, y0, x1, y1 = rect
-    inset = BORDER_WIDTH // 2
+    outer, inner = round(BORDER_OUT * scale), round(BORDER_IN * scale)
     dx, dy = (x1 - x0) // 5, (y1 - y0) // 5
-    lines = (
-        (x0 + dx, y0 + inset, x1 - dx, y0 + inset + 1),
-        (x0 + dx, y1 - inset, x1 - dx, y1 - inset + 1),
-        (x0 + inset, y0 + dy, x0 + inset + 1, y1 - dy),
-        (x1 - inset, y0 + dy, x1 - inset + 1, y1 - dy),
+    # (帯, つぶす向き)。横の辺は縦に、縦の辺は横につぶして 1 列にする。
+    bands = (
+        ((x0 + dx, y0 - outer, x1 - dx, y0 + inner), True),
+        ((x0 + dx, y1 - inner, x1 - dx, y1 + outer), True),
+        ((x0 - outer, y0 + dy, x0 + inner, y1 - dy), False),
+        ((x1 - inner, y0 + dy, x1 + outer, y1 - dy), False),
     )
-    plain = Image.new("RGB", image.size, BORDER_COLOR)
-    match = ImageChops.invert(changed_mask(plain, image, 40))
+    mask = border_mask(image)
     result = []
-    for box in lines:
-        result.append(share(match.crop(box), visible.crop(box)))
+    for (left, top, right, bottom), flat in bands:
+        box = (max(0, left), max(0, top),
+               min(image.width, right), min(image.height, bottom))
+        size = (box[2] - box[0], 1) if flat else (1, box[3] - box[1])
+        # 平均が 0 でなければ帯の中に枠があり、255 なら帯の全部が見えている。
+        found = mask.crop(box).resize(size, Image.Resampling.BOX) \
+            .point([0] + [255] * 255)
+        seen = visible.crop(box).resize(size, Image.Resampling.BOX) \
+            .point([0] * 255 + [255])
+        result.append(share(found, seen))
     return tuple(result)
 
 
@@ -143,8 +184,7 @@ def border_fits(shares):
 
 def border_box(image):
     """枠の色の画素を囲む範囲。ずれたときに、どこに出たかを示す。"""
-    plain = Image.new("RGB", image.size, BORDER_COLOR)
-    return ImageChops.invert(changed_mask(plain, image, 40)).getbbox()
+    return border_mask(image).getbbox()
 
 
 def pick_background(before):
@@ -163,7 +203,10 @@ def area_group(rect):
 
 
 def sample_rects(monitor):
-    """重ならない 2 か所を返す。アイコンの並ぶ左側は避ける。"""
+    """離れた 2 か所を返す。アイコンの並ぶ左側は避ける。
+
+    縁の揺れる幅まで離し、片方の縁をもう片方の縁と読み違えないようにする。
+    """
     x0, y0, x1, y1 = monitor
     width, height = x1 - x0, y1 - y0
 
@@ -171,7 +214,7 @@ def sample_rects(monitor):
         return (x0 + int(width * left), y0 + int(height * top),
                 x0 + int(width * right), y0 + int(height * bottom))
 
-    return rect(.45, .15, .75, .42), rect(.55, .50, .90, .80)
+    return rect(.45, .15, .75, .42), rect(.55, .58, .90, .86)
 
 
 # ---------------------------------------------------------------------------
@@ -321,9 +364,10 @@ class Session(threading.Thread):
 def _wait_for_border(desktop, rect, visible, timeout):
     """枠が rect に出るまで撮り直す。最後の 1 枚と四辺の割合を返す。"""
     deadline = time.monotonic() + timeout
+    scale = fineness(desktop.primary)
     while True:
         image = desktop.grab()
-        found = border_shares(image, rect, visible)
+        found = border_shares(image, rect, visible, scale)
         if border_fits(found) or time.monotonic() >= deadline:
             return image, found
         time.sleep(0.1)
@@ -352,12 +396,13 @@ def _observe(mode, desktop, session, before, out, rects):
     frames[-1].save(out / f"{mode}-2-last.png")
     visible = desktop.visible()
 
-    moved = [share(changed_mask(a, b, MOVED), visible) or 0.0
+    scale = fineness(desktop.primary)
+    moved = [outline_motion(a, b, visible, scale)
              for a, b in zip(frames, frames[1:])]
     print(f"{mode}: motion " + " ".join(f"{m:.2%}" for m in moved),
           flush=True)
     if sum(m >= MOTION_MIN for m in moved) < len(moved) * 0.8:
-        problems.append("画面が動いていません")
+        problems.append("エリアの縁が動いていません")
 
     mask = changed_mask(before, frames[-1], CHANGED)
     for index, monitor in enumerate(desktop.monitors, 1):
@@ -367,7 +412,7 @@ def _observe(mode, desktop, session, before, out, rects):
                      coverage_problems(mask, visible, monitor)]
 
     first, second = rects
-    found = border_shares(frames[-1], first, visible)
+    found = border_shares(frames[-1], first, visible, scale)
     print(f"{mode}: area {first} drawn {border_box(frames[-1])}", flush=True)
     if not border_fits(found):
         problems.append(f"エリアが {first} に描かれていません（四辺 {found}）")
@@ -382,7 +427,7 @@ def _observe(mode, desktop, session, before, out, rects):
     if not border_fits(found):
         problems.append(f"差し替えたエリアが {second} に出ません（四辺 {found}）")
     if any((value or 0.0) > 1 - EDGE_MIN
-           for value in border_shares(image, first, visible)):
+           for value in border_shares(image, first, visible, scale)):
         problems.append("差し替える前のエリアが残っています")
     time.sleep(0.5)
     if wallpaper.frame_count <= count:

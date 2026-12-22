@@ -211,11 +211,12 @@ def _observe(mode, desktop, before, out):
     frames[-1].save(out / f"{mode}-2-last.png")
     visible = desktop.visible()
     problems = []
-    moved = [smoke.share(smoke.changed_mask(a, b, smoke.MOVED), visible) or 0.0
+    scale = smoke.fineness(desktop.primary)
+    moved = [smoke.outline_motion(a, b, visible, scale)
              for a, b in zip(frames, frames[1:])]
     print(f"{mode}: motion " + " ".join(f"{m:.2%}" for m in moved), flush=True)
     if sum(m >= smoke.MOTION_MIN for m in moved) < len(moved) * 0.8:
-        problems.append("画面が動いていません")
+        problems.append("エリアの縁が動いていません")
     mask = smoke.changed_mask(before, frames[-1], smoke.CHANGED)
     for index, monitor in enumerate(desktop.monitors, 1):
         covered = smoke.share(mask.crop(monitor), visible.crop(monitor)) or 0.0
