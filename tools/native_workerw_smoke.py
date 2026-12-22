@@ -59,9 +59,10 @@ SHADOW = 4
 LEFTOVER_MAX = 0.02
 #: アイコンを包むエリアで、アイコンの画素が元のまま残る割合と、アイコンの
 #: 無い画素が塗り変わる割合の下限。アイコンの文字の影は半透明で色が変わる
-#: ので、残る割合は 1 にならない。
+#: ので、残る割合は 1 にならない。泡は膜が薄く、中ほどは背景とほぼ同じ色
+#: なので、塗り変わる割合は低い（実機で泡が約 41%、ゼリーが約 99%）。
 ICON_KEPT_MIN = 0.6
-ICON_BEHIND_MIN = 0.6
+ICON_BEHIND_MIN = 0.25
 #: アイコン 1 つが占める大きさ（画素）の目安。エリアの広さを決めるのに使う。
 ICON_CELL = (100, 110)
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
@@ -192,9 +193,10 @@ def border_fits(shares):
 def icon_layers(before, after, rect):
     """rect の中で、アイコンが手前に残った割合と、その後ろが塗られた割合。
 
-    before は演出の前の、単色の壁紙にアイコンだけが載った画面。いちばん多い
-    色を壁紙とみなし、それと違う画素をアイコンとする。アイコンの画素が
-    after でも同じなら、エリアはアイコンの後ろに描かれている。
+    before は、演出が単色の背景を描き、エリアがまだ別の場所にある間の画面。
+    いちばん多い色を背景とみなし、それと違う画素をアイコンとする。演出の前の
+    画面は壁紙が写真のことがあり、アイコンを見分けられないので使わない。
+    アイコンの画素が after でも同じなら、エリアはアイコンの後ろに描かれている。
     アイコンが 1 画素も無ければ None を返す。
     """
     old, new = before.crop(rect).convert("RGB"), after.crop(rect).convert("RGB")
@@ -466,7 +468,7 @@ def _observe(mode, desktop, session, before, out, rects):
     time.sleep(0.5)
     if wallpaper.frame_count <= count:
         problems.append("エリアを差し替えたあと、動きが止まりました")
-    problems += _check_icons(mode, desktop, wallpaper, before, out)
+    problems += _check_icons(mode, desktop, wallpaper, image, out)
     if not session.is_alive():
         problems.append("止めていないのに演出が終わりました")
     return problems
