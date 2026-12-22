@@ -31,3 +31,4 @@ Issue の欄には、bugs.py --add か auto-dev の issues.py file が、作っ�
 - 直したコミット:
 - 修正版:
 - 直した日:
+- 担当: 描画・流れ・Windows確認の並行担当（2026-12-22 19:43）
