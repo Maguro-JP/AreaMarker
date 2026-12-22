@@ -437,38 +437,74 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
     )
 
 
-def _start_live(cfg: dict, config_path=None):
-    """背景の動画で動く壁紙を始める。
+class _VideoWallpaperWorker:
+    """Own a Windows video window and all its native operations on one thread."""
 
-    成功したら開始済みの LiveWallpaper を、始められなければ
-    LiveResult (ok=False) を返す。エリアは現在のデスクトップ状態
-    から作り、見た目は _style_config を渡す。widgets 節があれば、
-    静止画側と同じ widget_layer と更新間隔も渡す。
-    """
-    from .livewall import start_live_wallpaper
+    def __init__(self, cfg, config_path):
+        self.stopped = threading.Event()
+        self.ready = threading.Event()
+        self.result = None
+        self.error = None
+        self.thread = threading.Thread(
+            target=self._run, args=(cfg, config_path), daemon=True,
+        )
 
-    return start_live_wallpaper(
-        background_video(cfg),
-        groups=_current_groups(cfg),
-        config=_style_config(cfg),
-        **_live_widget_args(cfg, config_path),
-    )
+    def _run(self, cfg, config_path):
+        from .livewall import LiveWallpaper, LiveResult
 
+        session = None
+        try:
+            session = LiveWallpaper(
+                background_video(cfg),
+                groups=_current_groups(cfg),
+                config=_style_config(cfg),
+                stop_event=self.stopped,
+                **_live_widget_args(cfg, config_path),
+            )
+            if self.stopped.is_set():
+                return
+            self.result = session.start()
+            if self.result.ok and not self.stopped.is_set():
+                self.ready.set()
+                session.pump_messages()
+        except Exception as exc:
+            if self.ready.is_set():
+                self.error = str(exc) or type(exc).__name__
+                import logging
+                logging.getLogger(__name__).exception("動画壁紙を停止しました")
+            else:
+                self.result = LiveResult(False, str(exc) or type(exc).__name__)
+        finally:
+            try:
+                if session is not None:
+                    session.stop()
+            except Exception as exc:
+                self.error = str(exc) or type(exc).__name__
+                import logging
+                logging.getLogger(__name__).exception("動画壁紙を片付けられませんでした")
+            finally:
+                self.ready.set()
 
-def _pump_live(session):
-    """開始済みセッションのメッセージループを別スレッドで回す。
+    def start(self):
+        self.thread.start()
+        try:
+            self.ready.wait()  # ffmpeg startup can take longer than a UI-frame budget.
+        except BaseException:
+            self.stopped.set()
+            raise
+        if self.result is None or not self.result.ok:
+            message = self.result.message if self.result is not None else "動画壁紙を開始できません"
+            raise RuntimeError(message)
+        if self.error is not None:
+            raise RuntimeError(self.error)
 
-    watch とトレイは開始と常駐が別経路のため、この pump が無いと
-    フレーム描画とウィジェット更新のタイマーの合図が届かない。
-    戻り値はスレッド。セッションの stop() でループは終わる。
-    pump_messages を持たないセッションでは何もせず None を返す。
-    """
-    pump = getattr(session, "pump_messages", None)
-    if not callable(pump):
-        return None
-    thread = threading.Thread(target=pump, daemon=True)
-    thread.start()
-    return thread
+    def stop(self):
+        # Never call LiveWallpaper.stop() from the caller: it destroys the HWND.
+        self.stopped.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout=4)
+            if self.thread.is_alive():
+                raise RuntimeError("前の動画壁紙を停止中です。少し待って再試行してください")
 
 
 def _cmd_build(args) -> int:
@@ -563,15 +599,16 @@ def _cmd_watch(args) -> int:
 
     live = None
     if background_video(cfg) is not None:
-        from .livewall import LiveResult
-
-        started = _start_live(cfg)
-        if isinstance(started, LiveResult):
-            print(f"動く壁紙は始められませんでした: {started.message}")
+        live = _VideoWallpaperWorker(cfg, args.config)
+        try:
+            live.start()
+        except RuntimeError as exc:
+            # Do not switch while the native worker still owns a window.
+            live.stop()
+            live = None
+            print(f"動く壁紙は始められませんでした: {exc}")
             print("静止画の監視に切り替えます")
         else:
-            live = started
-            _pump_live(live)
             print("動く壁紙の再生を始めました")
 
     def refresh_static(success_message):
@@ -593,19 +630,16 @@ def _cmd_watch(args) -> int:
     def on_change(_snapshot):
         nonlocal live
         if live is not None:
-            from .livewall import LiveResult
-
             live.stop()
-            started = _start_live(cfg)
-            if isinstance(started, LiveResult):
+            live = _VideoWallpaperWorker(cfg, args.config)
+            try:
+                live.start()
+            except RuntimeError as exc:
+                live.stop()
                 live = None
-                print(
-                    f"動く壁紙を始し直せませんでした: {started.message}"
-                )
+                print(f"動く壁紙を始し直せませんでした: {exc}")
                 refresh_static("静止画の壁紙に切り替えました")
             else:
-                live = started
-                _pump_live(live)
                 print("変化を検出して動く壁紙を作り直しました")
             return
         refresh_static("変化を検出して壁紙を更新しました")
@@ -665,10 +699,25 @@ def _cmd_live(args) -> int:
 def _effect_session(cfg, config_path, effect, stop_event=None):
     from .livewall import LiveWallpaper
 
+    from .watch import snapshot
+
     style = _style_config(cfg)
     style["animated_effect"] = effect
+    last_snapshot = None
+
+    def read_changed_groups():
+        nonlocal last_snapshot
+        # Take the snapshot first so changes while grouping are detected next time.
+        current = snapshot()
+        if current == last_snapshot:
+            return None
+        groups = _current_groups(cfg)
+        last_snapshot = current
+        return groups
+
     return LiveWallpaper(
         None, groups=_current_groups(cfg), config=style, stop_event=stop_event,
+        effect_group_reader=read_changed_groups, effect_group_interval=watch_interval(cfg),
         **_live_widget_args(cfg, config_path),
     )
 
@@ -718,8 +767,7 @@ class _TrayController:
         self._cfg = load_config(config_path)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
-        self._live = None
-        self._live_thread: threading.Thread | None = None
+        self._live: _VideoWallpaperWorker | None = None
         self._pf_stop: threading.Event | None = None
         self._pf_thread: threading.Thread | None = None
         self._effect_stop: threading.Event | None = None
@@ -747,12 +795,12 @@ class _TrayController:
 
     @property
     def watching(self) -> bool:
-        if self._live is not None:
+        if self._live is not None and self._live.thread.is_alive():
             return True
         if self._pf_thread is not None and self._pf_thread.is_alive():
             return True
         return any(t is not None and t.is_alive() for t in (
-            self._thread, self._live_thread, self._effect_thread,
+            self._thread, self._effect_thread,
         ))
 
     def _mode(self):
@@ -786,6 +834,8 @@ class _TrayController:
             self._pf_stop.set()
         if self._effect_stop is not None:
             self._effect_stop.set()
+        if self._live is not None:
+            self._live.stopped.set()
         self._stop_live()
         self._stop_photoframe()
         self._stop_static()
@@ -871,22 +921,18 @@ class _TrayController:
         if self._live is not None:
             self._live.stop()
             self._live = None
-        self._wait_worker(self._live_thread)
-        self._live_thread = None
 
     def _restart_live(self):
         """動く壁紙を現在の設定とデスクトップ状態で始し直す。"""
-        from .livewall import LiveResult
-
         self._stop_live()
-        started = _start_live(self._cfg)
-        if isinstance(started, LiveResult):
-            raise RuntimeError(started.message)
-        else:
-            self._live = started
-            # トレイの常駐ではセッションのメッセージループが回らない
-            # ため、タイマーの合図を届ける pump を別スレッドで回す。
-            self._live_thread = _pump_live(started)
+        self._live = _VideoWallpaperWorker(self._cfg, self._config_path)
+        try:
+            self._live.start()
+        except RuntimeError:
+            # Retain this worker until it has released its native window.
+            if not self._live.thread.is_alive():
+                self._live = None
+            raise
 
     def rebuild(self):
         mode = self._mode()

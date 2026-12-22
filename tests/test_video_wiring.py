@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -23,6 +24,7 @@ sys.path.insert(
 
 from areamarker import cli
 from areamarker.apply import ApplyResult
+from areamarker.livewall import LiveResult
 from areamarker.config import (
     background_video,
     load_config,
@@ -31,13 +33,25 @@ from areamarker.config import (
 
 
 class FakeLive:
-    """LiveWallpaper の代わり。stop で止まったことを記録する。"""
+    """Platform substitute that records HWND lifecycle ownership."""
 
-    def __init__(self):
+    def __init__(self, stop_event):
         self.stopped = False
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self.calls = [("create", threading.get_ident())]
+
+    def start(self):
+        self.calls.append(("start", threading.get_ident()))
+        return LiveResult(True, "ok")
+
+    def pump_messages(self):
+        self.calls.append(("pump", threading.get_ident()))
+        self.stop_event.wait(2)
 
     def stop(self):
+        self.calls.append(("destroy", threading.get_ident()))
         self.stopped = True
+        self.stop_event.set()
 
 
 class StyleWiringTest(unittest.TestCase):
@@ -137,8 +151,8 @@ class WatchVideoTest(unittest.TestCase):
 
         with mock.patch.object(
             cli, "load_config", return_value=self.config
-        ), mock.patch.object(
-            cli, "_start_live", start_live
+        ), mock.patch(
+            "areamarker.livewall.LiveWallpaper", side_effect=start_live
         ), mock.patch.object(
             cli,
             "build_wallpaper",
@@ -153,8 +167,8 @@ class WatchVideoTest(unittest.TestCase):
             return cli.main(["watch"])
 
     def test_watch_starts_live_and_restarts_on_change(self):
-        def start_live(cfg):
-            live = FakeLive()
+        def start_live(_video, *, stop_event=None, **_):
+            live = FakeLive(stop_event)
             self.lives.append(live)
             return live
 
@@ -163,14 +177,18 @@ class WatchVideoTest(unittest.TestCase):
         # 初回 + 変化時 の 2 回始めて、両方とも止まっている
         self.assertEqual(len(self.lives), 2)
         self.assertTrue(all(live.stopped for live in self.lives))
+        for live in self.lives:
+            self.assertEqual([a for a, _ in live.calls], ["create", "start", "pump", "destroy"])
+            self.assertEqual(len({ident for _, ident in live.calls}), 1)
+            self.assertNotEqual(live.calls[0][1], threading.get_ident())
         # 静止画の作り直しは通らない
         self.assertEqual(self.built, [])
 
     def test_watch_falls_back_to_static_when_live_unavailable(self):
-        from areamarker.livewall import LiveResult
-
-        def start_live(cfg):
-            return LiveResult(False, "対応していません")
+        def start_live(_video, *, stop_event=None, **_):
+            live = FakeLive(stop_event)
+            live.start = lambda: LiveResult(False, "対応していません")
+            return live
 
         code = self._run_watch(start_live, behavior="still")
         self.assertEqual(code, 0)
@@ -214,14 +232,15 @@ class TrayVideoTest(unittest.TestCase):
         self.controller = cli._TrayController(config_path)
         self.lives = []
 
-        def start_live(cfg):
-            live = FakeLive()
+        def start_live(_video, *, stop_event=None, **_):
+            live = FakeLive(stop_event)
             self.lives.append(live)
             return live
 
-        patcher = mock.patch.object(cli, "_start_live", start_live)
+        patcher = mock.patch("areamarker.livewall.LiveWallpaper", side_effect=start_live)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.addCleanup(self.controller.quit)
 
     def test_rebuild_restarts_live(self):
         self.controller.rebuild()
@@ -240,6 +259,38 @@ class TrayVideoTest(unittest.TestCase):
         self.controller.rebuild()
         self.controller.quit()
         self.assertTrue(self.lives[0].stopped)
+        self.assertEqual([a for a, _ in self.lives[0].calls], ["create", "start", "pump", "destroy"])
+        self.assertEqual(len({ident for _, ident in self.lives[0].calls}), 1)
+        self.assertNotEqual(self.lives[0].calls[0][1], threading.get_ident())
+
+
+    def test_worker_exit_clears_watching_and_allows_restart(self):
+        first = FakeLive(threading.Event())
+        first.pump_messages = mock.Mock(side_effect=RuntimeError("pump failed"))
+        second = FakeLive(threading.Event())
+
+        def make(video, *, stop_event, **_):
+            session = first if not first.stopped else second
+            session.stop_event = stop_event
+            return session
+
+        with mock.patch("areamarker.livewall.LiveWallpaper", side_effect=make):
+            with self.assertLogs(cli.__name__, level="ERROR") as log:
+                # If failure beats the caller's startup return, it is surfaced
+                # directly as well as logged when it loses that race.
+                try:
+                    self.controller.rebuild()
+                except RuntimeError as exc:
+                    self.assertEqual(str(exc), "pump failed")
+                if self.controller._live is not None:
+                    self.controller._live.thread.join(1)
+            self.assertIn("pump failed", log.output[0])
+            self.assertTrue(first.stopped)
+            self.assertFalse(self.controller.watching)
+            self.controller.toggle_watch()
+            self.assertTrue(self.controller.watching)
+            self.controller.quit()
+            self.assertTrue(second.stopped)
 
 
 class VideoConfigTest(unittest.TestCase):
