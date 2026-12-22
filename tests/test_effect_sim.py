@@ -56,6 +56,21 @@ class EffectSimSetupTest(unittest.TestCase):
                 self.assertNotEqual(snapshot(first), snapshot(other))
 
 
+    def test_every_start_is_different_without_a_seed(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                self.assertNotEqual(snapshot(EffectSim(mode, (1280, 720))),
+                                    snapshot(EffectSim(mode, (1280, 720))))
+
+    def test_bodies_start_spread_out(self):
+        # Free room is used: neighbours keep a clear distance from the start.
+        for mode, least in (("bubble", 0.05), ("jelly", 0.10)):
+            for seed in range(20):
+                with self.subTest(mode=mode, seed=seed):
+                    sim = EffectSim(mode, (1920, 1080), seed=seed)
+                    self.assertGreater(closest_approach(sim), least * sim.span)
+
+
 class EffectSimMotionTest(unittest.TestCase):
     def test_bodies_move_every_frame(self):
         for mode in MODES:

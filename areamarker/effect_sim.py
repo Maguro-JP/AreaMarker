@@ -27,8 +27,11 @@ PALETTE = (
 
 # A frame that arrives late is not caught up: the motion simply continues
 # from where it was, at most this many seconds further.
-MAX_STEP = 0.05
+MAX_STEP = 0.1
 _SUBSTEP = 1 / 120
+
+# Places tried for each new body; the one with the most free room wins.
+_PLACE_TRIES = 40
 
 # Largest relative growth of an outline beyond the body radius.
 _BUBBLE_STRETCH = 0.06
@@ -82,9 +85,13 @@ def _trig_table(segments: int):
 
 
 class EffectSim:
-    """Bodies that drift, collide and deform, advanced in real time."""
+    """Bodies that drift, collide and deform, advanced in real time.
 
-    def __init__(self, mode, size, seed=0):
+    Without a ``seed`` every instance starts differently; a seed makes the
+    whole motion repeatable (for tests).
+    """
+
+    def __init__(self, mode, size, seed=None):
         if mode not in MODES:
             raise ValueError(f"Unknown animated effect: {mode!r}")
         try:
@@ -166,21 +173,22 @@ class EffectSim:
             free = min(free, distance - reach - self.reach(other) - self._gap)
         return free
 
+    def _roomiest(self, reach, place, skip=None):
+        """The one of several random places that is farthest from the others.
+
+        Taking the first free place would leave clusters and empty corners.
+        """
+        tries = [place() for _ in range(_PLACE_TRIES)]
+        return max(tries, key=lambda at: self._clear_of_others(*at, reach, skip))
+
     def _populate(self) -> None:
         rng = self._rng
         for index in range(self._count()):
             radius = self._new_radius()
             reach = radius * (1 + self._stretch)
-            best = None
-            for _ in range(60):
-                x = rng.uniform(reach, max(reach, self.width - reach))
-                y = rng.uniform(reach, max(reach, self.height - reach))
-                free = self._clear_of_others(x, y, reach)
-                if best is None or free > best[0]:
-                    best = (free, x, y)
-                if free >= 0:
-                    break
-            _, x, y = best
+            x, y = self._roomiest(reach, lambda reach=reach: (
+                rng.uniform(reach, max(reach, self.width - reach)),
+                rng.uniform(reach, max(reach, self.height - reach))))
             body = Body(
                 x=x, y=y, radius=radius,
                 color=PALETTE[index % len(PALETTE)],
@@ -248,16 +256,10 @@ class EffectSim:
         body.phase = rng.uniform(0, _TAU)
         body.pace = rng.uniform(0.75, 1.25)
         reach = self.reach(body)
-        best = None
-        for _ in range(30):
-            x = rng.uniform(reach, max(reach, self.width - reach))
-            y = self.height + reach + 2 + rng.uniform(0, 0.2) * self.height
-            free = self._clear_of_others(x, y, reach, skip=body)
-            if best is None or free > best[0]:
-                best = (free, x, y)
-            if free >= 0:
-                break
-        _, body.x, body.y = best
+        body.x, body.y = self._roomiest(reach, lambda: (
+            rng.uniform(reach, max(reach, self.width - reach)),
+            self.height + reach + 2 + rng.uniform(0, 0.2) * self.height,
+        ), skip=body)
         body.vx, body.vy = self._target_velocity(body)
 
     def _advance_jelly(self, h: float) -> None:

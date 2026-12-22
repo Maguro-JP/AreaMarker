@@ -8,6 +8,8 @@
 - watch_interval: watch コマンドがデスクトップを見張る間隔（秒、正の数）
 - animation_frames: 壁紙が切り替わるときのフェードのフレーム数（2 以上の整数）
 - animation_enabled: フェードアニメーションを使うかどうか（真偽値、既定は有効）
+- animated_effect: リアルタイム演出（"off" / "bubble" = 泡 /
+  "jelly" = ゼリー、既定は "off"）
 - background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
   拡張子（.mp4 等）のパスなら動画の背景として扱う（無ければ従来の濃い単色）
 - video_fps: 動画の背景からフレームを取り出す間隔（1 秒あたりの枚数、正の数）
@@ -47,6 +49,9 @@ DEFAULT_AREA_OPACITY = 22
 DEFAULT_BORDER_WIDTH = 3
 DEFAULT_BORDER_OPACITY = 78
 
+#: リアルタイム演出として選べる値（off は演出なし）
+ANIMATED_EFFECTS = ("off", "bubble", "jelly")
+
 #: 背景として動画とみなす拡張子（video.VIDEO_EXTENSIONS と揃える）
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
 
@@ -81,6 +86,7 @@ def default_config() -> dict:
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
+        "animated_effect": "off",
         "background": None,
         "video_fps": DEFAULT_VIDEO_FPS,
         "area_opacity": DEFAULT_AREA_OPACITY,
@@ -198,6 +204,7 @@ def load_config(path=None) -> dict:
     enabled = data.get("animation_enabled")
     if isinstance(enabled, bool):
         cfg["animation_enabled"] = enabled
+    cfg["animated_effect"] = animated_effect(data)
     background = data.get("background")
     if isinstance(background, str) and background:
         cfg["background"] = background
@@ -276,6 +283,17 @@ def animation_enabled(cfg: dict) -> bool:
     if isinstance(value, bool):
         return value
     return DEFAULT_ANIMATION_ENABLED
+
+
+def animated_effect(cfg: dict) -> str:
+    """設定からリアルタイム演出の種類を取り出す。
+
+    知らない値や未設定の場合は "off"（演出なし）に倒す。
+    """
+    value = cfg.get("animated_effect")
+    if isinstance(value, str) and value in ANIMATED_EFFECTS:
+        return value
+    return "off"
 
 
 def background(cfg: dict):
@@ -386,6 +404,21 @@ def photoframe_config(cfg: dict) -> dict:
 def photoframe_enabled(cfg: dict) -> bool:
     """フォトフレームが有効かどうかを返す。"""
     return bool(photoframe_config(cfg)["enabled"])
+
+
+def active_mode(cfg: dict) -> str:
+    """この設定で実際に動く壁紙の種類を返す。
+
+    同時に有効なときは、フォトフレーム ("photo")、動画の背景 ("video")、
+    リアルタイム演出 ("effect") の順に優先する。どれも無ければ "static"。
+    """
+    if photoframe_enabled(cfg):
+        return "photo"
+    if background_video(cfg) is not None:
+        return "video"
+    if animated_effect(cfg) != "off":
+        return "effect"
+    return "static"
 
 
 def widgets_config(cfg: dict) -> list:

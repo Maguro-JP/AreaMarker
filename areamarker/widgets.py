@@ -27,7 +27,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import importlib.util
 import logging
 from dataclasses import dataclass, field
@@ -282,10 +281,11 @@ def _resolve_builtin(wtype):
     builtin_widgets モジュール（班B）の公開形の揺れを吸収する:
     ``BUILTIN_WIDGETS`` 等の dict、``get_widget`` 等の取得関数、
     種別名の関数／クラスを順に探す。import は遅延させるので、
-    モジュールが無くてもプラグインだけは使える。
+    モジュールが無くてもプラグインだけは使える。文字列で指す import は
+    PyInstaller が見つけられず exe から抜けるので、import 文で書く。
     """
     try:
-        module = importlib.import_module("areamarker.builtin_widgets")
+        from . import builtin_widgets as module
     except Exception as exc:  # モジュール自体が無い・壊れている
         return None, None, {}, \
             f"組み込みウィジェット {wtype} を読み込めません: {exc}"

@@ -97,22 +97,44 @@ DEFAULT_CONFIG = {
     "empty_submessage": "デスクトップに物が置かれると、ここにエリア分けが表示されます",
 }
 
-_FONT_CANDIDATES = (
+
+def _windows_fonts(*names):
+    """Windows のフォントフォルダにある候補の絶対パスを返す。
+
+    Windows 以外では空を返し、無い場所を探し回らないようにする。
+    名前だけを渡すと Pillow は大文字と小文字を区別して探すので、
+    区別しない OS の側に任せられる絶対パスにする。
+    """
+    if os.name != "nt":
+        return ()
+    folder = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    return tuple(os.path.join(folder, name) for name in names)
+
+
+# 游ゴシックと MS ゴシックは Windows 11 の標準、メイリオは日本語の追加機能。
+# https://learn.microsoft.com/typography/fonts/windows_11_font_list
+_WINDOWS_FONTS = _windows_fonts("YuGothM.ttc", "meiryo.ttc", "msgothic.ttc")
+_WINDOWS_BOLD_FONTS = _windows_fonts(
+    "YuGothB.ttc", "meiryob.ttc", "msgothic.ttc")
+
+# Windows では英数字も日本語と同じ書体にする。文字の種類で書体が変わらず、
+# 文字列を渡さずにフォントを選ぶウィジェット（ctx.font）でも日本語が出る。
+_FONT_CANDIDATES = _WINDOWS_FONTS + (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "DejaVuSans.ttf",
 )
-_FONT_BOLD_CANDIDATES = (
+_FONT_BOLD_CANDIDATES = _WINDOWS_BOLD_FONTS + (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "DejaVuSans-Bold.ttf",
 )
 # DejaVu has no Japanese glyphs, so strings containing CJK characters
 # fall back to a CJK font when one is installed.
-_CJK_FONT_CANDIDATES = (
+_CJK_FONT_CANDIDATES = _WINDOWS_FONTS + (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "NotoSansCJK-Regular.ttc",
 )
-_CJK_FONT_BOLD_CANDIDATES = (
+_CJK_FONT_BOLD_CANDIDATES = _WINDOWS_BOLD_FONTS + (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "NotoSansCJK-Bold.ttc",
 )
@@ -140,6 +162,7 @@ def _has_cjk(text):
 def _font_for(text, size, bold=False):
     """Pick a font that can actually draw ``text``.
 
+    Windows uses its own Japanese fonts for everything.  Elsewhere
     DejaVuSans is preferred; if the text contains CJK characters and a
     CJK font (Noto Sans CJK) is available, that is used instead so the
     characters do not turn into boxes.
@@ -276,6 +299,23 @@ def _load_background_image(cfg, width, height):
     return img.crop((x, y, x + width, y + height))
 
 
+def backdrop(width, height, config=None):
+    """Return the picture behind the areas as an RGB image.
+
+    The background image cover-fitted to the size when there is a usable
+    one, a plain colour otherwise.  The still wallpaper and the moving
+    effects both draw on top of this, so they share one background.
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    image = _load_background_image(cfg, width, height)
+    if image is None:
+        color = _parse_color(cfg["background"], (24, 26, 32))
+        image = Image.new("RGB", (width, height), color)
+    return image
+
+
 def _normalise_group(group, index):
     """Return ``(name, (r, g, b), [item names], rect, enabled)``.
 
@@ -350,10 +390,7 @@ def render_wallpaper(groups, width, height, config=None):
         if items and enabled:
             normalised.append((name, color, items, rect))
 
-    background = _parse_color(cfg["background"], (24, 26, 32))
-    image = _load_background_image(cfg, width, height)
-    if image is None:
-        image = Image.new("RGB", (width, height), background)
+    image = backdrop(width, height, cfg)
     draw = ImageDraw.Draw(image)
 
     title_size = cfg["title_size"] or max(20, height // 34)

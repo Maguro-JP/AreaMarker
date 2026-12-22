@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from modulefinder import ModuleFinder
 from datetime import datetime
 from pathlib import Path
 
@@ -393,6 +394,18 @@ class SamplePluginsTest(unittest.TestCase):
         results = draw_widgets(image, loaded, {},
                                now=datetime(2026, 12, 7, 9, 0, 0))
         self.assertTrue(all(r["ok"] for r in results), results)
+
+
+class PackagingTests(unittest.TestCase):
+    def test_builtin_widgets_are_found_by_static_analysis(self):
+        # PyInstaller は import 文だけを読んで exe に入れる物を決める。
+        # 同じ読み方で見つからなければ、exe から組み込みの分が抜ける。
+        import areamarker
+
+        package = Path(areamarker.__file__).parent
+        finder = ModuleFinder([str(package.parent)])
+        finder.import_hook("areamarker.widgets")
+        self.assertIn("areamarker.builtin_widgets", finder.modules)
 
 
 if __name__ == "__main__":
