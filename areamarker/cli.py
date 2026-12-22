@@ -4,7 +4,8 @@
 - ``python -m areamarker apply``: build して壁紙に設定
 - ``python -m areamarker watch``: デスクトップを見張り続け、変化が
   あったら再生成してフェードアニメーションつきで壁紙に設定する。
-  背景に動画が指定されている場合は、動く壁紙の再生を見張りに連動させる
+  背景に動画が指定されている場合や、リアルタイム演出（泡・ゼリー）を
+  選んでいる場合は、動く壁紙の再生を見張りに連動させる
 - ``python -m areamarker live``: 背景の動画を動く壁紙として再生する
 
 フォトフレーム（photoframe 節）が有効な場合は、watch / live /
@@ -27,17 +28,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .apply import screen_size, set_wallpaper
 from .config import (
     CONFIG_FILENAME,
+    active_mode,
+    animated_effect,
     animation_enabled,
     animation_frames,
     area_enabled,
@@ -61,6 +66,10 @@ from .config import (
     widgets_config,
 )
 
+_log = logging.getLogger(__name__)
+
+LOG_FILENAME = "areamarker.log"
+
 
 def _item_field(item, field):
     """物 (Item オブジェクトでも辞書でも) から項目を取り出す。"""
@@ -69,7 +78,7 @@ def _item_field(item, field):
     return getattr(item, field, None)
 
 
-def _positioned_groups(items, overrides, cfg=None):
+def _positioned_groups(items, overrides, cfg=None, physical=False):
     """アイコンの実際の位置が読めれば、位置に合わせたエリア一覧を返す。
 
     positions.read_icon_positions が位置を返した場合だけ、走査した物と
@@ -79,9 +88,17 @@ def _positioned_groups(items, overrides, cfg=None):
     優先し、各グループに enabled (エリアのオンオフ) を付ける。
     位置が読めない環境 (Windows 以外・読み取り失敗・例外) では
     None を返し、呼び出し側は種類別のエリアに落とす。
+    physical は実画素で描く演出用。アイコンの間隔と大きさは表示の
+    拡大率に比例するので、近さ・余白・アイコンの大きさも合わせて広げる。
     """
     try:
-        from .positions import areas_from_positions, read_icon_positions
+        from .positions import (
+            DEFAULT_ICON_SIZE,
+            DEFAULT_LINK_DISTANCE,
+            DEFAULT_PADDING,
+            areas_from_positions,
+            read_icon_positions,
+        )
 
         positions = read_icon_positions()
     except Exception:
@@ -112,7 +129,17 @@ def _positioned_groups(items, overrides, cfg=None):
         entries.append((name, kind_by_name.get(name, "other"), x, y))
     if not entries:
         return None
-    groups = areas_from_positions(entries)
+    scale = 1.0
+    if physical:
+        from .dpi import desktop_scale
+
+        scale = desktop_scale()
+    groups = areas_from_positions(
+        entries,
+        link_distance=DEFAULT_LINK_DISTANCE * scale,
+        padding=round(DEFAULT_PADDING * scale),
+        icon_size=tuple(round(edge * scale) for edge in DEFAULT_ICON_SIZE),
+    )
     for group in groups:
         if group.get("name") in overrides:
             group["color"] = overrides[group["name"]]
@@ -124,20 +151,21 @@ def _positioned_groups(items, overrides, cfg=None):
     return groups
 
 
-def _current_groups(cfg: dict) -> list:
+def _current_groups(cfg: dict, physical: bool = False) -> list:
     """現在のデスクトップ状態からエリア一覧を作る (描画はしない)。
 
     アイコンの実際の位置が読める環境では位置に合わせたエリアを、
     読めなければ種類別のエリアを使う。どちらの場合も、エリア定義の
     色に設定ファイルの色の上書き (colors、次いで areas の color) を
     反映し、各グループに enabled (エリアのオンオフ) を付ける。
+    physical は _positioned_groups を参照。
     """
     from .areas import DEFAULT_AREAS, group_items
     from .scan import scan_desktop
 
     items = scan_desktop()
     overrides = color_overrides(cfg)
-    groups = _positioned_groups(items, overrides, cfg)
+    groups = _positioned_groups(items, overrides, cfg, physical)
     if groups is not None:
         return groups
     grouped = group_items(items)
@@ -545,6 +573,9 @@ def _cmd_watch(args) -> int:
     エリアを作り直して再生を始し直す。動く壁紙が始められない環境
     (Windows 以外・再生手段なし) では、理由を表示して静止画の
     監視に落とす (静止画の背景には動画の最初のフレームを使う)。
+
+    リアルタイム演出を選んでいる場合は、静止画を作らずに演出を再生し、
+    デスクトップの変化に合わせてエリアだけを差し替える。
     """
     from .watch import watch_loop
 
@@ -560,6 +591,9 @@ def _cmd_watch(args) -> int:
             print("フォトフレームを止めました")
             return 0
         return 0 if shown > 0 else 1
+
+    if active_mode(cfg) == "effect":
+        return _watch_effect(cfg, args.config)
 
     live = None
     if background_video(cfg) is not None:
@@ -668,15 +702,98 @@ def _effect_session(cfg, config_path, effect, stop_event=None):
     style = _style_config(cfg)
     style["animated_effect"] = effect
     return LiveWallpaper(
-        None, groups=_current_groups(cfg), config=style, stop_event=stop_event,
-        **_live_widget_args(cfg, config_path),
+        None, groups=_current_groups(cfg, physical=True), config=style,
+        stop_event=stop_event, **_live_widget_args(cfg, config_path),
     )
+
+
+def _desktop_observer(cfg: dict):
+    """デスクトップの中身とアイコンの位置をまとめて返す関数を作る。
+
+    ファイルの状態だけではアイコンの移動に気付けないため、読めた位置も
+    watch.Snapshot の形にそろえて足す。位置を一時的に読めない間
+    （Explorer の再起動中など）は、最後に読めた位置のままとみなす。
+    """
+    from .positions import read_icon_positions
+    from .watch import snapshot
+
+    ignore = _own_outputs(cfg)
+    icons = {}
+
+    def observe():
+        nonlocal icons
+        state = snapshot(ignore=ignore)
+        positions = read_icon_positions()
+        if positions is not None:
+            icons = {
+                f"icon:{p['name']}:{p['x']}:{p['y']}": ("icon", p["x"], p["y"])
+                for p in positions
+            }
+        return {**state, **icons}
+
+    return observe
+
+
+def _follow_desktop(session, cfg: dict, stop_event, observe, baseline):
+    """演出の再生中にデスクトップを見張り、エリアだけを差し替える。
+
+    別スレッドで回し、そのスレッドを返す。baseline には、session へ渡した
+    エリアの一覧を作る前の状態を渡す。
+    """
+    from .watch import watch_loop
+
+    def on_change(_snapshot):
+        groups = _current_groups(cfg, physical=True)
+        if not stop_event.is_set():
+            session.update_groups(groups)
+
+    def on_error(exc):
+        # 今のエリアのまま再生を続け、次の変化でもう一度試す。
+        _log.warning("演出のエリアを更新できませんでした: %s", exc)
+
+    thread = threading.Thread(
+        target=watch_loop,
+        kwargs=dict(
+            on_change=on_change,
+            interval=watch_interval(cfg),
+            stop_event=stop_event,
+            on_error=on_error,
+            baseline=baseline,
+            observe=observe,
+        ),
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _effect_label(cfg: dict) -> str:
+    """選んでいる演出の表示名（泡・ゼリー）を返す。"""
+    from .settings import EFFECT_LABELS
+
+    return EFFECT_LABELS[animated_effect(cfg)]
+
+
+def _watch_effect(cfg: dict, config_path=None) -> int:
+    """演出を再生し、終わるまでデスクトップの変化に追従する。"""
+    stopped = threading.Event()
+    observe = _desktop_observer(cfg)
+    baseline = observe()
+    session = _effect_session(cfg, config_path, animated_effect(cfg), stopped)
+    print(f"{_effect_label(cfg)}を再生します（Ctrl+C で終了）")
+    _follow_desktop(session, cfg, stopped, observe, baseline)
+    try:
+        result = session.run()
+    finally:
+        stopped.set()
+    print(result.message)
+    return 0 if result.ok else 1
 
 
 def _cmd_effect(args) -> int:
     """通常の動画・写真設定を変更せず、明示的にエフェクトを再生する。"""
     cfg = load_config(args.config)
-    effect = args.style if args.style is not None else cfg.get("animated_effect", "off")
+    effect = args.style if args.style is not None else animated_effect(cfg)
     if effect not in ("bubble", "jelly"):
         print("エフェクトを --style bubble または --style jelly で指定してください")
         return 1
@@ -697,6 +814,10 @@ def _cmd_settings(args) -> int:
     return 0
 
 
+class _WorkerBusyError(RuntimeError):
+    """前の壁紙のスレッドがまだ終わっていない。待てば解ける。"""
+
+
 class _TrayController:
     """トレイのメニュー動作の実処理。
 
@@ -711,10 +832,17 @@ class _TrayController:
     フォトフレームが有効な場合はそれより優先し、「作り直し」が
     フォトフレーム再生の始し直し、「監視の開始／停止」が再生の
     開始／停止になる (再生は別スレッドで回す)。
+
+    リアルタイム演出（泡・ゼリー）は、写真と動画のどちらも無いときに
+    動く。壁紙の画像は作らず、再生中のデスクトップの変化にはエリアの
+    差し替えで追従する。
+
+    notify は、別スレッドで後から分かった失敗を画面に出す関数。
     """
 
-    def __init__(self, config_path=None):
+    def __init__(self, config_path=None, notify=None):
         self._config_path = config_path
+        self._notify = notify if notify is not None else _show_message_later
         self._cfg = load_config(config_path)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -723,12 +851,16 @@ class _TrayController:
         self._pf_stop: threading.Event | None = None
         self._pf_thread: threading.Thread | None = None
         self._effect_stop: threading.Event | None = None
+        # 演出の session は、自分の失敗でも _effect_stop を立てることがある。
+        # 利用者が止めたのかどうかは、こちらの印で見分ける。
+        self._effect_cancelled: threading.Event | None = None
         self._effect_thread: threading.Thread | None = None
         # Set while a settings change still has to be applied (the stop of the
         # old wallpaper failed). Holds whether it should be running after.
         self._pending_restart: bool | None = None
         # One static build at a time (tray "rebuild" vs. the watch thread).
         self._build_lock = threading.Lock()
+        self._settings_open = False
 
     def handlers(self) -> dict:
         from .tray import (
@@ -756,20 +888,27 @@ class _TrayController:
         ))
 
     def _mode(self):
-        if photoframe_enabled(self._cfg):
-            return "photo"
-        if background_video(self._cfg) is not None:
-            return "video"
-        if self._cfg.get("animated_effect") in ("bubble", "jelly"):
-            return "effect"
-        return "static"
+        return active_mode(self._cfg)
+
+    def activity(self) -> str:
+        """メニューの「〜を開始／停止」に入れる、動かす物の呼び名。"""
+        mode = self._mode()
+        if mode == "photo":
+            return "フォトフレームの再生"
+        if mode == "video":
+            return "動画の再生"
+        if mode == "effect":
+            return f"{_effect_label(self._cfg)}の再生"
+        return "監視"
 
     @staticmethod
     def _wait_worker(thread):
         if thread is not None and thread.is_alive():
             thread.join(timeout=0.5)
             if thread.is_alive():
-                raise RuntimeError("前の壁紙処理を停止中です。少し待って再試行してください")
+                raise _WorkerBusyError(
+                    "前の壁紙の処理を停止中です。少し待ってから、もう一度お試しください。"
+                )
 
     def _stop_static(self):
         if self._stop_event is not None:
@@ -784,68 +923,129 @@ class _TrayController:
             self._stop_event.set()
         if self._pf_stop is not None:
             self._pf_stop.set()
-        if self._effect_stop is not None:
-            self._effect_stop.set()
+        self._signal_effect_stop()
         self._stop_live()
         self._stop_photoframe()
         self._stop_static()
         self._stop_effect()
 
-    def _stop_effect(self):
+    def _signal_effect_stop(self):
+        if self._effect_cancelled is not None:
+            self._effect_cancelled.set()
         if self._effect_stop is not None:
             self._effect_stop.set()
+
+    def _stop_effect(self):
+        self._signal_effect_stop()
         self._wait_worker(self._effect_thread)
         self._effect_thread = None
         self._effect_stop = None
+        self._effect_cancelled = None
 
-    def _start_effect(self):
+    def _start_effect(self) -> bool:
+        """演出を始める。1 秒以内に開始を確かめられたら True を返す。
+
+        すぐに失敗したときは RuntimeError。準備が長引くときは False を
+        返して待たずに戻り、あとで失敗したら notify で知らせる。
+        """
         # Create, pump and destroy the WorkerW child on the same OS thread.
         from .livewall import LiveResult
 
         self._stop_effect()
-        stopped, ready, timed_out = threading.Event(), threading.Event(), threading.Event()
+        stopped, cancelled = threading.Event(), threading.Event()
+        ready, timed_out = threading.Event(), threading.Event()
+        # 待つのをやめる瞬間と結果が出る瞬間が重なっても、失敗を
+        # 「呼び出し側」か「notify」のどちらか一方で必ず伝える。
+        handoff = threading.Lock()
         cfg, path = self._cfg, self._config_path
+        label = _effect_label(cfg)
         result = None
 
-        def run():
+        def settle(value) -> bool:
+            """開始の結果を渡す。待つ側がもう戻っていたら True。"""
             nonlocal result
-            session = None
-            try:
-                session = _effect_session(cfg, path, cfg["animated_effect"], stopped)
-                if not stopped.is_set():
-                    result = session.start()
-                if timed_out.is_set() and result is not None and not result.ok:
-                    # The tray already returned; leave a record of why.
-                    import logging
-                    logging.getLogger(__name__).warning(
-                        "アニメーション壁紙を開始できません: %s", result.message)
+            with handoff:
+                result = value
                 ready.set()
-                if result is not None and result.ok and not stopped.is_set():
-                    session.pump_messages()
+                return timed_out.is_set()
+
+        def failed_to_start(value):
+            """開始の失敗を渡し、notify で伝える文（不要なら None）を返す。"""
+            _log.warning("アニメーション壁紙を開始できません: %s", value.message)
+            if settle(value) and not cancelled.is_set():
+                return f"{label}の再生を始められませんでした。\n{value.message}"
+            return None
+
+        def play(session, observe, baseline):
+            """再生が終わるまで回し、notify で伝える文（不要なら None）を返す。"""
+            started = session.start()
+            if not started.ok:
+                return failed_to_start(started)
+            settle(started)
+            _log.info("%sの再生を始めました (形式: %s)",
+                      label, getattr(session, "form", None))
+            if not stopped.is_set():
+                _follow_desktop(session, cfg, stopped, observe, baseline)
+                session.pump_messages()
+            failure = getattr(session, "failure", None)
+            _log.info("%sの再生を終えました (理由: %s, コマ数: %s)",
+                      label, failure, getattr(session, "frame_count", None))
+            if cancelled.is_set():
+                return None
+            return self._stopped_message(
+                label, failure or "理由を取得できませんでした。")
+
+        def run():
+            session = None
+            problem = None
+            try:
+                # 一覧を作っている間の変化も拾えるよう、起点を先に取る。
+                observe = _desktop_observer(cfg)
+                baseline = observe()
+                session = _effect_session(cfg, path, animated_effect(cfg), stopped)
+                if not stopped.is_set():
+                    problem = play(session, observe, baseline)
             except Exception as exc:
                 if not ready.is_set():
-                    result = LiveResult(False, str(exc))
-                    import logging
-                    logging.getLogger(__name__).warning("アニメーション壁紙を開始できません: %s", exc)
+                    problem = failed_to_start(LiveResult(False, str(exc)))
                 else:
-                    import logging
-                    logging.getLogger(__name__).exception("アニメーション壁紙を停止しました")
+                    _log.exception("アニメーション壁紙を停止しました")
+                    if not cancelled.is_set():
+                        problem = self._stopped_message(label, str(exc))
             finally:
-                if session is not None:
-                    session.stop()
-                ready.set()
+                stopped.set()
+                try:
+                    if session is not None:
+                        session.stop()
+                finally:
+                    ready.set()
+                    if problem is not None:
+                        self._notify(problem)
 
         self._effect_stop = stopped
+        self._effect_cancelled = cancelled
         self._effect_thread = threading.Thread(target=run, daemon=True)
         self._effect_thread.start()
         if not ready.wait(1):
-            timed_out.set()
-            # Slow desktop discovery is normal on some PCs. Leave the worker
-            # running: it starts drawing when ready, or cleans up and logs if
-            # start fails. The tray stays responsive and can still stop it.
-            return
+            with handoff:
+                if not ready.is_set():
+                    # Slow desktop discovery is normal on some PCs. Leave the
+                    # worker running: it starts drawing when ready, or cleans
+                    # up and notifies if start fails. The tray stays
+                    # responsive and can still stop it.
+                    timed_out.set()
+                    return False
         if result is None or not result.ok:
             raise RuntimeError(result.message if result is not None else "アニメーション壁紙を開始できません")
+        return True
+
+    @staticmethod
+    def _stopped_message(label, reason) -> str:
+        return (
+            f"{label}の再生が途中で止まりました。\n{reason}\n\n"
+            "もう一度始めるには、タスクトレイのアイコンを右クリックして"
+            f"「{label}の再生を開始」を選んでください。"
+        )
 
     def _stop_photoframe(self):
         if self._pf_stop is not None:
@@ -889,37 +1089,115 @@ class _TrayController:
             self._live_thread = _pump_live(started)
 
     def rebuild(self):
+        # 設定画面だけを別に開いて保存した内容も、ここで反映する。
+        new = load_config(self._config_path)
+        if new != self._cfg or self._pending_restart is not None:
+            self._apply(new)
+            return
         mode = self._mode()
         if mode != "static":
             self._stop_all()
-            self._pending_restart = None
             self._start_current()
             return
         # A normal static rebuild need not stop its own watch worker.
         self._stop_live()
         self._stop_photoframe()
         self._stop_effect()
+        self._build_static()
+
+    def _build_static(self) -> Path:
+        """静止画の壁紙を作って設定し、画像の場所を返す。"""
         with self._build_lock:
             out = build_wallpaper(self._cfg)
-            _animated_apply(out, self._cfg)
+            result = _animated_apply(out, self._cfg)
+        if result is not None and not result.ok:
+            raise RuntimeError(result.message)
+        return out
+
+    def _apply(self, cfg) -> str:
+        """設定を cfg に入れ替えて壁紙へ反映し、結果の文を返す。
+
+        写真・動画・演出は、止まっていても再生を始める。静止画は 1 回
+        作って設定し、監視は動いていたときだけ続ける。前の壁紙が
+        まだ止まらないときは _WorkerBusyError を投げ、次の機会
+        （再試行・設定画面を閉じたとき・作り直し）に反映できるよう
+        _pending_restart を残す。
+        """
+        self._cfg = cfg
+        if self._pending_restart is None:
+            self._pending_restart = self.watching
+        self._stop_all()
+        keep_watching = self._pending_restart
+        self._pending_restart = None
+        mode = self._mode()
+        if mode == "static":
+            return self._apply_static(keep_watching)
+        confirmed = self._start_current()
+        if mode == "effect":
+            label = _effect_label(cfg)
+            if confirmed:
+                return f"設定を保存し、{label}の再生を始めました。"
+            return (
+                f"設定を保存しました。{label}の再生を準備しています。\n"
+                "始められなかったときは、あらためてお知らせします。"
+            )
+        from .settings import effect_priority_note
+
+        return (
+            f"設定を保存し、{self.activity()}を始めました。"
+            f"{effect_priority_note(cfg)}"
+        )
+
+    def _apply_static(self, keep_watching) -> str:
+        baseline = None
+        if keep_watching:
+            from .watch import snapshot
+
+            baseline = snapshot(ignore=_own_outputs(self._cfg))
+        try:
+            out = self._build_static()
+        finally:
+            # 今回作れなくても、次の変化で作り直せるよう監視は続ける。
+            if keep_watching:
+                self._start_watch(baseline)
+        return f"保存して壁紙を作り直し、デスクトップに設定しました: {out}"
+
+    def apply_saved(self) -> str:
+        """設定画面で保存した内容を反映し、画面に出す文を返す。"""
+        cfg = load_config(self._config_path)
+        if active_mode(cfg) == "photo":
+            from .photoframe import collect_images
+
+            # 対象が無いと再生はすぐ終わる。始めたとは伝えられない。
+            if not collect_images(photoframe_config(cfg)):
+                raise RuntimeError(
+                    "フォトフレームの対象画像がありません"
+                    "（対象フォルダや画像の設定を確認してください）"
+                )
+        return self._apply(cfg)
 
     def open_settings(self):
         from .settings import open_settings
 
-        old = self._cfg
-        was_running = self.watching
-        open_settings(self._config_path)
+        # 設定画面が開いている間も、トレイのメニューは操作できる。
+        if self._settings_open:
+            raise RuntimeError("設定画面はすでに開いています。")
+        self._settings_open = True
+        try:
+            open_settings(self._config_path, on_saved=self.apply_saved)
+        finally:
+            self._settings_open = False
         new = load_config(self._config_path)
-        if old == new and self._pending_restart is None:
+        if new == self._cfg and self._pending_restart is None:
             return
-        self._cfg = new
-        if self._pending_restart is None:
-            self._pending_restart = was_running
-        self._stop_all()
-        should_run = self._pending_restart
-        self._pending_restart = None
-        if should_run:
-            self._start_current()
+        try:
+            self._apply(new)
+        except _WorkerBusyError as exc:
+            raise RuntimeError(
+                "設定は保存しましたが、壁紙にはまだ反映できていません。\n"
+                f"{exc}\n"
+                "タスクトレイのメニューの「今すぐ作り直す」で反映できます。"
+            ) from exc
 
     def toggle_watch(self):
         if self.watching:
@@ -930,17 +1208,28 @@ class _TrayController:
         self._pending_restart = None
         self._start_current()
 
+    def start_saved_effect(self):
+        """トレイの起動時に、選んである演出を始める。ほかの壁紙は始めない。"""
+        if self._mode() == "effect" and not self.watching:
+            self._start_current()
+
     def _start_current(self):
+        """今の設定の壁紙を始める。演出では開始を確かめられたかを返す。"""
         mode = self._mode()
         if mode == "photo":
-            self._start_photoframe()
-            return
+            return self._start_photoframe()
         if mode == "video":
-            self._restart_live()
-            return
+            return self._restart_live()
         if mode == "effect":
-            self._start_effect()
-            return
+            return self._start_effect()
+        return self._start_watch()
+
+    def _start_watch(self, baseline=None):
+        """静止画の監視を始める。
+
+        baseline が無ければ、まず今の設定で壁紙を作って設定する。
+        作り終えているときは、作る前に取った状態を baseline に渡す。
+        """
         from .watch import watch_loop
 
         self._stop_event = threading.Event()
@@ -960,22 +1249,25 @@ class _TrayController:
         def on_error(exc):
             # Keep watching; the last good wallpaper stays on the desktop and
             # the next folder change tries again.
-            import logging
-            logging.getLogger(__name__).warning("壁紙を作り直せませんでした: %s", exc)
+            _log.warning("壁紙を作り直せませんでした: %s", exc)
+
+        options = {} if baseline is None else {"baseline": baseline}
 
         def run():
             # Apply the current settings right away (e.g. a theme just saved),
             # then follow folder changes.
-            try:
-                on_change(None)
-            except Exception as exc:
-                on_error(exc)
+            if baseline is None:
+                try:
+                    on_change(None)
+                except Exception as exc:
+                    on_error(exc)
             watch_loop(
                 on_change=on_change,
                 interval=watch_interval(cfg),
                 stop_event=stop_event,
                 ignore=_own_outputs(cfg),
                 on_error=on_error,
+                **options,
             )
 
         self._thread = threading.Thread(target=run, daemon=True)
@@ -985,20 +1277,76 @@ class _TrayController:
         self._stop_all()
 
 
+@contextmanager
+def _file_log(path: Path):
+    """AreaMarker の記録を path のファイルにも残す。
+
+    インストール版は画面に出力先が無く、記録が無いと止まった理由を
+    あとから調べられない。大きくなりすぎないよう 2 世代で回す。
+    """
+    from logging.handlers import RotatingFileHandler
+
+    try:
+        handler = RotatingFileHandler(
+            path, maxBytes=512 * 1024, backupCount=1, encoding="utf-8")
+    except OSError as exc:
+        # 記録できないだけなので、アプリは動かす。
+        _log.warning("ログのファイルを開けません: %s", exc)
+        yield
+        return
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger = logging.getLogger("areamarker")
+    level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.setLevel(level)
+        logger.removeHandler(handler)
+        handler.close()
+
+
 def _cmd_tray(args) -> int:
     """タスクトレイに常駐する (tray.run_tray)。
 
     メニューからは「今すぐ作り直す」「設定を開く」「監視の開始／停止」
-    「終了」が使える。Windows 以外では対応していない旨が出て
+    「終了」が使える。リアルタイム演出を選んである場合は、起動した
+    時点で再生を始める。すでに常駐していれば、その旨を出して
+    終了コード 0 で終わる。Windows 以外では対応していない旨が出て
     終了コード 1 で終わる。
     """
+    from .tray import single_instance
+
+    with single_instance() as first:
+        if not first:
+            _show_message(
+                "AreaMarker はすでに起動しています。\n"
+                "タスクトレイのアイコンから操作してください。"
+                "見当たらないときは、タスクバーの「^」を開くと表示されます。",
+                icon=0x40,
+            )
+            return 0
+        if args.installed and args.config is None:
+            # _prepare_installed_cwd が利用者ごとのフォルダーへ移動済み。
+            with _file_log(Path.cwd() / LOG_FILENAME):
+                return _run_tray_controller(args)
+        return _run_tray_controller(args)
+
+
+def _run_tray_controller(args) -> int:
     from .tray import run_tray
 
     controller = _TrayController(args.config)
-    result = run_tray(controller.handlers(), watching=lambda: controller.watching)
+    result = run_tray(
+        controller.handlers(),
+        watching=lambda: controller.watching,
+        activity=controller.activity,
+        on_ready=controller.start_saved_effect,
+    )
     print(result.message)
     return 0 if result.ok else 1
-
 
 class LegacyConfigError(OSError):
     """The old install-folder settings could not be read; it is left untouched."""
@@ -1091,6 +1439,17 @@ def _show_message(message: str, icon: int) -> None:
         show(None, message, "AreaMarker", icon)
     else:
         print(message)
+
+
+def _show_message_later(message: str) -> None:
+    """別スレッドから、呼び出し元を待たせずに知らせる。
+
+    0x30 は警告の印。0x10000 と 0x40000 は前面に出す指定で、ほかの
+    ウィンドウの後ろに隠れて気付かれないのを防ぐ。
+    """
+    threading.Thread(
+        target=_show_message, args=(message, 0x30 | 0x10000 | 0x40000), daemon=True,
+    ).start()
 
 
 def main(argv=None) -> int:

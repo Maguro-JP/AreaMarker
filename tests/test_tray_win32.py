@@ -36,11 +36,13 @@ class Library:
 
 
 class TrayWin64Test(unittest.TestCase):
-    def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False, watching=None):
+    def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False, watching=None,
+                  event=tray._WM_RBUTTONUP, before_popup=None, **options):
         hwnd, module, icon = (0x123400000012, 0x234500000056, 0x678900000078) if wide_window else (0x12, 0x56, 0x78)
         menu = 0x567800000034
         wndproc = []
         added, destroyed, posted, errors, selected = [], [], [], [], []
+        self.notified = []
         pending = iter((1, 0))
 
         def register(ptr):
@@ -57,7 +59,9 @@ class TrayWin64Test(unittest.TestCase):
             return command if handle == menu and owner == hwnd and len(added) == 4 else 0
 
         def dispatch(_):
-            wndproc[0](hwnd, tray._CALLBACK_MESSAGE, 0, tray._WM_RBUTTONUP)
+            if before_popup is not None:
+                wndproc[0](hwnd, before_popup, 0, 0)
+            wndproc[0](hwnd, tray._CALLBACK_MESSAGE, 0, event)
             return 0
 
         callback_type = ctypes.CFUNCTYPE(
@@ -67,10 +71,12 @@ class TrayWin64Test(unittest.TestCase):
         def notify(action, ptr):
             self.assertEqual(ptr._obj.hWnd, hwnd)
             self.assertEqual(ptr._obj.hIcon, icon)
+            self.notified.append(action)
             return 1
 
         user = Library(
             RegisterClassW=register,
+            RegisterWindowMessageW=lambda _: 0xC123,
             CreateWindowExW=lambda *a: hwnd if a[-2] == module else 0,
             CreatePopupMenu=lambda: menu,
             AppendMenuW=append,
@@ -95,7 +101,8 @@ class TrayWin64Test(unittest.TestCase):
         ):
             # Keep the callback thunk alive just as run_tray does.
             winfun.side_effect = lambda *types: ctypes.CFUNCTYPE(*types)
-            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings")}, watching=watching)
+            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings")},
+                                   watching=watching, **options)
         self.assertTrue(result.ok, result.message)
         self.assertEqual(destroyed, [menu])
         return added, posted, errors, selected
@@ -112,6 +119,28 @@ class TrayWin64Test(unittest.TestCase):
         added, _, errors, _ = self.run_popup(watching=lambda: True)
         self.assertEqual(added, [(x.command_id, x.label) for x in tray.build_menu(True)])
         self.assertEqual(errors, [])
+
+    def test_left_click_opens_the_same_menu(self):
+        _, _, errors, selected = self.run_popup(event=tray._WM_LBUTTONUP)
+        self.assertEqual(errors, [])
+        self.assertEqual(selected, ["settings"])
+
+    def test_menu_uses_activity_name(self):
+        added, _, _, _ = self.run_popup(watching=lambda: True, activity=lambda: "泡の再生")
+        self.assertIn("泡の再生を停止", [label for _, label in added])
+
+    def test_icon_is_registered_again_after_explorer_restart(self):
+        self.run_popup(before_popup=0xC123)
+        self.assertEqual(self.notified, [tray._NIM_ADD, tray._NIM_ADD, tray._NIM_DELETE])
+
+    def test_ready_failure_is_visible_and_tray_keeps_running(self):
+        def on_ready():
+            self.assertEqual(self.notified, [tray._NIM_ADD])
+            raise RuntimeError("開始できません")
+
+        _, _, errors, selected = self.run_popup(on_ready=on_ready)
+        self.assertEqual([e[1] for e in errors], ["開始できません"])
+        self.assertEqual(selected, ["settings"])
 
     def test_wide_module_window_and_icon_handles_preserved(self):
         added, _, errors, selected = self.run_popup(wide_window=True)
@@ -131,6 +160,27 @@ class TrayWin64Test(unittest.TestCase):
         _, _, errors, selected = self.run_popup(command=0)
         self.assertEqual(errors, [])
         self.assertEqual(selected, [])
+
+    def single_instance(self, handle, error):
+        closed = []
+        kernel = Library(CreateMutexW=lambda *a: handle,
+                         CloseHandle=lambda h: closed.append(h) or 1)
+        with (
+            patch.object(tray, "_is_windows", return_value=True),
+            patch.object(ctypes, "WinDLL", return_value=kernel, create=True),
+            patch.object(ctypes, "set_last_error", create=True),
+            patch.object(ctypes, "get_last_error", return_value=error, create=True),
+            tray.single_instance() as first,
+        ):
+            self.assertEqual(closed, [])
+        return first, closed
+
+    def test_second_instance_is_detected(self):
+        wide = 0x123400000012
+        self.assertEqual(self.single_instance(wide, 0), (True, [wide]))
+        self.assertEqual(self.single_instance(wide, 183), (False, [wide]))
+        # An elevated first instance: the mutex exists but cannot be opened.
+        self.assertEqual(self.single_instance(None, 5), (False, []))
 
     @unittest.skipUnless(tray._is_windows(), "Windows native HMENU test")
     def test_native_menu_has_expected_items(self):
