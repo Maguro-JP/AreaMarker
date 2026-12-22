@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import math
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -192,6 +193,8 @@ _LVM_GETITEMPOSITION = _LVM_FIRST + 16
 _LVM_GETITEMTEXTW = _LVM_FIRST + 115
 _LVIF_TEXT = 0x0001
 
+_log = logging.getLogger(__name__)
+
 _PROCESS_VM_OPERATION = 0x0008
 _PROCESS_VM_READ = 0x0010
 _PROCESS_VM_WRITE = 0x0020
@@ -216,7 +219,9 @@ def read_icon_positions():
         return None
     try:
         return _read_icon_positions_windows()
-    except Exception:
+    except Exception as exc:
+        # 種類別の並びで続けられるが、理由が残らないと原因を追えない。
+        _log.warning("アイコンの位置を読めませんでした: %s", exc)
         return None
 
 
@@ -252,20 +257,49 @@ def _find_desktop_listview(user32):
     return found[0] if found else None
 
 
+def _declare_functions(user32, kernel32):
+    """呼び出す Windows の関数に、引数と戻り値の型を宣言する。
+
+    宣言の無い整数を ctypes は 32bit として渡す。64bit の Windows では
+    Explorer 側の確保先が 4GB より上になり、宣言が欠けると
+    読み書きの呼び出しが例外になってアイコンの位置を読めない。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    handle, address, size = wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t
+    done = ctypes.POINTER(ctypes.c_size_t)
+    window, text = wintypes.HWND, wintypes.LPCWSTR
+    for function, result, arguments in (
+        (user32.SendMessageW, ctypes.c_ssize_t,
+         [window, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+        (user32.FindWindowW, window, [text, text]),
+        (user32.FindWindowExW, window, [window, window, text, text]),
+        (user32.GetWindowThreadProcessId, wintypes.DWORD,
+         [window, ctypes.POINTER(wintypes.DWORD)]),
+        (kernel32.OpenProcess, handle,
+         [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]),
+        (kernel32.VirtualAllocEx, address,
+         [handle, address, size, wintypes.DWORD, wintypes.DWORD]),
+        (kernel32.VirtualFreeEx, wintypes.BOOL,
+         [handle, address, size, wintypes.DWORD]),
+        (kernel32.ReadProcessMemory, wintypes.BOOL,
+         [handle, address, address, size, done]),
+        (kernel32.WriteProcessMemory, wintypes.BOOL,
+         [handle, address, address, size, done]),
+        (kernel32.CloseHandle, wintypes.BOOL, [handle]),
+    ):
+        function.restype = result
+        function.argtypes = arguments
+
+
 def _read_icon_positions_windows():
     import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    user32.SendMessageW.restype = ctypes.c_ssize_t
-    user32.SendMessageW.argtypes = [wintypes.HWND, ctypes.c_uint,
-                                    wintypes.WPARAM, wintypes.LPARAM]
-    # ハンドルとアドレスは 64bit でも切り捨てないよう受け取る。
-    user32.FindWindowW.restype = wintypes.HWND
-    user32.FindWindowExW.restype = wintypes.HWND
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+    _declare_functions(user32, kernel32)
 
     hwnd = _find_desktop_listview(user32)
     if not hwnd:
