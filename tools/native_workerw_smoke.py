@@ -57,6 +57,13 @@ USUAL_HEIGHT = 1080
 SHADOW = 4
 #: 止めたあと、元の壁紙と違ってよい面積の上限。
 LEFTOVER_MAX = 0.02
+#: アイコンを包むエリアで、アイコンの画素が元のまま残る割合と、アイコンの
+#: 無い画素が塗り変わる割合の下限。アイコンの文字の影は半透明で色が変わる
+#: ので、残る割合は 1 にならない。
+ICON_KEPT_MIN = 0.6
+ICON_BEHIND_MIN = 0.6
+#: アイコン 1 つが占める大きさ（画素）の目安。エリアの広さを決めるのに使う。
+ICON_CELL = (100, 110)
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
 MIN_FPS = 20.0
 
@@ -180,6 +187,33 @@ def border_fits(shares):
     return ((top is not None or bottom is not None)
             and (left is not None or right is not None)
             and min(seen) >= EDGE_MIN)
+
+
+def icon_layers(before, after, rect):
+    """rect の中で、アイコンが手前に残った割合と、その後ろが塗られた割合。
+
+    before は演出の前の、単色の壁紙にアイコンだけが載った画面。いちばん多い
+    色を壁紙とみなし、それと違う画素をアイコンとする。アイコンの画素が
+    after でも同じなら、エリアはアイコンの後ろに描かれている。
+    アイコンが 1 画素も無ければ None を返す。
+    """
+    old, new = before.crop(rect).convert("RGB"), after.crop(rect).convert("RGB")
+    wall = max(old.getcolors(old.width * old.height))[1]
+    icons = changed_mask(Image.new("RGB", old.size, wall), old, CHANGED)
+    changed = changed_mask(old, new, CHANGED)
+    kept = share(ImageChops.invert(changed), icons)
+    if kept is None:
+        return None
+    return kept, share(changed, ImageChops.invert(icons)) or 0.0
+
+
+def icon_rect(points, monitor):
+    """アイコンの座標の並びを包む矩形を、monitor の中に収めて返す。"""
+    x0, y0, x1, y1 = monitor
+    return (max(x0, min(x for x, _ in points) - 24),
+            max(y0, min(y for _, y in points) - 24),
+            min(x1, max(x for x, _ in points) + ICON_CELL[0]),
+            min(y1, max(y for _, y in points) + ICON_CELL[1]))
 
 
 def border_box(image):
@@ -432,8 +466,39 @@ def _observe(mode, desktop, session, before, out, rects):
     time.sleep(0.5)
     if wallpaper.frame_count <= count:
         problems.append("エリアを差し替えたあと、動きが止まりました")
+    problems += _check_icons(mode, desktop, wallpaper, before, out)
     if not session.is_alive():
         problems.append("止めていないのに演出が終わりました")
+    return problems
+
+
+def _check_icons(mode, desktop, wallpaper, before, out):
+    """本物のアイコンを包むエリアを出し、アイコンが手前に残るかを見る。"""
+    from areamarker import positions
+
+    found = positions.read_icon_positions()
+    left, top = desktop.origin
+    x0, y0, x1, y1 = desktop.primary
+    points = [(icon["x"] - left, icon["y"] - top) for icon in found or ()]
+    points = [(x, y) for x, y in points if x0 <= x < x1 and y0 <= y < y1]
+    if not points:
+        return ["デスクトップのアイコンを読めず、前後を確かめられません"]
+    rect = icon_rect(points, desktop.primary)
+    wallpaper.update_groups(area_group(_to_screen(desktop, rect)))
+    time.sleep(1.5)
+    image = desktop.grab()
+    image.save(out / f"{mode}-5-icons.png")
+    layers = icon_layers(before, image, rect)
+    if layers is None:
+        return [f"{rect} にアイコンが写っていません"]
+    kept, behind = layers
+    print(f"{mode}: icons {len(points)} in {rect} kept {kept:.1%} "
+          f"behind {behind:.1%}", flush=True)
+    problems = []
+    if behind < ICON_BEHIND_MIN:
+        problems.append(f"アイコンの後ろにエリアが出ていません（{behind:.1%}）")
+    if kept < ICON_KEPT_MIN:
+        problems.append(f"エリアがアイコンの上に重なっています（{kept:.1%}）")
     return problems
 
 
@@ -561,7 +626,8 @@ def main(argv=None):
     for text in problems:
         print(f"NG {text}", flush=True)
     if not problems:
-        print("OK: 動き・覆う範囲・エリアの位置・止めたあとの戻りを確認しました")
+        print("OK: 動き・覆う範囲・エリアの位置・アイコンの前後・"
+              "止めたあとの戻りを確認しました")
     return 1 if problems else 0
 
 
