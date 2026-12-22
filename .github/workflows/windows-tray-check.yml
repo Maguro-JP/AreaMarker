@@ -12,10 +12,12 @@ on:
       - 'areamarker/d2d.py'
       - 'areamarker/dpi.py'
       - 'areamarker/effect_*.py'
+      - 'areamarker/positions.py'
       - 'areamarker/render.py'
       - 'areamarker/widgets.py'
       - 'areamarker/builtin_widgets.py'
       - 'tests/test_fonts.py'
+      - 'tests/test_positions_win32.py'
       - 'tools/native_workerw_smoke.py'
       - '.github/workflows/windows-tray-check.yml'
 
@@ -43,6 +45,7 @@ jobs:
       - run: python -m unittest discover -s tests -p "test_tray*.py" -v
       - run: python -m unittest discover -s tests -p "test_settings_window.py" -v
       - run: python -m unittest discover -s tests -p "test_fonts.py" -v
+      - run: python -m unittest discover -s tests -p "test_positions_win32.py" -v
       - name: Bubble and jelly on the real desktop
         timeout-minutes: 3
         run: python -m tools.native_workerw_smoke --out smoke-captures
