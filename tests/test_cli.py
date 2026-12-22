@@ -293,13 +293,18 @@ class PositionedBuildTest(PipelineTest):
 
     def test_positioned_groups_are_used_when_positions_readable(self):
         from areamarker import positions as positions_mod
+        from areamarker.livewall import Monitor
 
+        screen = (Monitor(0, 0, 1920, 1080),)
         fake_positions = [
             {"name": "a.txt", "x": 0, "y": 0},
             {"name": "b.lnk", "x": 40, "y": 0},
         ]
         with mock.patch.object(
             positions_mod, "read_icon_positions", return_value=fake_positions
+        ), mock.patch.object(
+            positions_mod, "read_desktop_geometry",
+            return_value=positions_mod.DesktopGeometry(screen, screen),
         ):
             result = cli.build_wallpaper(self.config)
         self.assertEqual(str(result), self.out)
@@ -385,7 +390,7 @@ class TrayCommandTest(unittest.TestCase):
 
         captured = {}
 
-        def fake_run_tray(handlers=None, *, watching=None):
+        def fake_run_tray(handlers=None, *, watching=None, **_):
             captured["handlers"] = handlers
             captured["watching"] = watching
             return result

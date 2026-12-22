@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# 続けて push したら古い実行を止める。Windows は実行時間が 2 倍で数えられるため。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     strategy:
@@ -17,6 +22,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    # 普段は 3 分以内に終わる。止まったテストに実行時間を使い続けない。
+    timeout-minutes: 10
     env:
       PYTHONUTF8: '1'
     steps:

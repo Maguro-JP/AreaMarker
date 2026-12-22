@@ -25,8 +25,8 @@
 読み書きは config.py の areamarker.json 形式に合わせる。config.py が
 持つ width / height / output / colors に加えて、監視とアニメーションと
 見た目（塗り・枠・背景・エリアのオンオフ）のキーを足して保存する
-（config.load_config は知らないキーを無視するので、
-既存の読み込みは壊れない）。見た目のキーの名前と形は描画側と共通。
+（保存したキーは config.load_config がすべて読む。片方だけに
+足すと、保存した設定が動作に反映されない）。見た目のキーの名前と形は描画側と共通。
 
 値の変換（文字列 ⇔ 設定値、色の #RRGGBB ⇔ RGB）と読み書きは
 GUI を開かずに試験できる関数に分けてある。GUI はそれを呼ぶだけにする。
@@ -38,7 +38,14 @@ import json
 from pathlib import Path
 
 from .areas import DEFAULT_AREAS
-from .config import CONFIG_FILENAME, DEFAULT_OUTPUT, load_config
+from .config import (
+    ANIMATED_EFFECTS,
+    CONFIG_FILENAME,
+    DEFAULT_OUTPUT,
+    active_mode,
+    animated_effect,
+    load_config,
+)
 
 # 監視とアニメーションの既定値。
 DEFAULT_WATCH_INTERVAL = 2.0
@@ -57,7 +64,6 @@ DEFAULT_BORDER_OPACITY = 78
 DEFAULT_BACKGROUND = None
 DEFAULT_AREA_ENABLED = True
 
-ANIMATED_EFFECTS = ("off", "bubble", "jelly")
 EFFECT_LABELS = dict(zip(ANIMATED_EFFECTS, ("なし", "泡", "ゼリー")))
 _THEME_NAMES = ("アプリ", "フォルダ", "文書", "画像", "圧縮", "その他")
 _STYLE_THEMES = {
@@ -79,7 +85,7 @@ def theme_style(name: str) -> dict:
 
 
 def _animated_effect(value) -> str:
-    return value if isinstance(value, str) and value in ANIMATED_EFFECTS else "off"
+    return animated_effect({"animated_effect": value})
 
 # フォトフレームの既定値。areamarker.json では photoframe 節に
 # まとめて保存する（実行側＝班Lと共通の形）。
@@ -1368,22 +1374,111 @@ def settings_from_form(values: dict) -> dict:
     }
 
 
-def apply_form(values: dict, path=None, rebuild=None) -> Path:
-    """入力欄の値を保存し、壁紙を作り直して、壁紙のパスを返す。
+def save_form(values: dict, path=None) -> dict:
+    """入力欄の値を保存し、書き出した config 形式の dict を返す。
 
-    rebuild は config 形式の dict を受けて壁紙のパスを返す関数。
-    省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
+    入力がおかしければ ValueError、書き込めなければ SettingsSaveError。
     """
     settings = settings_from_form(values)
     try:
         _, cfg = _write_settings(settings, path)
     except OSError as exc:
         raise SettingsSaveError(str(exc)) from exc
+    return cfg
+
+
+def apply_form(values: dict, path=None, rebuild=None) -> Path:
+    """入力欄の値を保存し、壁紙を作り直して、壁紙のパスを返す。
+
+    rebuild は config 形式の dict を受けて壁紙のパスを返す関数。
+    省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
+    """
+    cfg = save_form(values, path)
     if rebuild is None:
         from .cli import build_wallpaper
 
         rebuild = build_wallpaper
     return rebuild(cfg)
+
+
+def effect_priority_note(cfg: dict) -> str:
+    """選んだ演出より優先される壁紙があるとき、それを伝える文を返す。
+
+    演出が「なし」、または演出がそのまま動くときは空文字列。
+    """
+    effect = animated_effect(cfg)
+    mode = active_mode(cfg)
+    if effect == "off" or mode == "effect":
+        return ""
+    label = EFFECT_LABELS[effect]
+    if mode == "photo":
+        return (
+            f"\n\nフォトフレームが優先されるため、{label}は動きません。"
+            f"{label}を動かすには、フォトフレームを無効にして保存してください。"
+        )
+    return (
+        f"\n\n背景の動画が優先されるため、{label}は動きません。"
+        f"{label}を動かすには、背景を画像か空欄にして保存してください。"
+    )
+
+
+def reflect_saved(cfg: dict, on_saved=None) -> str:
+    """保存した設定を壁紙へ反映し、画面に出す文を返す。
+
+    on_saved はトレイが渡す関数で、反映まで行って結果の文を返す。
+    無いとき（設定画面だけを開いたとき）は壁紙の画像を作る。演出は
+    常駐しているトレイが動かすので、画像は作らず始め方を伝える。
+    """
+    if on_saved is not None:
+        return on_saved()
+    if active_mode(cfg) == "effect":
+        label = EFFECT_LABELS[animated_effect(cfg)]
+        return (
+            f"設定を保存しました。{label}はまだ動いていません。\n\n"
+            "AreaMarker をまだ起動していないときは、起動すると"
+            f"{label}が動き始めます。\n"
+            "すでに起動しているときは、タスクトレイのアイコンを"
+            "右クリックして「今すぐ作り直す」を選んでください。"
+        )
+    from .cli import build_wallpaper
+
+    out = build_wallpaper(cfg)
+    return f"保存して壁紙を作り直しました: {out}{effect_priority_note(cfg)}"
+
+
+def save_and_report(values: dict, path, on_saved, messagebox, parent=None) -> None:
+    """保存ボタンの処理。保存の失敗と反映の失敗を分けて伝える。
+
+    messagebox は tkinter.messagebox と同じ関数を持つ物。反映に失敗しても
+    設定は保存できているので、入力し直さずに反映だけを再試行できる。
+    """
+    title = "AreaMarker 設定"
+    try:
+        cfg = save_form(values, path)
+    except ValueError as exc:
+        messagebox.showerror(title, str(exc), parent=parent)
+        return
+    except SettingsSaveError as exc:
+        messagebox.showerror(
+            title,
+            f"設定を保存できませんでした。前の設定はそのまま残っています: {exc}",
+            parent=parent,
+        )
+        return
+    while True:
+        try:
+            message = reflect_saved(cfg, on_saved)
+        except Exception as exc:
+            if messagebox.askretrycancel(
+                title,
+                "設定は保存しました。ただし、壁紙に反映できませんでした。\n\n"
+                f"{exc}\n\n「再試行」を押すと、もう一度反映します。",
+                parent=parent,
+            ):
+                continue
+            return
+        messagebox.showinfo(title, message, parent=parent)
+        return
 
 
 # ---------------------------------------------------------------- GUI
@@ -1424,8 +1519,12 @@ def _value_for(labels: dict, label: str) -> str:
     return label
 
 
-def open_settings(config_path=None) -> None:
-    """設定画面を開く（Tkinter）。保存すると壁紙を作り直す。"""
+def open_settings(config_path=None, on_saved=None) -> None:
+    """設定画面を開く（Tkinter）。保存すると、その場で壁紙へ反映する。
+
+    on_saved は、保存のあとに反映を行って結果の文を返す関数
+    （reflect_saved を参照）。
+    """
     import tkinter as tk
     from tkinter import colorchooser, filedialog, messagebox
 
@@ -2186,23 +2285,7 @@ def open_settings(config_path=None) -> None:
         }
 
     def on_save() -> None:
-        try:
-            out = apply_form(gather(), config_path)
-        except ValueError as exc:
-            messagebox.showerror("AreaMarker 設定", str(exc), parent=root)
-            return
-        except SettingsSaveError as exc:
-            messagebox.showerror(
-                "AreaMarker 設定",
-                f"設定を保存できませんでした。前の設定はそのまま残っています: {exc}",
-                parent=root,
-            )
-            return
-        messagebox.showinfo(
-            "AreaMarker 設定",
-            f"保存して壁紙を作り直しました: {out}",
-            parent=root,
-        )
+        save_and_report(gather(), config_path, on_saved, messagebox, root)
 
     buttons = tk.Frame(root)
     buttons.grid(row=1, column=0, pady=8)

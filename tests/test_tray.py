@@ -97,6 +97,10 @@ class MenuDefinitionTest(unittest.TestCase):
         self.assertEqual(off["toggle_watch"], "監視を開始")
         self.assertEqual(on["toggle_watch"], "監視を停止")
 
+    def test_toggle_label_names_the_running_kind(self):
+        labels = [tray.build_menu(on, "泡の再生")[2].label for on in (False, True)]
+        self.assertEqual(labels, ["泡の再生を開始", "泡の再生を停止"])
+
 
 class DispatchTest(unittest.TestCase):
     def setUp(self):

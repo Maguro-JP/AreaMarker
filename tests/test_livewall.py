@@ -18,14 +18,10 @@ sys.path.insert(
 from areamarker import livewall
 
 
-class MessageVariantsTest(unittest.TestCase):
-    def test_classic_first_then_raised(self):
-        variants = livewall.message_variants()
-        self.assertEqual(variants[0], ("classic", 0, 0))
-        self.assertEqual(variants[1], ("raised", 0xD, 0x1))
-
-    def test_message_number(self):
+class SpawnMessageTest(unittest.TestCase):
+    def test_message_number_and_arguments(self):
         self.assertEqual(livewall.WM_SPAWN_WORKERW, 0x052C)
+        self.assertEqual(livewall.SPAWN_WORKERW_ARGS, (0xD, 0x1))
 
 
 class FindCandidatesClassicTest(unittest.TestCase):
@@ -91,33 +87,33 @@ class FindCandidatesRaisedTest(unittest.TestCase):
         self.assertIsNone(candidates["raised"])
 
 
-class ChooseWorkerwTest(unittest.TestCase):
-    def test_prefer_classic(self):
-        candidates = {"classic": 200, "raised": 120}
-        self.assertEqual(
-            livewall.choose_workerw(candidates, "classic"),
-            ("classic", 200),
-        )
+class ChoosePlaceTest(unittest.TestCase):
+    NO_REDIRECTION = 0x00200000
+    CHILDREN = [(110, "SHELLDLL_DefView", False), (120, "WorkerW", False)]
+    # Progman より後ろにある、壁紙と関係のない WorkerW
+    TOP = [(100, "Progman", True), (200, "WorkerW", False)]
 
-    def test_prefer_raised(self):
-        candidates = {"classic": 200, "raised": 120}
-        self.assertEqual(
-            livewall.choose_workerw(candidates, "raised"),
-            ("raised", 120),
-        )
+    def test_raised_desktop_is_told_by_the_style_of_progman(self):
+        place = livewall.choose_place(
+            100, self.NO_REDIRECTION | 0x80, self.TOP, self.CHILDREN)
+        self.assertEqual(place, livewall.DesktopPlace("raised", 100, 110))
 
-    def test_falls_back_to_the_other(self):
-        candidates = {"classic": None, "raised": 120}
-        self.assertEqual(
-            livewall.choose_workerw(candidates, "classic"),
-            ("raised", 120),
-        )
+    def test_raised_desktop_without_icons_yet_is_not_ready(self):
+        self.assertIsNone(livewall.choose_place(
+            100, self.NO_REDIRECTION, self.TOP, [(120, "WorkerW", False)]))
 
-    def test_none_when_no_candidates(self):
-        candidates = {"classic": None, "raised": None}
+    def test_classic_desktop(self):
+        top = [(300, "WorkerW", True), (200, "WorkerW", False), (100, "Progman", False)]
+        self.assertEqual(livewall.choose_place(100, 0x80, top, []),
+                         livewall.DesktopPlace("classic", 200))
+
+    def test_worker_beside_the_icons_wins_over_an_unrelated_one(self):
         self.assertEqual(
-            livewall.choose_workerw(candidates, "raised"), (None, None)
-        )
+            livewall.choose_place(100, 0, self.TOP, self.CHILDREN),
+            livewall.DesktopPlace("classic", 120))
+
+    def test_none_without_candidates(self):
+        self.assertIsNone(livewall.choose_place(100, 0, [], []))
 
 
 class ChooseBackendTest(unittest.TestCase):
@@ -156,8 +152,8 @@ class NonWindowsTest(unittest.TestCase):
         if livewall._is_windows():
             self.skipTest("Windows ではこの試験は対象外")
 
-    def test_find_workerw_returns_none(self):
-        self.assertEqual(livewall.find_workerw(), (None, None))
+    def test_find_desktop_returns_none(self):
+        self.assertIsNone(livewall.find_desktop())
 
     def test_start_returns_not_supported(self):
         session = livewall.LiveWallpaper("movie.mp4")
