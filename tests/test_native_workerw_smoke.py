@@ -192,5 +192,42 @@ class SessionTests(unittest.TestCase):
         self.assertIn("boom", session.error)
 
 
+class IconLayersTest(unittest.TestCase):
+    """アイコンがエリアの手前に残るかの判定。"""
+
+    RECT = (10, 10, 110, 110)
+
+    def _desktop(self, wall, icon=None):
+        image = Image.new("RGB", (120, 120), wall)
+        if icon:
+            image.paste(icon, (40, 40, 70, 70))
+        return image
+
+    def test_area_behind_icons_keeps_them_and_paints_the_rest(self):
+        before = self._desktop((150, 90, 20), (255, 255, 255))
+        after = self._desktop((60, 200, 40), (255, 255, 255))
+        kept, behind = smoke.icon_layers(before, after, self.RECT)
+        self.assertEqual((kept, behind), (1.0, 1.0))
+
+    def test_area_over_icons_is_told_apart(self):
+        before = self._desktop((150, 90, 20), (255, 255, 255))
+        after = self._desktop((60, 200, 40))
+        kept, behind = smoke.icon_layers(before, after, self.RECT)
+        self.assertEqual((kept, behind), (0.0, 1.0))
+
+    def test_missing_area_is_told_apart(self):
+        before = self._desktop((150, 90, 20), (255, 255, 255))
+        kept, behind = smoke.icon_layers(before, before, self.RECT)
+        self.assertEqual((kept, behind), (1.0, 0.0))
+
+    def test_no_icon_in_the_rect_gives_none(self):
+        before = self._desktop((150, 90, 20))
+        self.assertIsNone(smoke.icon_layers(before, before, self.RECT))
+
+    def test_icon_rect_wraps_the_icons_inside_the_monitor(self):
+        rect = smoke.icon_rect([(21, 2), (21, 302)], (0, 0, 1024, 768))
+        self.assertEqual(rect, (0, 0, 121, 412))
+
+
 if __name__ == "__main__":
     unittest.main()
