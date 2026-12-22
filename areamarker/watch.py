@@ -77,6 +77,8 @@ def watch_loop(
     stop_event: threading.Event | None = None,
     ignore=None,
     on_error=None,
+    baseline: Snapshot | None = None,
+    observe=None,
 ) -> Snapshot:
     """状態を見張り続け、変化が落ち着いたら on_change を呼ぶ。
 
@@ -91,6 +93,10 @@ def watch_loop(
     on_error: on_change が例外を出したときに呼ぶ関数。渡すと監視を
         止めずに続ける（次の変化で再び on_change を呼ぶ）。省略時は
         例外をそのまま外へ出す。
+    baseline: 見張りの起点にする状態。エリアの一覧などを作る前に
+        取った状態を渡すと、作っている間の変化も見落とさない。
+        省略時は始めた時点の状態。
+    observe: 状態を返す関数。省略時は snapshot(paths, ignore)。
 
     最後に確定した状態を返す。
     """
@@ -99,14 +105,18 @@ def watch_loop(
     if stop_event is None:
         stop_event = threading.Event()
 
-    current = snapshot(paths, ignore)
+    if observe is None:
+        def observe():
+            return snapshot(paths, ignore)
+
+    current = observe() if baseline is None else baseline
     latest = current
     last_change_at: float | None = None
 
     while not stop_event.is_set():
         if stop_event.wait(interval):
             break
-        new = snapshot(paths, ignore)
+        new = observe()
         if changed(latest, new):
             latest = new
             last_change_at = time.monotonic()

@@ -385,7 +385,7 @@ class TrayCommandTest(unittest.TestCase):
 
         captured = {}
 
-        def fake_run_tray(handlers=None, *, watching=None):
+        def fake_run_tray(handlers=None, *, watching=None, **_):
             captured["handlers"] = handlers
             captured["watching"] = watching
             return result
