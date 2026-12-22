@@ -97,22 +97,44 @@ DEFAULT_CONFIG = {
     "empty_submessage": "デスクトップに物が置かれると、ここにエリア分けが表示されます",
 }
 
-_FONT_CANDIDATES = (
+
+def _windows_fonts(*names):
+    """Windows のフォントフォルダにある候補の絶対パスを返す。
+
+    Windows 以外では空を返し、無い場所を探し回らないようにする。
+    名前だけを渡すと Pillow は大文字と小文字を区別して探すので、
+    区別しない OS の側に任せられる絶対パスにする。
+    """
+    if os.name != "nt":
+        return ()
+    folder = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    return tuple(os.path.join(folder, name) for name in names)
+
+
+# 游ゴシックと MS ゴシックは Windows 11 の標準、メイリオは日本語の追加機能。
+# https://learn.microsoft.com/typography/fonts/windows_11_font_list
+_WINDOWS_FONTS = _windows_fonts("YuGothM.ttc", "meiryo.ttc", "msgothic.ttc")
+_WINDOWS_BOLD_FONTS = _windows_fonts(
+    "YuGothB.ttc", "meiryob.ttc", "msgothic.ttc")
+
+# Windows では英数字も日本語と同じ書体にする。文字の種類で書体が変わらず、
+# 文字列を渡さずにフォントを選ぶウィジェット（ctx.font）でも日本語が出る。
+_FONT_CANDIDATES = _WINDOWS_FONTS + (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "DejaVuSans.ttf",
 )
-_FONT_BOLD_CANDIDATES = (
+_FONT_BOLD_CANDIDATES = _WINDOWS_BOLD_FONTS + (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "DejaVuSans-Bold.ttf",
 )
 # DejaVu has no Japanese glyphs, so strings containing CJK characters
 # fall back to a CJK font when one is installed.
-_CJK_FONT_CANDIDATES = (
+_CJK_FONT_CANDIDATES = _WINDOWS_FONTS + (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "NotoSansCJK-Regular.ttc",
 )
-_CJK_FONT_BOLD_CANDIDATES = (
+_CJK_FONT_BOLD_CANDIDATES = _WINDOWS_BOLD_FONTS + (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "NotoSansCJK-Bold.ttc",
 )
@@ -140,6 +162,7 @@ def _has_cjk(text):
 def _font_for(text, size, bold=False):
     """Pick a font that can actually draw ``text``.
 
+    Windows uses its own Japanese fonts for everything.  Elsewhere
     DejaVuSans is preferred; if the text contains CJK characters and a
     CJK font (Noto Sans CJK) is available, that is used instead so the
     characters do not turn into boxes.
