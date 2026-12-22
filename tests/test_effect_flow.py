@@ -325,6 +325,7 @@ class EffectLifeTest(FlowTestCase):
         with patch.object(cli, "_current_groups", slow_groups):
             self.start()
             wait_until(lambda: self.sessions[0].updates)
+        self.assertIn("late.txt", str(self.sessions[0].updates[-1]))
 
     def test_quick_start_failure_is_raised_once(self):
         with self.assertLogs("areamarker.cli", "WARNING"), \
