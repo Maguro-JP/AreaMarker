@@ -276,6 +276,23 @@ def _load_background_image(cfg, width, height):
     return img.crop((x, y, x + width, y + height))
 
 
+def backdrop(width, height, config=None):
+    """Return the picture behind the areas as an RGB image.
+
+    The background image cover-fitted to the size when there is a usable
+    one, a plain colour otherwise.  The still wallpaper and the moving
+    effects both draw on top of this, so they share one background.
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    image = _load_background_image(cfg, width, height)
+    if image is None:
+        color = _parse_color(cfg["background"], (24, 26, 32))
+        image = Image.new("RGB", (width, height), color)
+    return image
+
+
 def _normalise_group(group, index):
     """Return ``(name, (r, g, b), [item names], rect, enabled)``.
 
@@ -350,10 +367,7 @@ def render_wallpaper(groups, width, height, config=None):
         if items and enabled:
             normalised.append((name, color, items, rect))
 
-    background = _parse_color(cfg["background"], (24, 26, 32))
-    image = _load_background_image(cfg, width, height)
-    if image is None:
-        image = Image.new("RGB", (width, height), background)
+    image = backdrop(width, height, cfg)
     draw = ImageDraw.Draw(image)
 
     title_size = cfg["title_size"] or max(20, height // 34)
