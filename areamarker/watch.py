@@ -25,6 +25,13 @@ DEFAULT_INTERVAL = 0.5
 DEFAULT_DEBOUNCE = 1.0
 
 
+class RetryLater(Exception):
+    """今は反映できないが、少し待てばできる見込みがあることを知らせる。
+
+    on_change がこれを出すと、watch_loop は同じ変化を後でもう一度渡す。
+    """
+
+
 def _path_key(path) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(path)))
 
@@ -90,15 +97,18 @@ def watch_loop(
         （その場合は KeyboardInterrupt まで回り続ける）。
     ignore: 状態に含めないパス群（自分で書き出す出力が監視を再発火
         させないようにする）。
-    on_error: on_change が例外を出したときに呼ぶ関数。渡すと監視を
-        止めずに続ける（次の変化で再び on_change を呼ぶ）。省略時は
-        例外をそのまま外へ出す。
+    on_error: on_change か状態の読み取りが例外を出したときに呼ぶ関数。
+        渡すと監視を止めずに続ける（on_change は次の変化で、読み取りは
+        次の間隔でまた試す）。省略時は例外をそのまま外へ出す。
     baseline: 見張りの起点にする状態。エリアの一覧などを作る前に
         取った状態を渡すと、作っている間の変化も見落とさない。
         省略時は始めた時点の状態。
     observe: 状態を返す関数。省略時は snapshot(paths, ignore)。
 
-    最後に確定した状態を返す。
+    on_change が RetryLater を出したときは、debounce 秒おいてから、
+    新しい変化が無くてももう一度呼ぶ。on_error には渡さない。
+
+    最後に確定した状態を返す。始めの状態を一度も読めなければ空。
     """
     if on_change is None:
         raise ValueError("on_change が必要です")
@@ -109,14 +119,28 @@ def watch_loop(
         def observe():
             return snapshot(paths, ignore)
 
-    current = observe() if baseline is None else baseline
+    def observe_or_none():
+        try:
+            return observe()
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error(exc)
+            return None
+
+    current = observe_or_none() if baseline is None else baseline
     latest = current
     last_change_at: float | None = None
 
     while not stop_event.is_set():
         if stop_event.wait(interval):
             break
-        new = observe()
+        new = observe_or_none()
+        if new is None:
+            continue
+        if latest is None:
+            # 始めの状態を読めなかったときは、初めて読めた状態を起点にする。
+            current = latest = new
         if changed(latest, new):
             latest = new
             last_change_at = time.monotonic()
@@ -127,8 +151,10 @@ def watch_loop(
             last_change_at = None
             try:
                 on_change(current)
+            except RetryLater:
+                last_change_at = time.monotonic()
             except Exception as exc:
                 if on_error is None:
                     raise
                 on_error(exc)
-    return current
+    return {} if current is None else current

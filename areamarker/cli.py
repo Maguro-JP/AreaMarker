@@ -78,7 +78,39 @@ def _item_field(item, field):
     return getattr(item, field, None)
 
 
-def _positioned_groups(items, overrides, cfg=None, physical=False):
+class _IconReader:
+    """アイコンの位置を読む。読めていた位置が一時的に消えたことも見分ける。"""
+
+    def __init__(self):
+        self._seen = False
+
+    def latest(self):
+        """今の位置を返す。読めなければ None。"""
+        try:
+            from .positions import read_icon_positions
+
+            positions = read_icon_positions()
+        except Exception:
+            return None
+        if positions is not None:
+            self._seen = True
+        return positions
+
+    def for_update(self):
+        """エリアを作り直すための位置を返す。
+
+        前に読めていたのに今だけ読めないときは RetryLater を出す。
+        位置に合わせた今のエリアを、種類別の並びで置き換えないため。
+        """
+        positions = self.latest()
+        if positions is None and self._seen:
+            from .watch import RetryLater
+
+            raise RetryLater("アイコンの位置を一時的に読めません")
+        return positions
+
+
+def _positioned_groups(items, overrides, cfg=None, place=None, icons=None):
     """アイコンの実際の位置が読めれば、位置に合わせたエリア一覧を返す。
 
     positions.read_icon_positions が位置を返した場合だけ、走査した物と
@@ -88,21 +120,21 @@ def _positioned_groups(items, overrides, cfg=None, physical=False):
     優先し、各グループに enabled (エリアのオンオフ) を付ける。
     位置が読めない環境 (Windows 以外・読み取り失敗・例外) では
     None を返し、呼び出し側は種類別のエリアに落とす。
-    physical は実画素で描く演出用。アイコンの間隔と大きさは表示の
-    拡大率に比例するので、近さ・余白・アイコンの大きさも合わせて広げる。
+    place は、実画素の座標とアイコンの大きさを受け取り、描く先の座標と
+    縮尺の組（直せなければ None）を返す関数。省略すると実画素のまま使う。
+    アイコンの間隔と大きさは表示の拡大率に比例するので、近さ・余白・
+    アイコンの大きさには拡大率と縮尺を掛ける。
+    icons を渡すと、位置を一時的に読めないときに RetryLater を出す
+    （_IconReader.for_update を参照）。
     """
-    try:
-        from .positions import (
-            DEFAULT_ICON_SIZE,
-            DEFAULT_LINK_DISTANCE,
-            DEFAULT_PADDING,
-            areas_from_positions,
-            read_icon_positions,
-        )
+    from .positions import (
+        DEFAULT_ICON_SIZE,
+        DEFAULT_LINK_DISTANCE,
+        DEFAULT_PADDING,
+        areas_from_positions,
+    )
 
-        positions = read_icon_positions()
-    except Exception:
-        return None
+    positions = _IconReader().latest() if icons is None else icons.for_update()
     if not positions:
         return None
     kind_by_name: dict[str, str] = {}
@@ -129,17 +161,27 @@ def _positioned_groups(items, overrides, cfg=None, physical=False):
         entries.append((name, kind_by_name.get(name, "other"), x, y))
     if not entries:
         return None
-    scale = 1.0
-    if physical:
-        from .dpi import desktop_scale
+    from .dpi import desktop_scale
 
-        scale = desktop_scale()
+    scale = desktop_scale()
+    ratio = (1.0, 1.0)
+    if place is not None:
+        placed = place(entries, tuple(edge * scale for edge in DEFAULT_ICON_SIZE))
+        if placed is None:
+            return None
+        entries, ratio = placed
+    # 縦横の縮尺が違うときも、近さと余白は 1 つの値で決める。
+    spread = scale * (ratio[0] * ratio[1]) ** 0.5
     groups = areas_from_positions(
         entries,
-        link_distance=DEFAULT_LINK_DISTANCE * scale,
-        padding=round(DEFAULT_PADDING * scale),
-        icon_size=tuple(round(edge * scale) for edge in DEFAULT_ICON_SIZE),
+        link_distance=DEFAULT_LINK_DISTANCE * spread,
+        padding=round(DEFAULT_PADDING * spread),
+        icon_size=tuple(round(edge * scale * r)
+                        for edge, r in zip(DEFAULT_ICON_SIZE, ratio)),
     )
+    if not groups:
+        # 描く先に載るアイコンが無い（全部が別のモニターにあるなど）。
+        return None
     for group in groups:
         if group.get("name") in overrides:
             group["color"] = overrides[group["name"]]
@@ -151,21 +193,49 @@ def _positioned_groups(items, overrides, cfg=None, physical=False):
     return groups
 
 
-def _current_groups(cfg: dict, physical: bool = False) -> list:
+def _desktop_placer(cfg: dict, video: bool):
+    """実画素の座標を、静止画か動画の壁紙の座標に直す関数を返す。
+
+    モニターの並びが分からなければ、その関数は None を返す。ずれた場所に
+    描くより、位置に頼らない種類別のエリアの方がよいため。
+    """
+    def place(entries, icon_size):
+        from .positions import (
+            place_on_still,
+            place_on_video,
+            read_desktop_geometry,
+        )
+
+        geometry = read_desktop_geometry()
+        if geometry is None:
+            return None
+        if video:
+            return place_on_video(entries, geometry, icon_size)
+        return place_on_still(
+            entries, geometry, resolution(cfg, screen_size()), icon_size)
+
+    return place
+
+
+def _current_groups(cfg: dict, physical: bool = False, video: bool = False,
+                    icons=None) -> list:
     """現在のデスクトップ状態からエリア一覧を作る (描画はしない)。
 
     アイコンの実際の位置が読める環境では位置に合わせたエリアを、
     読めなければ種類別のエリアを使う。どちらの場合も、エリア定義の
     色に設定ファイルの色の上書き (colors、次いで areas の color) を
     反映し、各グループに enabled (エリアのオンオフ) を付ける。
-    physical は _positioned_groups を参照。
+    矩形の座標は描く先で決まる。既定は静止画・写真の画像の中、video は
+    動画の窓の中、physical は演出が使う仮想画面の実画素。
+    icons は _positioned_groups を参照。
     """
     from .areas import DEFAULT_AREAS, group_items
     from .scan import scan_desktop
 
     items = scan_desktop()
     overrides = color_overrides(cfg)
-    groups = _positioned_groups(items, overrides, cfg, physical)
+    place = None if physical else _desktop_placer(cfg, video)
+    groups = _positioned_groups(items, overrides, cfg, place, icons)
     if groups is not None:
         return groups
     grouped = group_items(items)
@@ -323,7 +393,7 @@ def _live_widget_args(cfg: dict, config_path=None) -> dict:
     }
 
 
-def build_wallpaper(config: dict | None = None) -> Path:
+def build_wallpaper(config: dict | None = None, icons=None) -> Path:
     """壁紙画像を作って保存し、保存先のパスを返す。
 
     エリアの決め方は _current_groups、見た目は _style_config に従う。
@@ -332,11 +402,12 @@ def build_wallpaper(config: dict | None = None) -> Path:
     render_wallpaper が画像オブジェクト (save を持つ) を返した場合は
     ここで設定の出力先へ保存する。パスのような物を返した場合は、
     描画側で保存済みとみなしてそのパスを返す。
+    icons は _positioned_groups を参照。
     """
     from .render import render_wallpaper
 
     cfg = config if config is not None else load_config()
-    groups = _current_groups(cfg)
+    groups = _current_groups(cfg, icons=icons)
     size = resolution(cfg, screen_size())
     style = _style_config(cfg)
     if widgets_config(cfg):
@@ -465,19 +536,21 @@ def _run_photoframe(cfg: dict, stop_event=None) -> int:
     )
 
 
-def _start_live(cfg: dict, config_path=None):
+def _start_live(cfg: dict, config_path=None, groups=None):
     """背景の動画で動く壁紙を始める。
 
     成功したら開始済みの LiveWallpaper を、始められなければ
-    LiveResult (ok=False) を返す。エリアは現在のデスクトップ状態
-    から作り、見た目は _style_config を渡す。widgets 節があれば、
+    LiveResult (ok=False) を返す。エリアは groups、省略時は現在の
+    デスクトップ状態から作り、見た目は _style_config を渡す。widgets 節があれば、
     静止画側と同じ widget_layer と更新間隔も渡す。
     """
     from .livewall import start_live_wallpaper
 
+    if groups is None:
+        groups = _current_groups(cfg, video=True)
     return start_live_wallpaper(
         background_video(cfg),
-        groups=_current_groups(cfg),
+        groups=groups,
         config=_style_config(cfg),
         **_live_widget_args(cfg, config_path),
     )
@@ -608,8 +681,8 @@ def _cmd_watch(args) -> int:
             _pump_live(live)
             print("動く壁紙の再生を始めました")
 
-    def refresh_static(success_message):
-        out = build_wallpaper(cfg)
+    def refresh_static(success_message, **options):
+        out = build_wallpaper(cfg, **options)
         result = _animated_apply(out, cfg)
         if result is not None and result.ok:
             print(f"{success_message}: {out}")
@@ -619,6 +692,8 @@ def _cmd_watch(args) -> int:
 
     if live is None:
         refresh_static("壁紙を設定しました")
+    icons = _IconReader()
+    icons.latest()
     print(
         f"デスクトップの変化を監視しています"
         f"（{interval} 秒間隔、Ctrl+C で終了）"
@@ -629,20 +704,22 @@ def _cmd_watch(args) -> int:
         if live is not None:
             from .livewall import LiveResult
 
+            # 位置を読めなければここで抜け、再生中の壁紙を残す。
+            groups = _current_groups(cfg, video=True, icons=icons)
             live.stop()
-            started = _start_live(cfg)
+            started = _start_live(cfg, groups=groups)
             if isinstance(started, LiveResult):
                 live = None
                 print(
                     f"動く壁紙を始し直せませんでした: {started.message}"
                 )
-                refresh_static("静止画の壁紙に切り替えました")
+                refresh_static("静止画の壁紙に切り替えました", icons=icons)
             else:
                 live = started
                 _pump_live(live)
                 print("変化を検出して動く壁紙を作り直しました")
             return
-        refresh_static("変化を検出して壁紙を更新しました")
+        refresh_static("変化を検出して壁紙を更新しました", icons=icons)
 
     try:
         watch_loop(on_change=on_change, interval=interval,
@@ -686,7 +763,7 @@ def _cmd_live(args) -> int:
         return 1
     session = LiveWallpaper(
         video,
-        groups=_current_groups(cfg),
+        groups=_current_groups(cfg, video=True),
         config=_style_config(cfg),
         **_live_widget_args(cfg, args.config),
     )
@@ -713,24 +790,26 @@ def _desktop_observer(cfg: dict):
     ファイルの状態だけではアイコンの移動に気付けないため、読めた位置も
     watch.Snapshot の形にそろえて足す。位置を一時的に読めない間
     （Explorer の再起動中など）は、最後に読めた位置のままとみなす。
+    返す関数の icons は位置の読み手で、エリアの作り直しと共有する。
     """
-    from .positions import read_icon_positions
     from .watch import snapshot
 
     ignore = _own_outputs(cfg)
-    icons = {}
+    reader = _IconReader()
+    known = {}
 
     def observe():
-        nonlocal icons
+        nonlocal known
         state = snapshot(ignore=ignore)
-        positions = read_icon_positions()
+        positions = reader.latest()
         if positions is not None:
-            icons = {
+            known = {
                 f"icon:{p['name']}:{p['x']}:{p['y']}": ("icon", p["x"], p["y"])
                 for p in positions
             }
-        return {**state, **icons}
+        return {**state, **known}
 
+    observe.icons = reader
     return observe
 
 
@@ -743,7 +822,7 @@ def _follow_desktop(session, cfg: dict, stop_event, observe, baseline):
     from .watch import watch_loop
 
     def on_change(_snapshot):
-        groups = _current_groups(cfg, physical=True)
+        groups = _current_groups(cfg, physical=True, icons=observe.icons)
         if not stop_event.is_set():
             session.update_groups(groups)
 
@@ -812,6 +891,10 @@ def _cmd_settings(args) -> int:
         print(f"設定画面を開けませんでした: {exc}")
         return 1
     return 0
+
+
+# 終了のとき、演出が自分の窓を片付けるのを待つ秒数。
+_QUIT_EFFECT_WAIT = 2.0
 
 
 class _WorkerBusyError(RuntimeError):
@@ -917,13 +1000,16 @@ class _TrayController:
         self._thread = None
         self._stop_event = None
 
-    def _stop_all(self):
-        # Send all stop signals before waiting on whichever backend was active.
+    def _signal_all(self):
         if self._stop_event is not None:
             self._stop_event.set()
         if self._pf_stop is not None:
             self._pf_stop.set()
         self._signal_effect_stop()
+
+    def _stop_all(self):
+        # Send all stop signals before waiting on whichever backend was active.
+        self._signal_all()
         self._stop_live()
         self._stop_photoframe()
         self._stop_static()
@@ -1239,10 +1325,12 @@ class _TrayController:
 
         build_lock = self._build_lock
 
+        icons = _IconReader()
+
         def on_change(_snapshot):
             with build_lock:
                 if not stop_event.is_set():
-                    out = build_wallpaper(cfg)
+                    out = build_wallpaper(cfg, icons=icons)
                     if not stop_event.is_set():
                         _animated_apply(out, cfg)
 
@@ -1261,6 +1349,7 @@ class _TrayController:
                     on_change(None)
                 except Exception as exc:
                     on_error(exc)
+            icons.latest()
             watch_loop(
                 on_change=on_change,
                 interval=watch_interval(cfg),
@@ -1274,7 +1363,25 @@ class _TrayController:
         self._thread.start()
 
     def quit(self):
-        self._stop_all()
+        """動いている物を止める。止まり切らなくても、終了は妨げない。
+
+        設定画面が開いている間は RuntimeError で断る。設定画面はトレイと
+        同じスレッドで動くため、終了の合図を設定画面が受け取ってしまう。
+        """
+        if self._settings_open:
+            raise RuntimeError("設定画面を閉じてから終了してください。")
+        self._signal_all()
+        effect = self._effect_thread
+        if effect is not None:
+            # 壁紙の窓は、作ったスレッドにしか片付けられない。
+            effect.join(timeout=_QUIT_EFFECT_WAIT)
+        for stop in (self._stop_live, self._stop_photoframe,
+                     self._stop_static, self._stop_effect):
+            try:
+                stop()
+            except _WorkerBusyError:
+                # 残ったスレッドは daemon なので、アプリと一緒に終わる。
+                _log.info("停止を待たずに終了します: %s", stop.__name__)
 
 
 @contextmanager
