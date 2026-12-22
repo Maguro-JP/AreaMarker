@@ -3,9 +3,9 @@ name: addd4e
 role: session
 repo: AreaMarker
 state: 作業中
-at: 2026-12-22 20:17（日本時間）
-ts: 1797938250
-left: 2
+at: 2026-12-22 21:24（日本時間）
+ts: 1797942259
+left: 1
 taken_by: 
 taken_at: 
 ---
@@ -23,15 +23,15 @@ taken_at:
 - ブランチ: claude/fervent-euler-x2d5nc
 - 先頭のコミット: 68f9502
 - push していないコミット: 0
-- コミットしていない変更: 2 ファイル（コンテナが替わると消える）
+- コミットしていない変更: 0 ファイル
 
 ## 残っている物
 - 未実装の指示: 1 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
 - 直していないバグ: 1 件（重い 1）
-- この 7 日にフックに差し戻された数: 40（pr_gate.py 12、done_check.py 7、background_first.py 6、agent_budget.py 5、reread_check.py 5、together_gate.py 2、ci_gate.py 1、squad_gate.py 1）
+- この 7 日にフックに差し戻された数: 46（pr_gate.py 12、done_check.py 10、background_first.py 6、reread_check.py 6、agent_budget.py 5、ci_gate.py 2、squad_gate.py 2、together_gate.py 2）
 
 ## main に入っていない作業のブランチ
-- 1 本、合計 13 コミット（main と比べた。新しい順）
-  - claude/realtime-effect-179793607526041: 先に 13 コミット、最後のコミットは 2026-12-22 20:08
+- 1 本、合計 19 コミット（main と比べた。新しい順）
+  - claude/realtime-effect-179793607526041: 先に 19 コミット、最後のコミットは 2026-12-22 21:24
 - 扱い: 捨てない・黙って上書きしない。先のコミットのタイトルと差分を読み、今の main に入っている物と入っていない物を分ける
