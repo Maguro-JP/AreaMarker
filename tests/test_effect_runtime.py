@@ -354,7 +354,7 @@ class EffectSessionTest(unittest.TestCase):
         times = []
 
         def note():
-            times.append((self.now, self.session._scene.sims[0].time))
+            times.append((self.now, self.session._scene.sim.time))
             return True
         self.play(self.frames(5), note, self.frames(120), note)
         (start, first), (end, last) = times
@@ -365,7 +365,7 @@ class EffectSessionTest(unittest.TestCase):
         seen = {}
 
         def crash():
-            seen.update(old=self.session.hwnd, sim=self.session._scene.sims[0])
+            seen.update(old=self.session.hwnd, sim=self.session._scene.sim)
             self.desktop.alive.clear()
             self.place = None
 
@@ -377,7 +377,7 @@ class EffectSessionTest(unittest.TestCase):
         def check():
             self.assertNotEqual(self.session.hwnd, seen["old"])
             self.assertEqual(self.desktop.parent[self.session.hwnd], PROGMAN + 10)
-            self.assertIs(self.session._scene.sims[0], seen["sim"])
+            self.assertIs(self.session._scene.sim, seen["sim"])
         # 戻るまで長くかかっても、失敗とは見なさない。
         self.play(self.frames(3), self.do(crash), self.after(20), self.do(back),
                   self.frames(10), self.do(check))
@@ -481,9 +481,25 @@ class EffectSessionTest(unittest.TestCase):
             made.append((old, ("古い絵",)))
             self.session._take_layers()
             put.assert_not_called()
-            made.append((scene.layout, ("今の絵",)))
+            made.append((scene.layout, animated_effects.AreaLayer((), ("今の絵",))))
             self.session._take_layers()
             put.assert_called_once_with("areas", ("今の絵",))
+
+    def test_areas_follow_the_origin_when_a_monitor_is_added_on_the_left(self):
+        """アイコンを読み直す前でも後でも、主モニターから見て同じ所に描く。"""
+        self.session.groups = [
+            {"name": "A", "items": ["x"], "rect": (100, 50, 300, 200)}, {"name": "B"}]
+        self.assertTrue(self.session.start().ok)
+        old = self.session._scene.layout
+        rect = lambda layout: self.session._groups_on(layout)[0]["rect"]
+        self.assertEqual(rect(old), (100, 50, 300, 200))
+        self.screens = [(0, 0, 640, 360), (-400, -20, 400, 380)]
+        new = self.session._screen_layout()
+        self.assertEqual(rect(new), (500, 70, 700, 220))
+        self.session.update_groups(
+            [{"name": "A", "items": ["x"], "rect": (510, 70, 710, 220)}])
+        self.assertEqual(rect(new), (510, 70, 710, 220))
+        self.assertEqual(rect(old), (110, 50, 310, 200))
 
     def test_time_asleep_is_not_counted_as_trouble(self):
         def fail():
@@ -531,7 +547,7 @@ class EffectSessionTest(unittest.TestCase):
         counts = []
 
         def note():
-            counts.append((self.session.frame_count, self.session._scene.sims[0].time))
+            counts.append((self.session.frame_count, self.session._scene.sim.time))
         self.play(
             self.frames(3), self.do(lambda: setattr(self, "hidden", True)), self.after(1.5),
             self.do(note), self.after(10), self.do(note),
@@ -560,22 +576,30 @@ class EffectSessionTest(unittest.TestCase):
         self.session.stop()          # 2 度目は何もしない
 
     def test_areas_are_replaced_without_restarting_the_motion(self):
-        sims = []
+        kept = {"name": "B", "items": ["x"], "rect": (300, 20, 400, 120)}
+        self.session.groups = [kept]
+        seen = []
 
         def change():
-            self.assertEqual(self.session._scene._tiles["areas"], ())
-            sims.append(self.session._scene.sims[0])
+            sim = self.session._scene.sim
+            self.assertEqual([body.panel.name for body in sim.bodies], ["B"])
+            seen.extend((sim, sim.bodies[0], sim.time))
             thread = threading.Thread(target=self.session.update_groups, args=([
-                {"name": "A", "items": ["x"], "rect": (10, 20, 210, 220)}],))
+                {"name": "A", "items": ["x"], "rect": (10, 20, 210, 220)}, kept],))
             thread.start()
             thread.join()
 
         def arrived():
             real_time.sleep(0.001)   # 別スレッドの描き終わりを待つ
-            tiles = self.session._scene._tiles["areas"]
-            return [(t.left, t.top) for t in tiles] == [(10, 20)]
-        self.play(self.frames(3), self.do(change), arrived, self.do(
-            lambda: self.assertIs(self.session._scene.sims[0], sims[0])))
+            bodies = self.session._scene.sim.bodies
+            return [body.panel.name for body in bodies] == ["A", "B"]
+
+        def check():
+            sim, body, time = seen
+            self.assertIs(self.session._scene.sim, sim)
+            self.assertIs(sim.bodies[1], body)
+            self.assertGreater(sim.time, time)
+        self.play(self.frames(3), self.do(change), arrived, self.do(check))
 
 
 class CreateWindowTest(unittest.TestCase):

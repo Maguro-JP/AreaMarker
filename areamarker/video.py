@@ -278,6 +278,46 @@ def area_rects(groups, width, height, config=None):
     }
 
 
+def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
+    """エリア 1 つの見出しと物の一覧を描く。place は (左, 上, 右)。
+
+    返すのは見出しの範囲 (左, 上, 右, 下)。
+    render_overlay と泡・ゼリーが、同じ文字の並べ方を使うための部品。
+    """
+    x0, y0, x1 = place
+    title_fill = _render._parse_color(cfg["title_color"], (255, 255, 255)) \
+        + (255,)
+    item_fill = _render._parse_color(cfg["item_color"], (225, 228, 235)) \
+        + (255,)
+    muted_fill = _render._parse_color(cfg["muted_color"], (160, 165, 178)) \
+        + (255,)
+    padding = int(cfg["padding"])
+    max_items = int(cfg["max_items"])
+    tx = x0 + padding
+    inner_w = (x1 - x0) - 2 * padding
+    y = y0 + padding
+    title_font = _render._font_for(name, title_size, bold=True)
+    heading = _render._fit_text(draw, name, title_font, inner_w)
+    draw.text((tx, y), heading, font=title_font, fill=title_fill)
+    title_box = draw.textbbox((tx, y), heading, font=title_font)
+    y += title_size + max(8, title_size // 3)
+    shown = items[:max_items]
+    line_h = item_size + max(6, item_size // 3)
+    for item_name in shown:
+        raw = "• " + item_name
+        item_font = _render._font_for(raw, item_size)
+        line = _render._fit_text(draw, raw, item_font, inner_w)
+        draw.text((tx, y), line, font=item_font, fill=item_fill)
+        y += line_h
+    rest = len(items) - len(shown)
+    if rest > 0:
+        more = f"+{rest}件"
+        draw.text((tx, y), more,
+                  font=_render._font_for(more, item_size),
+                  fill=muted_fill)
+    return title_box
+
+
 def render_overlay(groups, width, height, config=None):
     """エリアだけを透明な RGBA 画像に描く。
 
@@ -329,37 +369,9 @@ def render_overlay(groups, width, height, config=None):
                 width=outline_width if outline is not None else 1,
             )
 
-    title_fill = _render._parse_color(cfg["title_color"], (255, 255, 255)) \
-        + (255,)
-    item_fill = _render._parse_color(cfg["item_color"], (225, 228, 235)) \
-        + (255,)
-    muted_fill = _render._parse_color(cfg["muted_color"], (160, 165, 178)) \
-        + (255,)
-
-    padding = int(cfg["padding"])
-    max_items = int(cfg["max_items"])
     for x0, y0, x1, _y1, name, _color, items in panels:
-        tx = x0 + padding
-        inner_w = (x1 - x0) - 2 * padding
-        y = y0 + padding
-        title_font = _render._font_for(name, title_size, bold=True)
-        heading = _render._fit_text(draw, name, title_font, inner_w)
-        draw.text((tx, y), heading, font=title_font, fill=title_fill)
-        y += title_size + max(8, title_size // 3)
-        shown = items[:max_items]
-        line_h = item_size + max(6, item_size // 3)
-        for item_name in shown:
-            raw = "• " + item_name
-            item_font = _render._font_for(raw, item_size)
-            line = _render._fit_text(draw, raw, item_font, inner_w)
-            draw.text((tx, y), line, font=item_font, fill=item_fill)
-            y += line_h
-        rest = len(items) - len(shown)
-        if rest > 0:
-            more = f"+{rest}件"
-            draw.text((tx, y), more,
-                      font=_render._font_for(more, item_size),
-                      fill=muted_fill)
+        draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
+                        title_size, item_size)
     return overlay
 
 
