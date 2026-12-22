@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-from areamarker.watch import changed, diff, snapshot, watch_loop
+from areamarker.watch import RetryLater, changed, diff, snapshot, watch_loop
 
 
 def _touch(path: Path, text: str = "x", bump_seconds: int = 0) -> None:
@@ -174,6 +174,52 @@ class WatchLoopTest(unittest.TestCase):
         self._start()
         time.sleep(0.6)
         self.assertEqual(self.calls, [])
+
+    def _run_script(self, states, **options):
+        """observe が states を順に返す（例外なら出す）見張りを、尽きるまで回す。"""
+        script = iter(states)
+
+        def observe():
+            try:
+                state = next(script)
+            except StopIteration:
+                self.stop.set()
+                return last
+            if isinstance(state, Exception):
+                raise state
+            return state
+
+        last = states[-1]
+        options.setdefault("on_change", self.calls.append)
+        return watch_loop(interval=0.001, debounce=0, stop_event=self.stop,
+                          observe=observe, **options)
+
+    def test_read_error_is_reported_and_watching_goes_on(self) -> None:
+        error, errors = PermissionError("読めません"), []
+        self._run_script([error, {"a": 1}], baseline={}, on_error=errors.append)
+        self.assertEqual(errors, [error])
+        self.assertEqual(self.calls, [{"a": 1}])
+
+    def test_read_error_at_the_start_does_not_count_as_a_change(self) -> None:
+        errors = []
+        self._run_script([OSError("読めません"), {"a": 1}, {"a": 2}],
+                         on_error=errors.append)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(self.calls, [{"a": 2}])
+
+    def test_read_error_is_raised_without_on_error(self) -> None:
+        with self.assertRaises(PermissionError):
+            self._run_script([PermissionError("読めません"), {}], baseline={})
+
+    def test_retry_later_repeats_the_same_change(self) -> None:
+        def on_change(state):
+            self.calls.append(state)
+            if len(self.calls) == 1:
+                raise RetryLater("まだ反映できません")
+
+        # on_error を渡さなくても、見張りは止まらない。
+        self._run_script([{"a": 1}] * 20, baseline={}, on_change=on_change)
+        self.assertEqual(self.calls, [{"a": 1}] * 2)
 
     def test_requires_on_change(self) -> None:
         with self.assertRaises(ValueError):

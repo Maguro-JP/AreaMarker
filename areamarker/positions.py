@@ -8,8 +8,16 @@
   座標を読む。別プロセスのメモリを読む必要があるため、開けない・
   読めない場合は例外にせず ``None`` を返す（呼び出し側は種類別の
   固定エリアに落とす前提）。Windows 以外でも ``None`` を返す。
+* :func:`read_desktop_geometry` — モニターの並びを、実画素と、この
+  プロセスから見える大きさの両方で読む。
+* :func:`place_on_still` / :func:`place_on_video` — 読んだ座標を、
+  静止画の画像・動画の窓の座標に直す純粋関数。
 * :func:`areas_from_positions` — 座標を持つ物を近さでまとめて
   エリア化する純粋関数。プラットフォームに依存しない。
+
+読んだ座標は実画素で、全モニターを囲む矩形（仮想画面）の左上から
+測った値である。一方このアプリは、表示の拡大率（DPI）への対応を
+宣言していないため、画像や動画の窓は拡大率で割った大きさになる。
 
 注意: ``read_icon_positions`` の Windows 実装は、この開発環境
 （Linux）では実行できない。実機の Windows での位置読み取りは
@@ -21,6 +29,7 @@ from __future__ import annotations
 import math
 import logging
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -31,6 +40,10 @@ __all__ = [
     "PositionedItem",
     "read_icon_positions",
     "areas_from_positions",
+    "DesktopGeometry",
+    "read_desktop_geometry",
+    "place_on_still",
+    "place_on_video",
 ]
 
 #: アイコン同士を「近い」とみなす既定の距離（ピクセル、中心ではなく
@@ -181,6 +194,123 @@ def areas_from_positions(items_with_xy, link_distance=DEFAULT_LINK_DISTANCE,
         })
     groups.sort(key=lambda g: (g["rect"][1], g["rect"][0]))
     return groups
+
+
+# ---------------------------------------------------------------------------
+# 読んだ座標を、描く先の座標に直す
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DesktopGeometry:
+    """モニターの並び。2 つの一覧の同じ番号は同じモニターを指す。
+
+    physical は実画素、apparent はこのプロセスから見える大きさ。
+    要素は livewall.Monitor で、座標は主モニターの左上が (0, 0)。
+    """
+
+    physical: tuple
+    apparent: tuple
+
+
+def read_desktop_geometry():
+    """モニターの並びを読む。確かな値が得られなければ None。"""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        import ctypes
+
+        from .dpi import physical_pixels
+        from .livewall import enumerate_monitors
+
+        if not hasattr(ctypes.WinDLL("user32"), "SetThreadDpiAwarenessContext"):
+            # 実画素の大きさを聞く手段が無く、拡大率で割った値と区別できない。
+            return None
+        apparent = tuple(enumerate_monitors())
+        with physical_pixels():
+            physical = tuple(enumerate_monitors())
+    except Exception as exc:
+        _log.warning("モニターの並びを読めませんでした: %s", exc)
+        return None
+    if len(physical) != len(apparent) or _primary_index(physical) is None:
+        return None
+    return DesktopGeometry(physical, apparent)
+
+
+def _primary_index(monitors):
+    """主モニターの番号。Windows の決まりで、左上が (0, 0) にある物。"""
+    for index, monitor in enumerate(monitors):
+        if (monitor.x, monitor.y) == (0, 0):
+            return index
+    return None
+
+
+def _on_monitors(entries, monitors, icon_size):
+    """(名前, 種類, x, y) を、載っているモニターの番号とその中の座標に直す。
+
+    モニターの境目にあるアイコンは、重なりが一番広いモニターの物とする。
+    どのモニターにも重ならないアイコンは見えていないので除く。
+    """
+    left = min(m.x for m in monitors)
+    top = min(m.y for m in monitors)
+    width, height = icon_size
+    for name, kind, x, y in entries:
+        x, y = x + left, y + top
+
+        def overlap(index):
+            m = monitors[index]
+            return (max(0, min(x + width, m.right) - max(x, m.x))
+                    * max(0, min(y + height, m.bottom) - max(y, m.y)))
+
+        home = max(range(len(monitors)), key=overlap)
+        if overlap(home) > 0:
+            yield name, kind, home, x - monitors[home].x, y - monitors[home].y
+
+
+def place_on_still(entries, geometry, image_size, icon_size):
+    """アイコンの座標を、静止画の壁紙の画像の中の座標に直す。
+
+    Windows は 1 枚の画像を各モニターに 1 回ずつ映すので、画像全体が
+    主モニターに当たる。ほかのモニターのアイコンは、描くと主モニターの
+    無関係な場所にも映ってしまうため除く。
+
+    :param entries: ``(名前, 種類, x, y)`` の並び（実画素）。
+    :param image_size: 作る画像の ``(幅, 高さ)``。
+    :param icon_size: アイコン 1 個の大きさ（実画素）。
+    :returns: ``(直した entries, (横, 縦) の縮尺)``。
+    """
+    primary = _primary_index(geometry.physical)
+    screen = geometry.physical[primary]
+    ratio = (image_size[0] / screen.width, image_size[1] / screen.height)
+    placed = [
+        (name, kind, round(x * ratio[0]), round(y * ratio[1]))
+        for name, kind, home, x, y in _on_monitors(
+            entries, geometry.physical, icon_size)
+        if home == primary
+    ]
+    return placed, ratio
+
+
+def place_on_video(entries, geometry, icon_size):
+    """アイコンの座標を、動画の壁紙の窓の中の座標に直す。
+
+    動画の窓は全モニターを覆い、その左上が仮想画面の左上に当たる。
+    全モニターのアイコンを、このプロセスから見える大きさに縮めて置く。
+    モニターごとに拡大率が違ってもよいよう、モニターの中の位置で直す。
+
+    引数と返り値は :func:`place_on_still` と同じ。縮尺は主モニターの値。
+    """
+    ratios = [(a.width / p.width, a.height / p.height)
+              for p, a in zip(geometry.physical, geometry.apparent)]
+    left = min(m.x for m in geometry.apparent)
+    top = min(m.y for m in geometry.apparent)
+    placed = [
+        (name, kind,
+         round(x * ratios[home][0]) + geometry.apparent[home].x - left,
+         round(y * ratios[home][1]) + geometry.apparent[home].y - top)
+        for name, kind, home, x, y in _on_monitors(
+            entries, geometry.physical, icon_size)
+    ]
+    return placed, ratios[_primary_index(geometry.physical)]
 
 
 # ---------------------------------------------------------------------------

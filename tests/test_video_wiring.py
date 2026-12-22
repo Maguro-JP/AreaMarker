@@ -153,7 +153,7 @@ class WatchVideoTest(unittest.TestCase):
             return cli.main(["watch"])
 
     def test_watch_starts_live_and_restarts_on_change(self):
-        def start_live(cfg):
+        def start_live(cfg, **_):
             live = FakeLive()
             self.lives.append(live)
             return live
@@ -197,9 +197,16 @@ class LiveCommandTest(unittest.TestCase):
         # この環境 (Linux) では LiveWallpaper が始められないため、
         # 理由が出て終了コード 1 になる (Windows 実機では再生される)
         path = self._config_file({"background": "movie.mp4"})
-        with mock.patch.object(cli, "_current_groups", return_value=[]):
+        with mock.patch.object(cli, "_current_groups", return_value=[]) as groups:
             code = cli.main(["--config", path, "live"])
         self.assertEqual(code, 1)
+        self.assertTrue(groups.call_args.kwargs["video"])
+
+    def test_live_started_from_the_tray_uses_video_coordinates(self):
+        with mock.patch.object(cli, "_current_groups", return_value=[]) as groups, \
+             mock.patch("areamarker.livewall.start_live_wallpaper"):
+            cli._start_live({"background": "movie.mp4"})
+        self.assertTrue(groups.call_args.kwargs["video"])
 
 
 class TrayVideoTest(unittest.TestCase):
@@ -214,7 +221,7 @@ class TrayVideoTest(unittest.TestCase):
         self.controller = cli._TrayController(config_path)
         self.lives = []
 
-        def start_live(cfg):
+        def start_live(cfg, **_):
             live = FakeLive()
             self.lives.append(live)
             return live

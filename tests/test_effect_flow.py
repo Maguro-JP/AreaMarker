@@ -6,21 +6,20 @@ Windows の描画（LiveWallpaper）だけを偽物にする。
 """
 
 import contextlib
+import functools
 import io
 import json
 import logging
 import os
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from areamarker import cli, config, positions, settings, tray, watch
-from areamarker.livewall import LiveResult
+from areamarker.livewall import LiveResult, Monitor
 
 
 def wait_until(condition, timeout=5):
@@ -260,6 +259,19 @@ class BusyWorkerTest(FlowTestCase):
         self.release.set()
         self.tray._effect_thread.join(3)
 
+    def test_quit_does_not_wait_for_a_worker_that_never_ends(self):
+        with patch.object(cli, "_QUIT_EFFECT_WAIT", 0.05):
+            self.tray.quit()
+        self.assertTrue(self.sessions[0].stop_event.is_set())
+
+    def test_quit_gives_the_effect_time_to_clean_up(self):
+        # メニューの操作が待つ 0.5 秒より長く、終了が待つ時間より短い。
+        timer = threading.Timer(0.8, self.release.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.tray.quit()
+        self.assertEqual(self.sessions[0].calls[-1][0], "stop")
+
     def test_retry_in_the_window_applies_the_saved_setting(self):
         def retry(*_args, **_kwargs):
             self.finish_worker()
@@ -413,16 +425,143 @@ class DesktopFollowTest(FlowTestCase):
         self.assertFalse(watch.changed(first, unreadable))
         self.assertTrue(watch.changed(first, moved))
 
-    def test_only_effect_areas_follow_the_display_scale(self):
-        dpi = types.SimpleNamespace(desktop_scale=lambda: 2.0)
-        icons = self.icons(("a", 100, 100), ("b", 400, 100))
+    def test_unreadable_positions_keep_the_areas_until_readable_again(self):
+        """位置を読めない間の変化は、読めるようになってからエリアに入れる。"""
+        icons = self.icons(("a.txt", 50, 60))
+        readable = threading.Event()
+        readable.set()
+        reads = []
+
+        def read():
+            reads.append(readable.is_set())
+            return icons if readable.is_set() else None
+
+        cfg = {"watch_interval": 0.01}
+        session, stop = Mock(), threading.Event()
+        self.addCleanup(stop.set)
+        with patch.object(positions, "read_icon_positions", read), \
+             patch.object(watch, "watch_loop",
+                          functools.partial(watch.watch_loop, debounce=0.02)):
+            observe = cli._desktop_observer(cfg)
+            thread = cli._follow_desktop(session, cfg, stop, observe, observe())
+            readable.clear()
+            (self.desktop / "b.txt").write_text("b", encoding="utf-8")
+            wait_until(lambda: reads.count(False) > 20)
+            session.update_groups.assert_not_called()
+            readable.set()
+            wait_until(lambda: session.update_groups.called)
+            stop.set()
+            thread.join(2)
+        for call in session.update_groups.call_args_list:
+            self.assertIn("rect", call.args[0][0])
+
+
+class PlaceOnScreenTest(FlowTestCase):
+    """アイコンの位置（仮想画面の左上から測った実画素）を、描く先に合わせる。"""
+
+    def rects(self, *icons, monitors, apparent=None, scale=1.0, cfg=None, **kind):
+        apparent = apparent or monitors
+        geometry = positions.DesktopGeometry(
+            tuple(Monitor(*m) for m in monitors), tuple(Monitor(*m) for m in apparent))
+        primary = next(m for m in apparent if m[:2] == (0, 0))
+        entries = [{"name": n, "x": x, "y": y} for n, x, y in icons]
+        with patch.object(positions, "read_icon_positions", return_value=entries), \
+             patch.object(positions, "read_desktop_geometry", return_value=geometry), \
+             patch.object(cli, "screen_size", return_value=primary[2:]), \
+             patch("areamarker.dpi.desktop_scale", return_value=scale):
+            groups = cli._current_groups(cfg or {}, **kind)
+        return [g.get("rect") for g in groups]
+
+    def test_still_and_video_shrink_with_the_display_scale(self):
+        screen = dict(monitors=[(0, 0, 3840, 2160)], apparent=[(0, 0, 1920, 1080)], scale=2.0)
+        icons = ("a", 100, 100), ("b", 400, 100)
+        self.assertEqual(self.rects(*icons, **screen), [(26, 26, 300, 174)])
+        self.assertEqual(self.rects(*icons, **screen, video=True), [(26, 26, 300, 174)])
+        # 演出は実画素で描くので、縮めない。
+        self.assertEqual(self.rects(*icons, **screen, physical=True), [(52, 52, 600, 348)])
+
+    def test_still_uses_the_size_set_by_the_user(self):
+        rects = self.rects(("a", 960, 540), monitors=[(0, 0, 1920, 1080)],
+                           cfg={"width": 3840, "height": 1080})
+        # 余白 24 は、横 2 倍・縦 1 倍の中ほどの約 1.41 倍になる。
+        self.assertEqual(rects, [(1886, 506, 2106, 674)])
+
+    def test_still_shows_only_the_icons_on_the_primary_monitor(self):
+        monitors = [(0, 0, 1920, 1080), (-1280, -200, 1280, 1024)]
+        rects = self.rects(("left", 100, 300), ("main", 1380, 300), monitors=monitors)
+        self.assertEqual(rects, [(76, 76, 200, 224)])
+
+    def test_still_keeps_an_icon_across_the_edge_on_its_wider_side(self):
+        monitors = [(0, 0, 1920, 1080), (-1280, 0, 1280, 1080)]
+        self.assertEqual(self.rects(("a", 1270, 300), monitors=monitors),
+                         [(0, 276, 90, 424)])
+
+    def test_still_falls_back_when_no_icon_is_on_the_primary_monitor(self):
+        monitors = [(0, 0, 1920, 1080), (-1280, 0, 1280, 1080)]
+        self.assertEqual(set(self.rects(("a", 10, 10), monitors=monitors)), {None})
+
+    def test_video_covers_every_monitor_even_with_mixed_scales(self):
+        rects = self.rects(
+            ("left", 100, 300), ("main", 2020, 500),
+            monitors=[(0, 0, 3840, 2160), (-1920, 0, 1920, 1080)],
+            apparent=[(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)],
+            scale=2.0, video=True)
+        self.assertEqual(rects, [(1946, 226, 2070, 374), (76, 276, 200, 424)])
+
+    def test_unknown_geometry_uses_the_kind_grid(self):
+        icons = [{"name": "a", "x": 50, "y": 50}]
         with patch.object(positions, "read_icon_positions", return_value=icons), \
-             patch.dict(sys.modules, {"areamarker.dpi": dpi}):
-            still = cli._current_groups({})
+             patch.object(positions, "read_desktop_geometry", return_value=None):
+            for kind in ({}, {"video": True}):
+                self.assertFalse(any("rect" in g for g in cli._current_groups({}, **kind)))
             effect = cli._current_groups({}, physical=True)
-        self.assertEqual([g["rect"] for g in still],
-                         [(76, 76, 200, 224), (376, 76, 500, 224)])
-        self.assertEqual([g["rect"] for g in effect], [(52, 52, 600, 348)])
+        self.assertEqual([g["rect"] for g in effect], [(26, 26, 150, 174)])
+
+
+class KeepPositionedAreasTest(FlowTestCase):
+    """位置を一時的に読めないときに、静止画と動画の見張りも今の物を残す。"""
+
+    icons = [{"name": "a", "x": 50, "y": 50}]
+
+    def test_static_watch_waits_instead_of_building(self):
+        settings.save_form(self.form(), self.path)
+        changes = []
+
+        def watch_loop(on_change, stop_event, **_):
+            with patch.object(positions, "read_icon_positions", return_value=None):
+                try:
+                    on_change({})
+                except watch.RetryLater as exc:
+                    changes.append(exc)
+
+        def build(cfg, icons=None):
+            cli._current_groups(cfg, icons=icons)
+            return self.dir / "wall.png"
+
+        self.build.side_effect = build
+        with patch.object(positions, "read_icon_positions", return_value=self.icons), \
+             patch.object(watch, "watch_loop", watch_loop):
+            controller = self.controller()
+            controller.toggle_watch()
+            wait_until(lambda: changes)
+        self.applied.assert_called_once()
+
+    def test_live_watch_keeps_playing(self):
+        settings.save_form(self.form(background="a.mp4"), self.path)
+        live = Mock(pump_messages=None)
+
+        def watch_loop(on_change, **_):
+            with patch.object(positions, "read_icon_positions", return_value=None), \
+                 self.assertRaises(watch.RetryLater):
+                on_change({})
+            live.stop.assert_not_called()
+
+        with patch.object(positions, "read_icon_positions", return_value=self.icons), \
+             patch.object(cli, "_start_live", return_value=live) as start, \
+             patch.object(watch, "watch_loop", watch_loop), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["--config", str(self.path), "watch"]), 0)
+        start.assert_called_once()
 
 
 class TrayCommandFlowTest(FlowTestCase):
@@ -451,6 +590,36 @@ class TrayCommandFlowTest(FlowTestCase):
         log = self.dir / "Maguro-JP" / "AreaMarker" / cli.LOG_FILENAME
         self.assertIn("記録の確認", log.read_text(encoding="utf-8"))
         self.assertEqual(logging.getLogger("areamarker").handlers, [])
+
+    def test_saved_effect_starts_when_the_tray_is_ready(self):
+        settings.save_form(self.form(animated_effect="bubble"), self.path)
+
+        def run_tray(handlers, *, on_ready=None, **_):
+            self.assertEqual(self.sessions, [])
+            if on_ready is not None:
+                on_ready()
+            self.addCleanup(handlers[tray.ACTION_QUIT])
+            return tray.TrayResult(True, "終了")
+
+        self.run_main("--config", str(self.path), "tray", run_tray=run_tray)
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_quit_is_refused_while_settings_is_open(self):
+        settings.save_form(self.form(animated_effect="bubble"), self.path)
+        controller = self.controller()
+        controller.start_saved_effect()
+
+        def window(path, on_saved=None):
+            with self.assertRaisesRegex(
+                    RuntimeError, "^設定画面を閉じてから終了してください。$"):
+                controller.quit()
+            self.assertTrue(controller.watching)
+            self.assertFalse(self.sessions[0].stop_event.is_set())
+
+        with patch.object(settings, "open_settings", window):
+            controller.open_settings()
+        controller.quit()
+        self.assertFalse(controller.watching)
 
     def test_settings_window_cannot_be_opened_twice(self):
         controller = self.controller()

@@ -37,7 +37,8 @@ class Library:
 
 class TrayWin64Test(unittest.TestCase):
     def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False, watching=None,
-                  event=tray._WM_RBUTTONUP, before_popup=None, **options):
+                  event=tray._WM_RBUTTONUP, before_popup=None,
+                  handlers=None, **options):
         hwnd, module, icon = (0x123400000012, 0x234500000056, 0x678900000078) if wide_window else (0x12, 0x56, 0x78)
         menu = 0x567800000034
         wndproc = []
@@ -101,7 +102,8 @@ class TrayWin64Test(unittest.TestCase):
         ):
             # Keep the callback thunk alive just as run_tray does.
             winfun.side_effect = lambda *types: ctypes.CFUNCTYPE(*types)
-            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings")},
+            result = tray.run_tray({tray.ACTION_OPEN_SETTINGS: lambda: selected.append("settings"),
+                                    **(handlers or {})},
                                    watching=watching, **options)
         self.assertTrue(result.ok, result.message)
         self.assertEqual(destroyed, [menu])
@@ -141,6 +143,22 @@ class TrayWin64Test(unittest.TestCase):
         _, _, errors, selected = self.run_popup(on_ready=on_ready)
         self.assertEqual([e[1] for e in errors], ["開始できません"])
         self.assertEqual(selected, ["settings"])
+
+    def test_quit_ends_the_loop_unless_the_handler_refuses(self):
+        def refuse():
+            raise RuntimeError("設定画面を閉じてから終了してください。")
+
+        def ends(posted):
+            return tray._WM_DESTROY in [message for _, message, _, _ in posted]
+
+        _, posted, errors, _ = self.run_popup(command=tray.MENU_QUIT)
+        self.assertTrue(ends(posted))
+        self.assertEqual(errors, [])
+        _, posted, errors, _ = self.run_popup(
+            command=tray.MENU_QUIT, handlers={tray.ACTION_QUIT: refuse})
+        self.assertFalse(ends(posted))
+        self.assertEqual([e[1] for e in errors],
+                         ["設定画面を閉じてから終了してください。"])
 
     def test_wide_module_window_and_icon_handles_preserved(self):
         added, _, errors, selected = self.run_popup(wide_window=True)

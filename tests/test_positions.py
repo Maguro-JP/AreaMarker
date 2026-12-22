@@ -1,12 +1,18 @@
 """Tests for areamarker.positions (位置ベースのエリア化)."""
 
+import contextlib
+import ctypes
 import os
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from areamarker import dpi, livewall
 from areamarker.areas import DEFAULT_AREAS
 from areamarker.positions import (
     PositionedItem,
     areas_from_positions,
+    read_desktop_geometry,
     read_icon_positions,
 )
 from areamarker.render import render_wallpaper
@@ -129,6 +135,44 @@ class ReadIconPositionsTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "Windows では実機確認が必要")
     def test_returns_none_off_windows(self):
         self.assertIsNone(read_icon_positions())
+
+
+class ReadDesktopGeometryTest(unittest.TestCase):
+    """実画素の並びは、実画素で扱う間だけ読める値から取る。"""
+
+    def read(self, physical, apparent, supported=True):
+        aware = []
+
+        @contextlib.contextmanager
+        def physical_pixels():
+            aware.append(True)
+            yield
+            aware.pop()
+
+        user32 = SimpleNamespace(**(
+            {"SetThreadDpiAwarenessContext": None} if supported else {}))
+        with patch("sys.platform", "win32"), \
+             patch.object(ctypes, "WinDLL", return_value=user32, create=True), \
+             patch.object(dpi, "physical_pixels", physical_pixels), \
+             patch.object(livewall, "enumerate_monitors", lambda: [
+                 livewall.Monitor(*m) for m in (physical if aware else apparent)]):
+            return read_desktop_geometry()
+
+    def test_both_sizes_are_read(self):
+        geometry = self.read([(0, 0, 1920, 1080)], [(0, 0, 1280, 720)])
+        self.assertEqual(geometry.physical[0].width, 1920)
+        self.assertEqual(geometry.apparent[0].width, 1280)
+
+    def test_uncertain_geometry_is_none(self):
+        one, two = [(0, 0, 100, 100)], [(0, 0, 100, 100), (100, 0, 100, 100)]
+        self.assertIsNone(self.read([], []))
+        self.assertIsNone(self.read(two, one))
+        self.assertIsNone(self.read([(5, 5, 100, 100)], one))
+        self.assertIsNone(self.read(one, one, supported=False))
+
+    @unittest.skipIf(os.name == "nt", "Windows 以外でのみ検証")
+    def test_returns_none_off_windows(self):
+        self.assertIsNone(read_desktop_geometry())
 
 
 class RenderRectTest(unittest.TestCase):
