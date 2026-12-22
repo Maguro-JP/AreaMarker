@@ -96,6 +96,8 @@ class FlowTestCase(unittest.TestCase):
         for patcher in (
             patch("areamarker.livewall.LiveWallpaper", make_session),
             patch("areamarker.scan.default_desktop_paths", lambda: [self.desktop]),
+            # Windows で回しても、その PC の本物のアイコンを混ぜない。
+            patch.object(positions, "read_icon_positions", lambda: None),
             patch.object(cli, "build_wallpaper", self.build),
             patch.object(cli, "_animated_apply", self.applied),
         ):
@@ -570,6 +572,7 @@ class TrayCommandFlowTest(FlowTestCase):
         with patch.object(tray, "single_instance",
                           lambda: contextlib.nullcontext(first)), \
              patch.object(tray, "run_tray", run_tray or Mock(side_effect=AssertionError)), \
+             patch.object(cli, "_show_message", lambda text, icon: print(text)), \
              contextlib.redirect_stdout(out):
             return cli.main(list(argv)), out.getvalue()
 

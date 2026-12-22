@@ -65,7 +65,8 @@ class AreaLayerTest(unittest.TestCase):
                 counts = difference.histogram()
                 # 塗りと枠は丸めの差だけ。文字の縁だけは、透明な層へ描いてから
                 # 重ねるぶん少し違ってよい。
-                self.assertLess(sum(counts[4:]), 0.001 * 1920 * 1080)
+                # 縁の画素の数は、OS ごとに違うフォントの太さで変わる。
+                self.assertLess(sum(counts[4:]), 0.002 * 1920 * 1080)
                 self.assertLess(difference.getextrema()[1], 48)
 
     def test_an_area_stays_at_its_screen_position(self):
