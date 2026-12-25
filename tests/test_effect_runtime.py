@@ -175,6 +175,7 @@ class EffectSessionTest(unittest.TestCase):
         self.place = RAISED
         self.screens = [(0, 0, 640, 360)]
         self.now = 0.0
+        self.limit = 60.0        # 試験の時計での上限
         self.hidden = False
         self.steps = []          # コマごとに 1 つずつ呼ぶ
 
@@ -222,7 +223,7 @@ class EffectSessionTest(unittest.TestCase):
         self.now += 0.001
         self.now += self.desktop.waited
         self.desktop.waited = 0.0
-        if self.now > 60:
+        if self.now > self.limit:
             self.session._stop_event.set()
         elif self.steps and self.steps[0]():
             self.steps.pop(0)
@@ -242,6 +243,22 @@ class EffectSessionTest(unittest.TestCase):
         def step():
             goal or goal.append(self.session.frame_count + count)
             return self.session.frame_count >= goal[0]
+        return step
+
+    def until(self, done):
+        """別スレッドの仕事が届いて、done() が真になるのを待つ手。
+
+        試験の時計は 1 周で最大 1 秒進み、実際の時間より先に上限へ着く。
+        遅い PC で落ちないよう、待つ長さは実際の時間で 10 秒までにする。
+        """
+        started = []
+
+        def step():
+            started or started.append(real_time.monotonic())
+            if real_time.monotonic() - started[0] < 10:
+                self.limit = self.now + 60
+            real_time.sleep(0.001)
+            return done()
         return step
 
     def do(self, action):
@@ -576,10 +593,9 @@ class EffectSessionTest(unittest.TestCase):
             self.session.update_groups([dict(AREA[0], rect=(300, 20, 500, 220))])
 
         def faded():
-            real_time.sleep(0.001)   # 別スレッドの描き終わりを待つ
             return bool(fades) and fades[-1] == 1
         with patch.object(animated_effects.EffectScene, "draw", note):
-            self.play(self.after(5), self.do(change), faded)
+            self.play(self.after(5), self.do(change), self.until(faded))
         self.assertEqual(fades[0], 0)
         self.assertAlmostEqual(len(fades), 0.4 * 60, delta=5)
         self.assertLess(max(b - a for a, b in zip(fades, fades[1:])), 0.1)
@@ -697,7 +713,6 @@ class EffectSessionTest(unittest.TestCase):
                              expected)
 
         def arrived():
-            real_time.sleep(0.001)
             return shapes()[-1] is None
         big = Monitor(0, 0, 800, 600, id="one", primary=True)
         second = Monitor(800, 0, 640, 360, id="two")
@@ -711,7 +726,7 @@ class EffectSessionTest(unittest.TestCase):
                 self.do(lambda: change(big, second)), self.after(1.5),
                 self.do(lambda: visible([True, False])),
                 self.do(lambda: self.assertEqual(shapes(), [[(0, 0, 800, 600)]])),
-                self.do(gate.set), arrived, self.do(lambda: visible([True, True])))
+                self.do(gate.set), self.until(arrived), self.do(lambda: visible([True, True])))
 
     # -- 利用者の壁紙 --
 
@@ -790,7 +805,6 @@ class EffectSessionTest(unittest.TestCase):
             thread.join()
 
         def arrived():
-            real_time.sleep(0.001)   # 別スレッドの描き終わりを待つ
             bodies = self.session._scene.sims["bubble"].bodies
             return [body.panel.name for body in bodies] == ["A", "B"]
 
@@ -799,7 +813,7 @@ class EffectSessionTest(unittest.TestCase):
             self.assertIs(self.session._scene.sims["bubble"], sim)
             self.assertIs(sim.bodies[1], body)
             self.assertGreater(sim.time, time)
-        self.play(self.frames(3), self.do(change), arrived, self.do(check))
+        self.play(self.frames(3), self.do(change), self.until(arrived), self.do(check))
 
 
 class CreateWindowTest(unittest.TestCase):

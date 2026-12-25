@@ -53,6 +53,15 @@ jobs:
       - run: python -m unittest discover -s tests -p "test_settings_window.py" -v
       - run: python -m unittest discover -s tests -p "test_fonts.py" -v
       - run: python -m unittest discover -s tests -p "test_positions_win32.py" -v
+      # 動画の表示も確かめるため、ffmpeg を pip の配布物から用意する。
+      # imageio-ffmpeg は BSD-2-Clause。検査でだけ使い、アプリには同梱しない。
+      - name: Prepare ffmpeg
+        shell: pwsh
+        run: |
+          python -m pip install imageio-ffmpeg==0.6.0
+          $dir = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'ffmpeg')
+          Copy-Item (python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())") (Join-Path $dir 'ffmpeg.exe')
+          "$dir" >> $env:GITHUB_PATH
       - name: Every kind of display on the real desktop
         timeout-minutes: 3
         run: python -m tools.native_workerw_smoke --out smoke-captures
