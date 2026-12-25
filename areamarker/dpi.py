@@ -1,4 +1,4 @@
-"""画面の実画素と表示の拡大率（DPI）を扱う。
+"""画面を実画素で扱う（DPI への対応）。
 
 Windows は、DPI に対応すると宣言していないプログラムに、拡大率で割った
 小さい画面の大きさを教え、描いた絵をあとから引き伸ばす。physical_pixels()
@@ -15,7 +15,6 @@ import sys
 
 # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 と、それより古い版の同じ物。
 _PER_MONITOR_CONTEXTS = (-4, -3)
-_BASE_DPI = 96
 
 
 def _load_user32():
@@ -27,12 +26,6 @@ def _load_user32():
         return None
     user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
     user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
-    user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-    user32.FindWindowW.restype = ctypes.c_void_p
-    user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
-    user32.GetDpiForWindow.restype = ctypes.c_uint
-    user32.GetDpiForSystem.argtypes = []
-    user32.GetDpiForSystem.restype = ctypes.c_uint
     return user32
 
 
@@ -55,21 +48,3 @@ def physical_pixels():
     finally:
         if previous:
             user32.SetThreadDpiAwarenessContext(previous)
-
-
-def desktop_scale() -> float:
-    """デスクトップの拡大率を返す（100% は 1.0、150% は 1.5）。
-
-    アイコンの間隔は Explorer が決めるので、Explorer の窓（Progman）の
-    DPI を先に見る。分からないときは Windows 全体の DPI、それも駄目なら
-    1.0 とする。
-    """
-    user32 = _load_user32()
-    if user32 is None:
-        return 1.0
-    progman = user32.FindWindowW("Progman", None)
-    dpi = user32.GetDpiForWindow(progman) if progman else 0
-    if not dpi:
-        with physical_pixels():
-            dpi = user32.GetDpiForSystem()
-    return dpi / _BASE_DPI if dpi else 1.0

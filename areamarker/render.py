@@ -35,6 +35,7 @@ Style options understood by :func:`render_wallpaper`'s ``config``
   keeps the legacy ``fill_alpha``.
 * ``fill_enabled`` / ``border_enabled``: switch the panel fill and
   the panel border on or off independently.
+* ``text_enabled``: draw the area names and the item lists.
 * ``border_color``: one colour for every border; ``None`` uses each
   area's own colour.
 * ``border_width``: border thickness; ``None`` keeps
@@ -86,6 +87,7 @@ DEFAULT_CONFIG = {
     "border_color": None,         # one border colour (None -> area colour)
     "border_width": None,         # border thickness (None -> outline_width)
     "border_opacity": None,       # border opacity percent (None -> outline_alpha)
+    "text_enabled": True,         # draw area names and item lists
     "max_items": 12,              # item names drawn per area
     "title_size": None,           # None -> derived from height
     "item_size": None,            # None -> derived from height
@@ -303,8 +305,7 @@ def backdrop(width, height, config=None):
     """Return the picture behind the areas as an RGB image.
 
     The background image cover-fitted to the size when there is a usable
-    one, a plain colour otherwise.  The still wallpaper and the moving
-    effects both draw on top of this, so they share one background.
+    one, a plain colour otherwise.
     """
     cfg = dict(DEFAULT_CONFIG)
     if config:
@@ -364,6 +365,112 @@ def _fit_text(draw, text, font, max_width):
     return text[:lo] + ellipsis
 
 
+def _layout_panels(groups, width, height, config=None):
+    """エリアのパネル配置を決め、(cfg, panels) を返す（純粋関数）。
+
+    panels は (x0, y0, x1, y1, 名前, 色, 物の並び) の並び。
+    描画と area_rects の両方がこの配置を使うため、描くエリアと、
+    ウィジェットの area 配置は必ず一致する。
+    """
+    cfg = dict(DEFAULT_CONFIG)
+    if config:
+        cfg.update(config)
+    width = int(width)
+    height = int(height)
+
+    normalised = []
+    for index, group in enumerate(groups or ()):
+        name, color, items, rect, enabled = _normalise_group(
+            group, index
+        )
+        if items and enabled:
+            normalised.append((name, color, items, rect))
+
+    margin = int(cfg["margin"])
+    gap = int(cfg["gap"])
+    # rect を持つグループはその位置に、残りは格子に描く。
+    grid_total = sum(1 for entry in normalised if entry[3] is None)
+    cols = rows = 0
+    cell_w = cell_h = 0.0
+    if grid_total:
+        cols = max(1, math.ceil(
+            math.sqrt(grid_total * width / max(1, height))))
+        rows = math.ceil(grid_total / cols)
+        cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
+        cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
+
+    panels = []
+    grid_i = 0
+    for name, color, items, rect in normalised:
+        if rect is not None:
+            x0, y0, x1, y1 = _clamp_rect(rect, width, height)
+        else:
+            col, row = grid_i % cols, grid_i // cols
+            grid_i += 1
+            x0 = margin + col * (cell_w + gap)
+            y0 = margin + row * (cell_h + gap)
+            x1, y1 = x0 + cell_w, y0 + cell_h
+        panels.append((x0, y0, x1, y1, name, color, items))
+    return cfg, panels
+
+
+def area_rects(groups, width, height, config=None):
+    """エリア名 -> パネル矩形 (x0, y0, x1, y1) の対応を返す（純粋関数）。
+
+    配置は描画と同じ規則（_layout_panels を共用）。
+    ウィジェットの area 配置が使う。
+    """
+    return _named_rects(_layout_panels(groups, width, height, config)[1])
+
+
+def _named_rects(panels):
+    return {
+        name: (int(round(x0)), int(round(y0)),
+               int(round(x1)), int(round(y1)))
+        for x0, y0, x1, y1, name, _color, _items in panels
+    }
+
+
+def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
+    """エリア 1 つの見出しと物の一覧を描く。place は (左, 上, 右)。
+
+    返すのは見出しの範囲 (左, 上, 右, 下)。
+    壁紙のファイルとデスクトップの表示が、同じ並べ方を使うための部品。
+    """
+    x0, y0, x1 = place
+    title_fill = _parse_color(cfg["title_color"], (255, 255, 255)) \
+        + (255,)
+    item_fill = _parse_color(cfg["item_color"], (225, 228, 235)) \
+        + (255,)
+    muted_fill = _parse_color(cfg["muted_color"], (160, 165, 178)) \
+        + (255,)
+    padding = int(cfg["padding"])
+    max_items = int(cfg["max_items"])
+    tx = x0 + padding
+    inner_w = (x1 - x0) - 2 * padding
+    y = y0 + padding
+    title_font = _font_for(name, title_size, bold=True)
+    heading = _fit_text(draw, name, title_font, inner_w)
+    draw.text((tx, y), heading, font=title_font, fill=title_fill)
+    title_box = draw.textbbox((tx, y), heading, font=title_font)
+    y += title_size + max(8, title_size // 3)
+    shown = items[:max_items]
+    line_h = item_size + max(6, item_size // 3)
+    for item_name in shown:
+        raw = "• " + item_name
+        item_font = _font_for(raw, item_size)
+        line = _fit_text(draw, raw, item_font, inner_w)
+        draw.text((tx, y), line, font=item_font, fill=item_fill)
+        y += line_h
+    rest = len(items) - len(shown)
+    if rest > 0:
+        more = f"+{rest}件"
+        draw.text((tx, y), more,
+                  font=_font_for(more, item_size),
+                  fill=muted_fill)
+    return title_box
+
+
 def render_wallpaper(groups, width, height, config=None):
     """Render the area layout as a wallpaper image.
 
@@ -378,17 +485,9 @@ def render_wallpaper(groups, width, height, config=None):
         ``border_opacity``).
     :returns: a :class:`PIL.Image.Image` in RGB mode.
     """
-    cfg = dict(DEFAULT_CONFIG)
-    if config:
-        cfg.update(config)
     width = int(width)
     height = int(height)
-
-    normalised = []
-    for index, group in enumerate(groups or ()):
-        name, color, items, rect, enabled = _normalise_group(group, index)
-        if items and enabled:
-            normalised.append((name, color, items, rect))
+    cfg, placed = _layout_panels(groups, width, height, config)
 
     image = backdrop(width, height, cfg)
     draw = ImageDraw.Draw(image)
@@ -396,24 +495,10 @@ def render_wallpaper(groups, width, height, config=None):
     title_size = cfg["title_size"] or max(20, height // 34)
     item_size = cfg["item_size"] or max(15, height // 52)
 
-    if not normalised:
+    if not placed:
         _draw_empty_message(draw, width, height, cfg,
                             title_size, item_size)
         return image
-
-    margin = int(cfg["margin"])
-    gap = int(cfg["gap"])
-    # Groups with a rect are drawn at their own position; only the
-    # remaining groups share the grid.
-    grid_total = sum(1 for entry in normalised if entry[3] is None)
-    cols = rows = 0
-    cell_w = cell_h = 0.0
-    if grid_total:
-        cols = max(1, math.ceil(
-            math.sqrt(grid_total * width / max(1, height))))
-        rows = math.ceil(grid_total / cols)
-        cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
-        cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
 
     fill_alpha = int(cfg["fill_alpha"])
     if cfg.get("area_opacity") is not None:
@@ -432,17 +517,7 @@ def render_wallpaper(groups, width, height, config=None):
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    panels = []
-    grid_i = 0
-    for name, color, items, rect in normalised:
-        if rect is not None:
-            x0, y0, x1, y1 = _clamp_rect(rect, width, height)
-        else:
-            col, row = grid_i % cols, grid_i // cols
-            grid_i += 1
-            x0 = margin + col * (cell_w + gap)
-            y0 = margin + row * (cell_h + gap)
-            x1, y1 = x0 + cell_w, y0 + cell_h
+    for x0, y0, x1, y1, _name, color, _items in placed:
         fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
         outline = None
         if cfg["border_enabled"]:
@@ -457,44 +532,18 @@ def render_wallpaper(groups, width, height, config=None):
                 outline=outline,
                 width=outline_width if outline is not None else 1,
             )
-        panels.append((x0, y0, x1, y1, name, items))
     image = Image.alpha_composite(image.convert("RGBA"), overlay) \
         .convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    padding = int(cfg["padding"])
-    max_items = int(cfg["max_items"])
-    for x0, y0, x1, _y1, name, items in panels:
-        tx = x0 + padding
-        inner_w = (x1 - x0) - 2 * padding
-        y = y0 + padding
-        title_font = _font_for(name, title_size, bold=True)
-        heading = _fit_text(draw, name, title_font, inner_w)
-        draw.text((tx, y), heading, font=title_font,
-                  fill=cfg["title_color"])
-        y += title_size + max(8, title_size // 3)
-        shown = items[:max_items]
-        line_h = item_size + max(6, item_size // 3)
-        for item_name in shown:
-            raw = "• " + item_name
-            item_font = _font_for(raw, item_size)
-            line = _fit_text(draw, raw, item_font, inner_w)
-            draw.text((tx, y), line, font=item_font,
-                      fill=cfg["item_color"])
-            y += line_h
-        rest = len(items) - len(shown)
-        if rest > 0:
-            more = f"+{rest}件"
-            draw.text((tx, y), more,
-                      font=_font_for(more, item_size),
-                      fill=cfg["muted_color"])
+    if cfg["text_enabled"]:
+        for x0, y0, x1, _y1, name, _color, items in placed:
+            draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
+                            title_size, item_size)
 
     widget_layer = cfg.get("widget_layer")
     if callable(widget_layer):
-        area_rects = {name: (int(round(x0)), int(round(y0)),
-                             int(round(x1)), int(round(y1)))
-                      for x0, y0, x1, y1, name, _items in panels}
-        widget_layer(image, area_rects)
+        widget_layer(image, _named_rects(placed))
     return image
 
 

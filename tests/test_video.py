@@ -1,16 +1,17 @@
 """video.py の試験。
 
-ffmpeg がこの環境にあるので、小さな動画を生成して取り出しまで
-確かめる。ffmpeg が無い環境では、その試験は飛ばし、純粋な部分と
-「不在時に理由を返して落ちないこと」だけを確かめる。
+ffmpeg があれば小さな動画を作り、取り出しまで確かめる。無い環境では
+その試験を飛ばし、受け取り方と進み方、理由の伝え方だけを確かめる。
 """
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -25,11 +26,6 @@ from areamarker import config as config_mod
 from areamarker import video
 
 FFMPEG = shutil.which("ffmpeg")
-
-GROUPS = [
-    {"name": "仕事", "color": "#4287f5",
-     "items": ["a.txt", "b.txt"]},
-]
 
 
 def make_tiny_video(path, seconds=1, rate=10, size="64x48"):
@@ -62,114 +58,193 @@ class ProbeTest(unittest.TestCase):
         self.assertTrue(result.reason)
 
 
-class PlanFramesTest(unittest.TestCase):
-    def test_interval_is_one_over_fps(self):
-        plan = video.plan_frames(["a.png", "b.png"], fps=10)
-        self.assertEqual(plan.interval, 0.1)
-        self.assertEqual(plan.paths, ("a.png", "b.png"))
-        self.assertEqual(len(plan), 2)
-        plan = video.plan_frames([], fps=4)
-        self.assertEqual(plan.interval, 0.25)
-        self.assertEqual(len(plan), 0)
-
-    def test_invalid_fps(self):
-        for bad in (0, -5, "fast", None, True):
-            with self.assertRaises(ValueError):
-                video.plan_frames(["a.png"], fps=bad)
+def bmp_stream(*images):
+    """ffmpeg が書き出すのと同じ、続けて並べた 32bit の BMP。"""
+    stream = b""
+    for image in images:
+        # ffmpeg の出力は、上からの並びを vflip で実現している。
+        flipped = image.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        buffer = io.BytesIO()
+        flipped.convert("RGBA").save(buffer, "BMP")
+        stream += buffer.getvalue()
+    return io.BytesIO(stream)
 
 
-class IsVideoFileTest(unittest.TestCase):
-    def test_extensions(self):
-        self.assertTrue(video.is_video_file("bg.mp4"))
-        self.assertTrue(video.is_video_file(Path("bg.MOV")))
-        self.assertFalse(video.is_video_file("bg.png"))
-        self.assertFalse(video.is_video_file(None))
+class ReadFrameTest(unittest.TestCase):
+    def test_frames_follow_each_other(self):
+        first = Image.new("RGB", (3, 2), (10, 20, 30))
+        first.putpixel((2, 0), (200, 100, 50))
+        pipe = bmp_stream(first, Image.new("RGB", (4, 5), (1, 2, 3)))
+        frame = video.read_frame(pipe)
+        self.assertEqual((frame.width, frame.height), (3, 2))
+        # 上の行の左から、BGRA の順。
+        self.assertEqual(bytes(frame.data[:3]), bytes((30, 20, 10)))
+        self.assertEqual(bytes(frame.data[8:11]), bytes((50, 100, 200)))
+        frame = video.read_frame(pipe)
+        self.assertEqual((frame.width, frame.height), (4, 5))
+        self.assertIsNone(video.read_frame(pipe))
+
+    def test_cut_off_and_foreign_data(self):
+        whole = bmp_stream(Image.new("RGB", (8, 8))).getvalue()
+        self.assertIsNone(video.read_frame(io.BytesIO(whole[:-10])))
+        with self.assertRaises(video.VideoError):
+            video.read_frame(io.BytesIO(b"x" * 200))
 
 
-class CompositeTest(unittest.TestCase):
-    def test_overlay_applied_and_background_kept(self):
-        red = Image.new("RGB", (200, 120), (255, 0, 0))
-        blue = Image.new("RGB", (200, 120), (0, 0, 255))
-        out = video.composite_frames([red, blue], GROUPS)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(out[0].size, (200, 120))
-        # パネルの外（余白の隅）は元のフレームの色のまま
-        self.assertEqual(out[0].getpixel((2, 2)), (255, 0, 0))
-        self.assertEqual(out[1].getpixel((2, 2)), (0, 0, 255))
-        # パネルの中は元の色と違う（エリアが重なっている）。
-        # 1 エリアのときのパネルは左上のセル（x 32..88, y 32..88）。
-        self.assertNotEqual(out[0].getpixel((60, 60)), (255, 0, 0))
+class StreamTest(unittest.TestCase):
+    """コマを取り出す側と描く側の、進み方の決まり。"""
 
-    def test_inputs_not_mutated_and_paths_accepted(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "f.png"
-            Image.new("RGB", (120, 80), (10, 20, 30)).save(path)
-            out = video.composite_frames([path], GROUPS)
-            self.assertEqual(len(out), 1)
-            self.assertEqual(out[0].size, (120, 80))
+    def test_frames_come_at_the_rate_of_the_video(self):
+        stream = video.VideoStream("movie.mp4", (64, 48))
+        stream._gap = 0.1
+        for value in ("one", "two"):
+            stream._frames.put(value)
+        self.assertEqual(stream.frame(5.0), "one")
+        self.assertIsNone(stream.frame(5.05))
+        self.assertEqual(stream.frame(5.11), "two")
+        self.assertAlmostEqual(stream.due, 5.2)
+        # 続きがまだ届いていないだけなら、止まった扱いにしない。
+        self.assertIsNone(stream.frame(5.3))
+        self.assertFalse(stream.failed)
 
-    def test_empty_frames_and_empty_groups(self):
-        self.assertEqual(video.composite_frames([], GROUPS), [])
-        frame = Image.new("RGB", (80, 60), (1, 2, 3))
-        out = video.composite_frames([frame], [])
-        self.assertEqual(out[0].getpixel((40, 30)), (1, 2, 3))
+    def test_long_rest_is_not_made_up_for(self):
+        stream = video.VideoStream("movie.mp4", (64, 48))
+        stream._gap = 0.1
+        for value in ("one", "two"):
+            stream._frames.put(value)
+        stream.frame(5.0)
+        self.assertEqual(stream.frame(60.0), "two")
+        self.assertAlmostEqual(stream.due, 60.1)
 
-    def test_overlay_transparency(self):
-        overlay = video.render_overlay(GROUPS, 200, 120)
-        self.assertEqual(overlay.mode, "RGBA")
-        self.assertEqual(overlay.getpixel((2, 2))[3], 0)
-        # パネルの内側（左上のセル x 32..88, y 32..88）には色がある
-        self.assertGreater(overlay.getpixel((60, 60))[3], 0)
-        empty = video.render_overlay([], 200, 120)
-        self.assertEqual(empty.getpixel((60, 60))[3], 0)
+    def fail(self, path):
+        errors = []
+        stream = video.VideoStream(path, (64, 48), on_error=errors.append)
+        self.addCleanup(stream._thread.join, 10)
+        self.addCleanup(stream.stop)
+        stream.start()
+        wait_until(lambda: errors)
+        self.assertTrue(stream.failed)
+        self.assertIn("動画を再生できません", errors[0])
+        time.sleep(0.1)
+        self.assertEqual(len(errors), 1)
+        return stream, errors[0]
+
+    def test_missing_file_is_told_once_while_waiting(self):
+        with mock.patch.object(video, "RETRY_INTERVAL", 0.01):
+            stream, reason = self.fail("/no/such/movie.mp4")
+            self.assertIn("動画ファイルがありません", reason)
+            stream.stop()
+            stream._thread.join(5)
+        self.assertFalse(stream._thread.is_alive())
+
+    def test_missing_ffmpeg_is_one_reason_for_every_video(self):
+        reasons = set()
+        with mock.patch.object(video.shutil, "which", return_value=None):
+            for _ in range(2):
+                with tempfile.NamedTemporaryFile(suffix=".mp4") as movie:
+                    stream, reason = self.fail(movie.name)
+                    stream._thread.join(5)
+                self.assertFalse(stream._thread.is_alive())
+                reasons.add(reason)
+        reason, = reasons
+        self.assertIn("ffmpeg が見つかりません", reason)
+
+
+def wait_until(done, seconds=20):
+    until = time.monotonic() + seconds
+    while not done():
+        if time.monotonic() > until:
+            raise AssertionError("時間内に終わらない")
+        time.sleep(0.01)
 
 
 @unittest.skipUnless(FFMPEG, "ffmpeg が無い環境では飛ばす")
-class ExtractFramesTest(unittest.TestCase):
+class DecodeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.video_path = Path(self.tmp.name) / "tiny.mp4"
-        make_tiny_video(self.video_path)
+        self.path = Path(self.tmp.name) / "tiny.mp4"
+        make_tiny_video(self.path, rate=10, size="64x48")
 
-    def test_extract_frames(self):
-        out_dir = Path(self.tmp.name) / "frames"
-        frames = video.extract_frames(
-            self.video_path, out_dir, fps=5, width=64, height=48,
-        )
-        self.assertTrue(3 <= len(frames) <= 7)
-        for frame in frames:
-            self.assertTrue(Path(frame).is_file())
-            with Image.open(frame) as image:
-                self.assertEqual(image.size, (64, 48))
+    def play(self, frames, box=(64, 48), **options):
+        errors = []
+        stream = video.VideoStream(
+            self.path, box, on_error=errors.append, **options)
+        stream.start()
+        self.addCleanup(stream._thread.join, 10)
+        self.addCleanup(stream.stop)
+        found, until = [], time.monotonic() + 20
+        while len(found) < frames and time.monotonic() < until:
+            # 時計を進めて、待たずに続きを受け取る。
+            frame = stream.frame(float("inf") if stream.due else 0.0)
+            if frame is None:
+                time.sleep(0.01)
+            else:
+                found.append(frame)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(found), frames)
+        return stream, found
 
-    def test_extract_missing_video(self):
-        with self.assertRaises(video.VideoError):
-            video.extract_frames(
-                Path(self.tmp.name) / "nope.mp4",
-                Path(self.tmp.name) / "frames",
-            )
+    def test_plays_past_the_end(self):
+        # 1 秒で 10 コマの動画から、2 周目の分まで続けて受け取れる。
+        stream, frames = self.play(25)
+        self.assertAlmostEqual(stream._gap, 0.1)
+        blue, green, red = frames[-1].data[:3]
+        self.assertGreater(red, 200)
+        self.assertLess(max(blue, green), 40)
+        self.assertLessEqual(stream._frames.qsize(), video.QUEUED)
+        stream.stop()
+        stream._thread.join(10)
+        self.assertFalse(stream._thread.is_alive())
 
-    def test_extract_without_ffmpeg(self):
-        with mock.patch.object(video.shutil, "which", return_value=None):
-            with self.assertRaises(video.VideoError):
-                video.extract_frames(
-                    self.video_path, Path(self.tmp.name) / "frames",
-                )
+    def test_large_video_is_shrunk_to_cover_the_screen(self):
+        make_tiny_video(self.path, size="640x360")
+        _stream, frames = self.play(1, box=(100, 100))
+        self.assertEqual(frames[0].height, 100)
+        self.assertGreaterEqual(frames[0].width, 100)
 
-    def test_render_video_frames_end_to_end(self):
-        # エリア描画の余白（margin 32）が入る大きさで確かめる。
-        # それより小さいフレームでは render_wallpaper と同様に描けない。
-        big = Path(self.tmp.name) / "big.mp4"
-        make_tiny_video(big, size="320x240")
-        out_dir = Path(self.tmp.name) / "composited"
-        plan = video.render_video_frames(
-            big, GROUPS, out_dir, fps=5, width=320, height=240,
-        )
-        self.assertEqual(plan.interval, 0.2)
-        self.assertTrue(len(plan) >= 3)
-        for path in plan.paths:
-            self.assertTrue(Path(path).is_file())
+    def test_size_of_a_frame_is_bounded_whatever_its_shape(self):
+        limit = 40_000
+        with mock.patch.object(video, "LARGEST", limit):
+            for size, box in (("360x640", (640, 360)), ("360x640", (360, 640)),
+                              ("640x360", (640, 360)), ("120x900", (640, 360))):
+                with self.subTest(size=size, box=box):
+                    make_tiny_video(self.path, size=size)
+                    _stream, (frame,) = self.play(1, box=box)
+                    width, height = map(int, size.split("x"))
+                    self.assertLessEqual(frame.width * frame.height, limit * 1.02)
+                    self.assertGreater(frame.width * frame.height, limit * 0.95)
+                    self.assertAlmostEqual(
+                        frame.width / frame.height, width / height, delta=0.02)
+
+    def test_file_that_appears_later_is_played(self):
+        waiting = self.path.with_name("later.mp4")
+        errors = []
+        with mock.patch.object(video, "RETRY_INTERVAL", 0.05):
+            stream = video.VideoStream(waiting, (64, 48), on_error=errors.append)
+            self.addCleanup(stream._thread.join, 10)
+            self.addCleanup(stream.stop)
+            stream.start()
+            wait_until(lambda: errors)
+            self.path.rename(waiting)
+            wait_until(lambda: stream.frame(0.0) is not None)
+        self.assertFalse(stream.failed)
+        self.assertEqual(len(errors), 1)
+
+    def test_small_video_keeps_its_size_and_rate_can_be_limited(self):
+        stream, frames = self.play(1, box=(1920, 1080), fps=5)
+        self.assertEqual((frames[0].width, frames[0].height), (64, 48))
+        self.assertAlmostEqual(stream._gap, 0.2)
+
+    def test_broken_file(self):
+        self.path.write_bytes(b"not a movie" * 100)
+        errors = []
+        stream = video.VideoStream(
+            self.path, (64, 48), on_error=errors.append)
+        stream.start()
+        stream._thread.join(20)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(stream.failed)
 
 
 class ConfigVideoTest(unittest.TestCase):
@@ -185,8 +260,9 @@ class ConfigVideoTest(unittest.TestCase):
     def test_defaults(self):
         cfg = config_mod.default_config()
         self.assertIsNone(cfg["background"])
-        self.assertEqual(cfg["video_fps"], config_mod.DEFAULT_VIDEO_FPS)
-        self.assertEqual(config_mod.video_fps({}), 10.0)
+        # 枚数を決めなければ、動画そのままの速さで流す。
+        self.assertIsNone(config_mod.video_fps(cfg))
+        self.assertIsNone(config_mod.video_fps({}))
         self.assertIsNone(config_mod.background_video({}))
 
     def test_video_background_and_fps_loaded(self):
@@ -207,7 +283,7 @@ class ConfigVideoTest(unittest.TestCase):
     def test_invalid_video_fps_falls_back(self):
         path = self.write_config({"video_fps": -3})
         cfg = config_mod.load_config(path)
-        self.assertEqual(config_mod.video_fps(cfg), 10.0)
+        self.assertIsNone(config_mod.video_fps(cfg))
 
 
 if __name__ == "__main__":

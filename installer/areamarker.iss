@@ -3,7 +3,7 @@
 ; 使い方:
 ;   PyInstaller のビルド成果物 (dist\AreaMarker\ 一式) がある状態で、
 ;   リポジトリのルートから次のようにコンパイルする。
-;     ISCC.exe /DMyAppVersion=1.1.0 installer\areamarker.iss
+;     ISCC.exe /DMyAppVersion=1.2.0 installer\areamarker.iss
 ;   成果物は dist-installer\AreaMarker-Setup-<版>.exe になる。
 ;
 ; 版番号はワークフロー (release-windows.yml) がパッケージの
@@ -14,10 +14,14 @@
 ; Setup の入口は --installed を渡す。起動ユーザーの LOCALAPPDATA で
 ; 設定と出力を扱い、旧設定があれば元を変更せず新しい保存先へ引き継ぐ。
 ; ZIP 版と --config 指定時は従来どおり。
+;
+; スタートアップの登録 (Run キーの値 AreaMarker) は、利用者が設定画面で
+; オンにしたときにアプリが書く。Setup は作らず、アンインストールのときに
+; このインストール先を指す値だけを消す (下の [Code])。
 
 #define MyAppName "AreaMarker"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 #define MyAppPublisher "Maguro-JP"
 #define MyAppExeName "AreaMarker.exe"
@@ -59,3 +63,35 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "--installed"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  RunSubkey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunValue = 'AreaMarker';
+
+{ アンインストーラーは管理者として動くため、HKCU は AreaMarker を使っていた
+  利用者のものとは限らない。サインイン中の利用者が並ぶ HKEY_USERS を順に見る。
+  別の場所の ZIP 版を指す値は、その AreaMarker がまだ使うので残す。 }
+procedure RemoveStartupValues;
+var
+  Users: TArrayOfString;
+  Command, Exe, Key: String;
+  I: Integer;
+begin
+  if not RegGetSubkeyNames(HKEY_USERS, '', Users) then
+    Exit;
+  Exe := '"' + ExpandConstant('{app}\{#MyAppExeName}') + '"';
+  for I := 0 to GetArrayLength(Users) - 1 do
+  begin
+    Key := Users[I] + '\' + RunSubkey;
+    if RegQueryStringValue(HKEY_USERS, Key, RunValue, Command) and
+       (CompareText(Copy(Command, 1, Length(Exe)), Exe) = 0) then
+      RegDeleteValue(HKEY_USERS, Key, RunValue);
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    RemoveStartupValues;
+end;

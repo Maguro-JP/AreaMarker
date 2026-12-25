@@ -17,11 +17,10 @@ class UnreadableSlideTest(unittest.TestCase):
         Image.new("RGB", (30, 12), "red").save(self.first)
         Image.new("RGB", (30, 12), "blue").save(self.last)
 
-    def play(self, paths, apply_slide, **kwargs):
+    def play(self, paths, show, **kwargs):
         return run_photoframe_cycle(
             {"images": [str(p) for p in paths], "transition": "cut", "fit": "contain"},
-            lambda slide: load_slide_image(slide, (30, 30)),
-            apply_slide,
+            lambda slide: show(load_slide_image(slide, (30, 30))),
             sleep_fn=lambda _: None,
             **kwargs,
         )
@@ -31,7 +30,7 @@ class UnreadableSlideTest(unittest.TestCase):
         with self.assertLogs("areamarker.photoframe_player", level="WARNING") as logs:
             count = self.play(
                 [self.first, self.bad, self.last],
-                lambda image, frames: shown.append(image.getpixel((15, 15))),
+                lambda image: shown.append(image.getpixel((15, 15))),
                 max_slides=2,
             )
         self.assertEqual(count, 2)
@@ -45,8 +44,8 @@ class UnreadableSlideTest(unittest.TestCase):
             self.assertEqual(self.play([self.bad, second_bad], lambda *args: self.fail()), 0)
         self.assertEqual(len(logs.output), 2)
 
-    def test_wallpaper_apply_failure_still_propagates(self):
-        def failed_apply(*args):
-            raise OSError("wallpaper write failed")
-        with self.assertRaisesRegex(OSError, "wallpaper write failed"):
-            self.play([self.first], failed_apply)
+    def test_other_failures_still_propagate(self):
+        def failed_show(*args):
+            raise OSError("drawing failed")
+        with self.assertRaisesRegex(OSError, "drawing failed"):
+            self.play([self.first], failed_show)

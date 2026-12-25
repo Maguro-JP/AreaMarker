@@ -1,16 +1,13 @@
 """写真が切り替わるときの演出（トランジション）。
 
 フォトフレーム表示で写真と写真の間をつなぐ、動画制作で使われる
-ような切り替わりの演出を、2枚の画像の間の中間フレーム列として
-作る。transition_frames() と pan_zoom_frames() はどちらも純粋関数で、
-画像の読み書きや壁紙の設定は行わない。作ったフレーム列をどう
-見せるか（ライブ壁紙の窓に流す、静止画を順に設定する等）は
-呼び出し側の仕事。
+ような切り替わりの演出を、2枚の画像の間の中間の画像として作る。
+transition_painter() と pan_zoom_frames() は画像の読み書きや表示を
+行わない。作った画像をいつ、どう見せるかは呼び出し側の仕事。
 
 大きさの違う画像同士では、新しい画像の大きさに合わせて古い画像を
-伸縮してから演出する。どの演出でも、先頭のフレームは古い画像と
-一致し、末尾のフレームは新しい画像と一致する（端のフレームは
-演出の計算結果ではなく入力そのもののコピーで保証する）。
+伸縮してから演出する。どの演出でも、始まりは古い画像と、終わりは
+新しい画像と一致する。
 """
 
 from __future__ import annotations
@@ -40,8 +37,7 @@ AVAILABLE = (
     "dissolve",
 )
 
-# 切り替わりの既定の長さ（秒）とフレームレート
-DEFAULT_SECONDS = 1.0
+# pan_zoom_frames の既定のフレームレート
 DEFAULT_FPS = 30
 
 # zoom_out で最初にどれだけ拡大しておくか（倍率）
@@ -306,38 +302,31 @@ _EFFECTS = {
 }
 
 
-def transition_frames(
-    old_img,
-    new_img,
-    name,
-    seconds: float = DEFAULT_SECONDS,
-    fps: int = DEFAULT_FPS,
-    seed=None,
-):
-    """古い画像から新しい画像への切り替わりのフレーム列を作る。
+def transition_painter(old_img, new_img, name, seed=None):
+    """古い画像から新しい画像への、切り替わりの途中を描く関数を作る。
 
+    返す関数は進み具合 t（0.0〜1.0）を受け取り、その時点の画像を返す。
+    0 以下では古い画像、1 以上では新しい画像と一致する。全部のコマを
+    先に作らないので、大きな画像でもメモリーは増えない。
     name は演出の名前（AVAILABLE のいずれか、または "random" で
-    おまかせ）。seconds は切り替わりの長さ、fps は1秒あたりの
-    フレーム数で、フレーム数は round(seconds * fps)（最低2枚）。
-    seed は "random" の選択と dissolve の散らばり方を決める乱数の種
-    （同じ seed では同じ結果になる）。大きさが違う画像は新しい画像の
-    大きさに合わせる。返り値の先頭は古い画像、末尾は新しい画像と
-    一致する。入力の画像は変更しない。
+    おまかせ）。seed は "random" の選択と dissolve の散らばり方を決める
+    乱数の種（同じ seed では同じ結果になる）。大きさが違う画像は新しい
+    画像の大きさに合わせる。入力の画像は変更しない。
     """
     resolved = resolve_transition(name, seed=seed)
     old, new = _prepare(old_img, new_img)
     effect = _EFFECTS[resolved]
     # dissolve だけ、切り替わり全体で使う敷居値を先に1回決める
     ctx = _make_noise(new.size, seed) if resolved == "dissolve" else None
-    count = _frame_count(seconds, fps)
-    result = []
-    for i in range(count):
-        t = i / (count - 1)
-        result.append(effect(old, new, t, ctx))
-    # 端のフレームは入力そのものに差し替えて一致を保証する
-    result[0] = old.copy()
-    result[-1] = new.copy()
-    return result
+
+    def paint(t):
+        if t <= 0:
+            return old.copy()
+        if t >= 1:
+            return new.copy()
+        return effect(old, new, t, ctx)
+
+    return paint
 
 
 def pan_zoom_frames(

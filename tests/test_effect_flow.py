@@ -1,4 +1,4 @@
-"""設定の保存から演出の開始・追従・停止までの流れの試験。
+"""設定の保存から表示の開始・追従・停止までの流れの試験。
 
 設定の読み書きは本物の load_config と設定画面の保存処理を通す。
 ここを差し替えると、保存したキーが読まれない不具合を見落とすため。
@@ -18,8 +18,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from areamarker import cli, config, positions, settings, tray, watch
-from areamarker.livewall import LiveResult, Monitor
+from areamarker import (
+    autostart, cli, config, monitors, positions, settings, tray, watch,
+)
+from areamarker.livewall import LiveResult
+from areamarker.monitors import Monitor
 
 
 def wait_until(condition, timeout=5):
@@ -31,7 +34,7 @@ def wait_until(condition, timeout=5):
 
 
 class FakeSession:
-    """LiveWallpaper の約束（start / pump / stop / update_groups）だけを持つ偽物。"""
+    """LiveWallpaper の約束（start / pump / update_groups）だけを持つ偽物。"""
 
     form = "raised"
     frame_count = 3
@@ -62,9 +65,7 @@ class FakeSession:
             time.sleep(0.005)
         if self.hold is not None:
             self.hold.wait(5)
-
-    def stop(self):
-        self._record("stop")
+        self._record("closed")
 
     def update_groups(self, groups):
         self.updates.append(groups)
@@ -85,21 +86,26 @@ class FlowTestCase(unittest.TestCase):
         self.box = Mock()
         self.box.askretrycancel.return_value = False
 
-        def make_session(_video, *, groups, config, stop_event, **_):
+        def make_session(groups, config, *, stop_event, on_problem, **_):
             session = FakeSession(stop_event, **self.session_options)
             session.groups, session.config = groups, config
+            session.on_problem = on_problem
             self.sessions.append(session)
             return session
 
         self.build = Mock(return_value=self.dir / "wall.png")
-        self.applied = Mock(return_value=Mock(ok=True))
+        # 表示は、どの設定でも Windows の壁紙の設定を変えない。
+        self.applied = Mock()
+        self.addCleanup(self.applied.assert_not_called)
         for patcher in (
             patch("areamarker.livewall.LiveWallpaper", make_session),
             patch("areamarker.scan.default_desktop_paths", lambda: [self.desktop]),
             # Windows で回しても、その PC の本物のアイコンを混ぜない。
             patch.object(positions, "read_icon_positions", lambda: None),
+            patch.object(monitors, "list_monitors",
+                         lambda: [Monitor(0, 0, 1920, 1080, primary=True)]),
             patch.object(cli, "build_wallpaper", self.build),
-            patch.object(cli, "_animated_apply", self.applied),
+            patch.object(cli, "set_wallpaper", self.applied),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -118,7 +124,7 @@ class FlowTestCase(unittest.TestCase):
 
     def save_in_tray(self, controller, during=None, **changes):
         """トレイから設定画面を開き、保存ボタンを押して閉じる。"""
-        def window(path, on_saved=None):
+        def window(path, on_saved=None, startup_command=None):
             settings.save_and_report(self.form(**changes), path, on_saved, self.box)
             if during is not None:
                 during()
@@ -137,6 +143,8 @@ class SavedKeysTest(FlowTestCase):
             area_opacity=40, fill_enabled=False, border_enabled=False,
             border_color="#123456", border_width="7", border_opacity=30,
             background="back.png", animation_enabled=False, animation_frames="5",
+            text_enabled=False,
+            monitors={"x": {"mode": "video", "background": "a.mp4"}},
         )
         values["colors"]["アプリ"] = "#010203"
         values["area_enabled"]["画像"] = False
@@ -177,12 +185,11 @@ class SaveFromTrayTest(FlowTestCase):
         self.assertTrue(controller.watching)
         self.assertEqual(controller.activity(), "泡の再生")
         self.build.assert_not_called()
-        self.applied.assert_not_called()
         self.assertEqual(list(self.dir.glob("**/*.png")), [])
         self.assertEqual(self.shown(), "設定を保存し、泡の再生を始めました。")
         controller.quit()
         self.assertEqual([name for name, _ in self.sessions[0].calls],
-                         ["start", "pump", "stop"])
+                         ["start", "pump", "closed"])
         self.assertEqual(len({ident for _, ident in self.sessions[0].calls}), 1)
         self.assertEqual(self.notices, [])
 
@@ -192,49 +199,32 @@ class SaveFromTrayTest(FlowTestCase):
         self.save_in_tray(controller, animated_effect="jelly")
         self.assertEqual([s.config["animated_effect"] for s in self.sessions],
                          ["bubble", "jelly"])
-        self.assertEqual(self.sessions[0].calls[-1][0], "stop")
+        self.assertEqual(self.sessions[0].calls[-1][0], "closed")
 
-    def test_still_picture_is_applied_at_once_without_starting_watch(self):
+    def test_still_areas_are_shown_in_the_window_too(self):
         controller = self.controller()
         self.save_in_tray(controller)
-        self.build.assert_called_once()
-        self.applied.assert_called_once()
-        self.assertFalse(controller.watching)
-        self.assertIn("デスクトップに設定しました", self.shown())
-
-    def test_still_picture_keeps_watching_when_it_was(self):
-        controller = self.controller()
-        controller.toggle_watch()
-        wait_until(lambda: self.applied.call_count == 1)
-        self.save_in_tray(controller, width="640")
         self.assertTrue(controller.watching)
-        self.assertEqual(self.applied.call_count, 2)
-        (self.desktop / "new.txt").write_text("a", encoding="utf-8")
-        wait_until(lambda: self.applied.call_count == 3)
-
-    def test_rejected_still_picture_is_a_reflect_failure(self):
-        self.applied.return_value = Mock(ok=False, message="拒否されました")
-        self.save_in_tray(self.controller())
-        text = self.box.askretrycancel.call_args.args[1]
-        self.assertIn("設定は保存しました", text)
-        self.assertIn("拒否されました", text)
-        self.box.showinfo.assert_not_called()
+        self.assertEqual(self.shown(), "設定を保存し、エリアの表示を始めました。")
+        self.save_in_tray(controller, width="640")
+        self.assertEqual(len(self.sessions), 2)
+        self.build.assert_not_called()
 
     def test_photo_and_video_priority_is_explained(self):
         controller = self.controller()
-        with patch.object(cli, "_start_live", return_value=Mock(pump_messages=None)):
-            self.save_in_tray(controller, animated_effect="bubble", background="a.mp4")
-            self.assertIn("動画の再生を始めました", self.shown())
-            self.assertIn("背景の動画が優先されるため、泡は動きません", self.shown())
-            controller.quit()
+        self.save_in_tray(controller, animated_effect="bubble", background="a.mp4")
+        self.assertIn("動画の再生を始めました", self.shown())
+        self.assertIn("背景の動画が優先されるため、泡は動きません", self.shown())
         photo = self.form()["photoframe"]
         photo["enabled"] = True
-        with patch("areamarker.photoframe.collect_images", return_value=["a.png"]), \
-             patch.object(cli, "_run_photoframe"):
+        with patch("areamarker.photoframe.collect_images", return_value=["a.png"]):
             self.save_in_tray(controller, animated_effect="jelly", background="",
                               photoframe=photo)
         self.assertIn("フォトフレームが優先されるため、ゼリーは動きません", self.shown())
-        self.assertEqual(self.sessions, [])
+        note = settings.effect_priority_note({
+            "animated_effect": "bubble", "background": "a.mp4",
+            "monitors": {"x": {"mode": "jelly"}}})
+        self.assertIn("共通の設定のモニターでは、背景の動画が優先", note)
 
     def test_photo_without_images_is_not_reported_as_started(self):
         photo = self.form()["photoframe"]
@@ -245,6 +235,23 @@ class SaveFromTrayTest(FlowTestCase):
             controller.quit()
         self.box.showinfo.assert_not_called()
         self.assertIn("対象画像がありません", self.box.askretrycancel.call_args.args[1])
+
+
+class PhotoOnSomeMonitorsTest(FlowTestCase):
+    def test_missing_photos_do_not_block_the_other_monitors(self):
+        photo = self.form()["photoframe"]
+        photo["enabled"] = True
+        screens = [Monitor(0, 0, 1920, 1080, id="one", primary=True),
+                   Monitor(1920, 0, 1920, 1080, id="two")]
+        with patch.object(monitors, "list_monitors", lambda: screens):
+            controller = self.controller()
+            self.save_in_tray(controller, photoframe=photo, monitors={
+                "one": {"mode": "bubble", "background": None}})
+            self.box.askretrycancel.assert_not_called()
+            self.assertEqual(len(self.sessions), 1)
+            del screens[0]
+            with self.assertRaisesRegex(RuntimeError, "対象画像がありません"):
+                controller.apply_saved()
 
 
 class BusyWorkerTest(FlowTestCase):
@@ -259,10 +266,10 @@ class BusyWorkerTest(FlowTestCase):
 
     def finish_worker(self):
         self.release.set()
-        self.tray._effect_thread.join(3)
+        self.tray._thread.join(3)
 
     def test_quit_does_not_wait_for_a_worker_that_never_ends(self):
-        with patch.object(cli, "_QUIT_EFFECT_WAIT", 0.05):
+        with patch.object(cli, "_QUIT_WAIT", 0.05):
             self.tray.quit()
         self.assertTrue(self.sessions[0].stop_event.is_set())
 
@@ -272,7 +279,7 @@ class BusyWorkerTest(FlowTestCase):
         timer.start()
         self.addCleanup(timer.cancel)
         self.tray.quit()
-        self.assertEqual(self.sessions[0].calls[-1][0], "stop")
+        self.assertEqual(self.sessions[0].calls[-1][0], "closed")
 
     def test_retry_in_the_window_applies_the_saved_setting(self):
         def retry(*_args, **_kwargs):
@@ -305,18 +312,37 @@ class EffectLifeTest(FlowTestCase):
         self.session_options = options
         settings.save_form(self.form(animated_effect="bubble"), self.path)
         controller = self.controller()
-        controller.start_saved_effect()
+        controller.start_saved()
         return controller
 
     def test_saved_effect_starts_with_the_tray(self):
         self.assertTrue(self.start().watching)
         self.assertEqual(len(self.sessions), 1)
 
-    def test_other_modes_do_not_start_with_the_tray(self):
-        controller = self.controller()
-        controller.start_saved_effect()
-        self.assertFalse(controller.watching)
-        self.build.assert_not_called()
+    def test_every_mode_starts_with_the_tray(self):
+        for changes, activity in (
+            ({}, "エリアの表示"), ({"background": "a.mp4"}, "動画の再生"),
+        ):
+            settings.save_form(self.form(**changes), self.path)
+            controller = self.controller()
+            controller.start_saved()
+            self.assertTrue(controller.watching)
+            self.assertEqual(controller.activity(), activity)
+            controller.quit()
+
+    def test_monitor_settings_have_their_own_name(self):
+        self.path.write_text(json.dumps(
+            {"monitors": {"x": {"mode": "video", "background": "a.mp4"}}}),
+            encoding="utf-8")
+        self.assertEqual(self.controller().activity(), "壁紙の表示")
+
+    def test_partial_trouble_is_shown_while_playing(self):
+        controller = self.start()
+        self.sessions[0].on_problem("ffmpeg が見つかりません")
+        self.assertEqual(self.notices, ["ffmpeg が見つかりません"])
+        controller.quit()
+        self.sessions[0].on_problem("終わったあとの知らせ")
+        self.assertEqual(len(self.notices), 1)
 
     def test_desktop_change_updates_areas_in_the_same_session(self):
         self.start()
@@ -361,12 +387,10 @@ class EffectLifeTest(FlowTestCase):
         self.assertTrue(session.pumping.wait(2))
         session.failure = "描画に失敗しました"
         session.broken.set()
-        # The real session may set the shared stop event on its own failure.
-        session.stop_event.set()
         wait_until(lambda: self.notices)
         self.assertIn("泡の再生が途中で止まりました。\n描画に失敗しました", self.notices[0])
-        self.assertEqual(session.calls[-1][0], "stop")
-        controller._effect_thread.join(2)
+        self.assertEqual(session.calls[-1][0], "closed")
+        controller._thread.join(2)
         self.assertFalse(controller.watching)
 
     def test_user_stop_is_silent(self):
@@ -387,17 +411,21 @@ class EffectLifeTest(FlowTestCase):
 
 
 class StandaloneSettingsTest(FlowTestCase):
-    def test_effect_tells_how_to_start_and_builds_nothing(self):
+    def test_tells_how_to_show_it_and_builds_nothing(self):
         settings.save_and_report(self.form(animated_effect="bubble"), self.path, None, self.box)
         self.build.assert_not_called()
-        self.assertIn("泡はまだ動いていません", self.shown())
+        self.assertIn("まだ反映していません", self.shown())
         self.assertIn("「今すぐ作り直す」", self.shown())
         self.assertEqual(config.load_config(self.path)["animated_effect"], "bubble")
 
-    def test_still_picture_keeps_its_message(self):
-        settings.save_and_report(self.form(), self.path, None, self.box)
-        self.assertEqual(self.shown(),
-                         f"保存して壁紙を作り直しました: {self.dir / 'wall.png'}")
+    def test_startup_is_changed_only_after_the_settings_are_saved(self):
+        after = Mock()
+        settings.save_and_report(self.form(width="x"), self.path, None, self.box,
+                                 after_save=after)
+        after.assert_not_called()
+        settings.save_and_report(self.form(), self.path, None, self.box,
+                                 after_save=after)
+        after.assert_called_once_with()
 
     def test_rebuild_picks_up_settings_saved_elsewhere(self):
         controller = self.controller()
@@ -417,7 +445,45 @@ class StandaloneSettingsTest(FlowTestCase):
 
 class DesktopFollowTest(FlowTestCase):
     def icons(self, *entries):
-        return [{"name": n, "x": x, "y": y} for n, x, y in entries]
+        return [{"name": n, "x": x, "y": y, "rect": None, "cell": None}
+                for n, x, y in entries]
+
+    def test_icon_size_and_monitor_changes_are_noticed(self):
+        icon, = self.icons(("a", 0, 0))
+        screens = [Monitor(0, 0, 1920, 1080)]
+        with patch.object(positions, "read_icon_positions", lambda: [icon]), \
+             patch.object(monitors, "list_monitors", lambda: list(screens)):
+            observe = cli._desktop_observer({})
+            before = observe()
+            self.assertFalse(watch.changed(before, observe()))
+            icon["rect"] = (0, 0, 150, 160)
+            larger = observe()
+            self.assertTrue(watch.changed(before, larger))
+            screens[0] = Monitor(0, 0, 1920, 1080, scale=1.5)
+            self.assertTrue(watch.changed(larger, observe()))
+
+    def test_empty_desktop_has_no_areas(self):
+        (self.desktop / "a.txt").write_text("a", encoding="utf-8")
+        with patch.object(positions, "read_icon_positions", list):
+            self.assertEqual(cli._current_groups({}), [])
+
+    def test_restarted_explorer_is_empty_before_the_icons_come_back(self):
+        now, reads = [0.0], [self.icons(("a", 0, 0))]
+        with patch.object(positions, "read_icon_positions", lambda: reads[-1]):
+            reader = cli._IconReader(clock=lambda: now[0])
+            self.assertEqual(reader.for_update(), reads[0])
+            for value in (None, [], []):
+                reads.append(value)
+                now[0] += 4
+                with self.assertRaises(watch.RetryLater):
+                    reader.for_update()
+            reads.append(reads[0])
+            self.assertEqual(reader.for_update(), reads[0])
+            # 全て消したのなら、しばらく空のままなので受け入れる。
+            reads.append([])
+            self.assertRaises(watch.RetryLater, reader.for_update)
+            now[0] += cli._EMPTY_WAIT
+            self.assertEqual(reader.for_update(), [])
 
     def test_icon_move_is_a_change_but_unreadable_positions_are_not(self):
         reads = [self.icons(("a", 0, 0)), None, self.icons(("a", 90, 0))]
@@ -459,111 +525,94 @@ class DesktopFollowTest(FlowTestCase):
 
 
 class PlaceOnScreenTest(FlowTestCase):
-    """アイコンの位置（仮想画面の左上から測った実画素）を、描く先に合わせる。"""
+    """アイコンの位置（画面の実画素）を、描く先に合わせる。"""
 
-    def rects(self, *icons, monitors, apparent=None, scale=1.0, cfg=None, **kind):
-        apparent = apparent or monitors
-        geometry = positions.DesktopGeometry(
-            tuple(Monitor(*m) for m in monitors), tuple(Monitor(*m) for m in apparent))
-        primary = next(m for m in apparent if m[:2] == (0, 0))
+    def rects(self, *icons, screens=((0, 0, 1920, 1080),), size=None):
+        found = [Monitor(*screen, primary=screen[:2] == (0, 0)) for screen in screens]
         entries = [{"name": n, "x": x, "y": y} for n, x, y in icons]
         with patch.object(positions, "read_icon_positions", return_value=entries), \
-             patch.object(positions, "read_desktop_geometry", return_value=geometry), \
-             patch.object(cli, "screen_size", return_value=primary[2:]), \
-             patch("areamarker.dpi.desktop_scale", return_value=scale):
-            groups = cli._current_groups(cfg or {}, **kind)
+             patch.object(monitors, "list_monitors", return_value=found):
+            groups = cli._current_groups({}, image_size=size)
         return [g.get("rect") for g in groups]
 
-    def test_still_and_video_shrink_with_the_display_scale(self):
-        screen = dict(monitors=[(0, 0, 3840, 2160)], apparent=[(0, 0, 1920, 1080)], scale=2.0)
-        icons = ("a", 100, 100), ("b", 400, 100)
-        self.assertEqual(self.rects(*icons, **screen), [(26, 26, 300, 174)])
-        self.assertEqual(self.rects(*icons, **screen, video=True), [(26, 26, 300, 174)])
-        # 演出は実画素で描くので、縮めない。
-        self.assertEqual(self.rects(*icons, **screen, physical=True), [(52, 52, 600, 348)])
+    def test_window_uses_real_pixels_on_every_monitor(self):
+        two = (0, 0, 1920, 1080), (-1280, -200, 1280, 1024)
+        self.assertEqual(
+            self.rects(("left", -1180, 100), ("main", 100, 300), screens=two),
+            [(-1204, 76, -1080, 224), (76, 276, 200, 424)])
 
-    def test_still_uses_the_size_set_by_the_user(self):
-        rects = self.rects(("a", 960, 540), monitors=[(0, 0, 1920, 1080)],
-                           cfg={"width": 3840, "height": 1080})
-        # 余白 24 は、横 2 倍・縦 1 倍の中ほどの約 1.41 倍になる。
-        self.assertEqual(rects, [(1886, 506, 2106, 674)])
+    def test_file_shows_the_primary_monitor_in_its_own_size(self):
+        two = (0, 0, 3840, 2160), (-1280, 0, 1280, 1024)
+        self.assertEqual(
+            self.rects(("left", -1180, 100), ("main", 100, 100),
+                       screens=two, size=(1920, 1080)), [(38, 38, 100, 112)])
+        self.assertEqual(set(self.rects(
+            ("left", -1180, 100), screens=two, size=(1920, 1080))), {None})
 
-    def test_still_shows_only_the_icons_on_the_primary_monitor(self):
-        monitors = [(0, 0, 1920, 1080), (-1280, -200, 1280, 1024)]
-        rects = self.rects(("left", 100, 300), ("main", 1380, 300), monitors=monitors)
-        self.assertEqual(rects, [(76, 76, 200, 224)])
-
-    def test_still_keeps_an_icon_across_the_edge_on_its_wider_side(self):
-        monitors = [(0, 0, 1920, 1080), (-1280, 0, 1280, 1080)]
-        self.assertEqual(self.rects(("a", 1270, 300), monitors=monitors),
-                         [(0, 276, 90, 424)])
-
-    def test_still_falls_back_when_no_icon_is_on_the_primary_monitor(self):
-        monitors = [(0, 0, 1920, 1080), (-1280, 0, 1280, 1080)]
-        self.assertEqual(set(self.rects(("a", 10, 10), monitors=monitors)), {None})
-
-    def test_video_covers_every_monitor_even_with_mixed_scales(self):
-        rects = self.rects(
-            ("left", 100, 300), ("main", 2020, 500),
-            monitors=[(0, 0, 3840, 2160), (-1920, 0, 1920, 1080)],
-            apparent=[(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)],
-            scale=2.0, video=True)
-        self.assertEqual(rects, [(1946, 226, 2070, 374), (76, 276, 200, 424)])
-
-    def test_unknown_geometry_uses_the_kind_grid(self):
-        icons = [{"name": "a", "x": 50, "y": 50}]
-        with patch.object(positions, "read_icon_positions", return_value=icons), \
-             patch.object(positions, "read_desktop_geometry", return_value=None):
-            for kind in ({}, {"video": True}):
-                self.assertFalse(any("rect" in g for g in cli._current_groups({}, **kind)))
-            effect = cli._current_groups({}, physical=True)
-        self.assertEqual([g["rect"] for g in effect], [(26, 26, 150, 174)])
+    def test_unknown_monitors_use_the_kind_grid(self):
+        self.assertEqual(set(self.rects(("a", 50, 50), screens=())), {None})
 
 
-class KeepPositionedAreasTest(FlowTestCase):
-    """位置を一時的に読めないときに、静止画と動画の見張りも今の物を残す。"""
+class LoginTest(FlowTestCase):
+    """サインイン時の起動。用意ができるまで待ち、画面には何も出さない。"""
 
-    icons = [{"name": "a", "x": 50, "y": 50}]
-
-    def test_static_watch_waits_instead_of_building(self):
+    def setUp(self):
+        super().setUp()
         settings.save_form(self.form(), self.path)
-        changes = []
+        self.waited = Mock(return_value=True)
+        for patcher in (patch.object(autostart, "wait_for_desktop", self.waited),
+                        patch.object(cli, "_LOGIN_RETRIES", (0.01, 0.01))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-        def watch_loop(on_change, stop_event, **_):
-            with patch.object(positions, "read_icon_positions", return_value=None):
-                try:
-                    on_change({})
-                except watch.RetryLater as exc:
-                    changes.append(exc)
+    def test_waits_for_the_icons_and_then_starts(self):
+        controller = self.controller()
+        controller.start_at_login()
+        wait_until(lambda: self.sessions)
+        self.waited.assert_called_once()
+        self.assertTrue(controller.watching)
 
-        def build(cfg, icons=None):
-            cli._current_groups(cfg, icons=icons)
-            return self.dir / "wall.png"
+    def test_retries_without_messages(self):
+        self.session_options = {"start_ok": False}
+        controller = self.controller()
+        with self.assertLogs("areamarker.cli", "WARNING"):
+            controller.start_at_login()
+            wait_until(lambda: not controller.watching)
+        self.assertEqual(len(self.sessions), 3)
+        self.assertEqual(self.notices, [])
 
-        self.build.side_effect = build
-        with patch.object(positions, "read_icon_positions", return_value=self.icons), \
-             patch.object(watch, "watch_loop", watch_loop):
-            controller = self.controller()
-            controller.toggle_watch()
-            wait_until(lambda: changes)
-        self.applied.assert_called_once()
+    def test_errors_before_the_start_are_retried_too(self):
+        make, tries = cli._desktop_session, []
 
-    def test_live_watch_keeps_playing(self):
-        settings.save_form(self.form(background="a.mp4"), self.path)
-        live = Mock(pump_messages=None)
+        def session(*args):
+            tries.append(args)
+            if len(tries) < 3:
+                raise PermissionError("まだ開けません")
+            return make(*args)
 
-        def watch_loop(on_change, **_):
-            with patch.object(positions, "read_icon_positions", return_value=None), \
-                 self.assertRaises(watch.RetryLater):
-                on_change({})
-            live.stop.assert_not_called()
+        controller = self.controller()
+        with patch.object(cli, "_desktop_session", session), \
+             self.assertLogs("areamarker.cli", "WARNING"):
+            controller.start_at_login()
+            wait_until(lambda: self.sessions)
+        self.assertTrue(controller.watching)
+        self.assertEqual(self.notices, [])
 
-        with patch.object(positions, "read_icon_positions", return_value=self.icons), \
-             patch.object(cli, "_start_live", return_value=live) as start, \
-             patch.object(watch, "watch_loop", watch_loop), \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["--config", str(self.path), "watch"]), 0)
-        start.assert_called_once()
+    def test_can_be_stopped_while_waiting(self):
+        entered = threading.Event()
+
+        def wait(read_icons, *, sleep):
+            entered.set()
+            while True:
+                read_icons()
+                sleep(0.01)
+        self.waited.side_effect = wait
+        controller = self.controller()
+        controller.start_at_login()
+        self.assertTrue(entered.wait(2))
+        controller.toggle_watch()
+        self.assertFalse(controller.watching)
+        self.assertEqual(self.sessions, [])
 
 
 class TrayCommandFlowTest(FlowTestCase):
@@ -580,6 +629,60 @@ class TrayCommandFlowTest(FlowTestCase):
         code, text = self.run_main("tray", first=False)
         self.assertEqual(code, 0)
         self.assertIn("すでに起動しています", text)
+
+    def test_startup_goes_to_its_directory_and_starts_quietly(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        seen = []
+
+        def run_tray(handlers, *, on_ready=None, **_):
+            seen.append((Path.cwd().resolve(), on_ready.__name__))
+            return tray.TrayResult(True, "終了")
+
+        self.run_main("--startup", str(self.dir), run_tray=run_tray)
+        self.assertEqual(seen, [(self.dir.resolve(), "start_at_login")])
+        self.assertEqual(self.run_main("--startup", first=False), (0, ""))
+
+    def test_startup_without_its_directory_ends_quietly(self):
+        with self.assertLogs("areamarker.cli", "WARNING"):
+            self.assertEqual(
+                self.run_main("--startup", str(self.dir / "gone")), (1, ""))
+
+    def test_settings_window_gets_the_command_of_this_start(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        seen = []
+
+        def window(path, on_saved=None, startup_command=None):
+            seen.append(startup_command)
+
+        def run_tray(handlers, **_):
+            handlers[tray.ACTION_OPEN_SETTINGS]()
+            return tray.TrayResult(True, "終了")
+
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.dir)}), \
+             patch.object(settings, "open_settings", window):
+            self.run_main("--installed", run_tray=run_tray)
+            self.run_main("--installed", "settings")
+        self.assertEqual(seen, [autostart.startup_command(installed=True)] * 2)
+        self.assertTrue(seen[0].endswith(" --installed --startup"))
+
+    def test_broken_settings_end_with_a_message_except_at_startup(self):
+        self.path.write_text("{bad", encoding="utf-8")
+        for args, shown in ((("tray",), True), (("--startup",), False)):
+            with self.assertLogs("areamarker.cli", "WARNING"):
+                code, text = self.run_main("--config", str(self.path), *args)
+            self.assertEqual(code, 1)
+            self.assertEqual("設定ファイルが壊れています" in text, shown)
+            self.assertEqual(bool(text), shown)
+
+    def test_startup_with_broken_old_settings_shows_nothing(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.dir)
+        self.path.write_text("{", encoding="utf-8")
+        run_tray = Mock(return_value=tray.TrayResult(True, "終了"))
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.dir)}), \
+             self.assertLogs("areamarker.cli", "WARNING"):
+            code, text = self.run_main("--installed", "--startup", run_tray=run_tray)
+        self.assertEqual((code, text), (0, "終了\n"))
 
     def test_installed_tray_leaves_a_log_file(self):
         def run_tray(handlers, **_):
@@ -610,9 +713,9 @@ class TrayCommandFlowTest(FlowTestCase):
     def test_quit_is_refused_while_settings_is_open(self):
         settings.save_form(self.form(animated_effect="bubble"), self.path)
         controller = self.controller()
-        controller.start_saved_effect()
+        controller.start_saved()
 
-        def window(path, on_saved=None):
+        def window(path, on_saved=None, startup_command=None):
             with self.assertRaisesRegex(
                     RuntimeError, "^設定画面を閉じてから終了してください。$"):
                 controller.quit()
@@ -628,7 +731,7 @@ class TrayCommandFlowTest(FlowTestCase):
         controller = self.controller()
         seen = []
 
-        def window(path, on_saved=None):
+        def window(path, on_saved=None, startup_command=None):
             with self.assertRaisesRegex(RuntimeError, "すでに開いています"):
                 controller.open_settings()
             seen.append(path)

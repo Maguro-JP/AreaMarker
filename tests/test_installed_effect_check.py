@@ -23,6 +23,18 @@ class ReadPlayTests(unittest.TestCase):
         self.assertEqual(check.read_play(START), ("raised", None, None))
 
 
+class StartupTests(unittest.TestCase):
+    def test_only_new_entries_of_this_app_are_reported(self):
+        before = {("HKEY_CURRENT_USER", "Other"): "old.exe"}
+        after = {("HKEY_CURRENT_USER", "Other"): "new.exe",
+                 ("HKEY_CURRENT_USER", "AreaMarker"): '"C:\\x.exe" --startup'}
+        self.assertEqual(check.new_run_values(before, before), {})
+        self.assertEqual(
+            list(check.new_run_values(before, after)),
+            [("HKEY_CURRENT_USER", "AreaMarker")])
+        self.assertEqual(check.new_run_values(after, after), {})
+
+
 class GuardTests(unittest.TestCase):
     def test_refuses_outside_ci(self):
         with mock.patch.dict(os.environ, {"CI": ""}), \

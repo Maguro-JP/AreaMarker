@@ -1,17 +1,20 @@
-"""泡・ゼリーの壁紙の 1 コマを組み立てる。
+"""デスクトップに出す 1 コマを組み立てる。
 
-奥から順に、背景 → エリア → エリアの文字 → ウィジェットを重ねる。エリアは
-1 つずつが泡・ゼリーの体で、これだけを毎コマ描く。ほかは画面と同じ画素数の
-画像として、変わったときにだけ作る（拡大も縮小もしない）。
+奥から順に、モニターごとの背景 → エリア → エリアの文字 → ウィジェットを
+重ねる。エリアの見た目は、動かない物（still）・泡・ゼリーの 3 つで、
+モニターごとに選べる。泡・ゼリーの体だけは毎コマ形を作り直し、背景と文字と
+ウィジェットは、画面と同じ画素数の画像として、変わったときにだけ作る。
 
-- ScreenLayout … モニターの並びを、面の上の矩形として持つ
+- ScreenLayout … モニターの並びと、それぞれに出す物
 - area_layer … エリアの置き場所と、その文字の画像を作る
 - widget_tiles … ウィジェットの画像を作る
 - LayerPainter … その画像作りを別のスレッドで行い、描画を待たせない
 - EffectScene … 1 コマぶんを d2d.Surface へ描く
 
-座標は、全てのモニターを囲む矩形（仮想画面）の左上を (0, 0) とする実画素。
-窓を作ること、デスクトップへ付けること、コマの間隔は livewall が受け持つ。
+エリアの一覧の座標は、主モニターの左上を (0, 0) とする画面の座標。面の
+座標は、全てのモニターを囲む矩形（仮想画面）の左上を (0, 0) とする。
+どちらも実画素。窓を作ること、デスクトップへ付けること、コマの間隔は
+livewall が受け持つ。
 """
 from __future__ import annotations
 
@@ -19,17 +22,13 @@ import logging
 import math
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from . import render as _render
-from . import video as _video
-from .effect_look import AreaStyle, EffectLook
-from .effect_sim import AreaPanel, EffectSim
-from .livewall import (
-    layered_bitmap_bytes,
-    normalize_monitors,
-    virtual_screen_rect,
-)
+from .config import animation_enabled, animation_frames, monitor_content
+from .effect_look import AreaStyle, EffectLook, StillLook
+from .effect_sim import MODES, AreaPanel, EffectSim
+from .monitors import home_of, normalize_monitors, virtual_screen_rect
 from .positions import DEFAULT_PADDING
 
 logger = logging.getLogger(__name__)
@@ -37,31 +36,47 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ScreenLayout:
-    """モニターの並び。矩形は (左, 上, 幅, 高さ)。"""
+    """モニターの並びと、それぞれに出す物。
 
+    left と top は、仮想画面の左上が画面の座標でどこにあるか。contents は
+    monitors と同じ順の config.MonitorContent。
+    """
+
+    left: int
+    top: int
     width: int
     height: int
-    screens: tuple
-    primary: tuple
+    monitors: tuple
+    contents: tuple
 
     @classmethod
-    def from_monitors(cls, monitors) -> "ScreenLayout":
-        """仮想画面の座標のモニター一覧から作る。1 台も無ければ ValueError。
-
-        主モニターは、Windows の決まりで左上が (0, 0) にある物。
-        """
+    def from_monitors(cls, monitors, config=None) -> "ScreenLayout":
+        """モニターの一覧と設定から作る。1 台も無ければ ValueError。"""
         monitors = normalize_monitors(monitors)
         bounds = virtual_screen_rect(monitors)
         if bounds is None:
             raise ValueError("有効なモニター領域がありません")
-        left, top, width, height = bounds
         # 複製表示では、同じ矩形が 2 回出ることがある。
-        screens = tuple(dict.fromkeys(
-            (m.x - left, m.y - top, m.width, m.height) for m in monitors))
-        primary = next(
-            (screen for screen in screens if screen[:2] == (-left, -top)),
-            screens[0])
-        return cls(width, height, screens, primary)
+        monitors = tuple({m.rect: m for m in reversed(monitors)}.values())[::-1]
+        return cls(*bounds, monitors, tuple(
+            monitor_content(config or {}, monitor) for monitor in monitors))
+
+    @property
+    def primary(self):
+        """主モニターの番号。"""
+        return next((index for index, monitor in enumerate(self.monitors)
+                     if monitor.primary), 0)
+
+    def screen(self, index) -> tuple:
+        """モニターの、面の上の (左, 上, 幅, 高さ)。"""
+        monitor = self.monitors[index]
+        return (monitor.x - self.left, monitor.y - self.top,
+                monitor.width, monitor.height)
+
+    def shown(self) -> list:
+        """何かを描くモニターの番号。"""
+        return [index for index, content in enumerate(self.contents)
+                if content.look is not None]
 
 
 @dataclass(frozen=True)
@@ -75,124 +90,119 @@ class Tile:
     data: bytes
 
 
-def cut_tiles(image, left, top, layout) -> tuple:
-    """(left, top) に置く RGBA 画像を、モニターごとの Tile に切り分ける。
+@dataclass(frozen=True, eq=False)
+class Picture:
+    """モニター 1 台の背景。1 色なら color だけ、絵なら BGRX の data を持つ。"""
 
-    何も描かれていない縁は落とす。モニターごとに分けるのは、横に長い
-    構成でも、GPU が扱える画像の大きさの上限を超えないようにするため。
+    width: int
+    height: int
+    color: tuple | None = None
+    data: bytes | bytearray | None = None
+
+    @classmethod
+    def from_image(cls, image) -> "Picture":
+        """RGB 画像から作る。1 色だけの絵は、画像を持たずに色にする。"""
+        extrema = image.getextrema()
+        if all(low == high for low, high in extrema):
+            return cls(*image.size, color=tuple(low for low, _high in extrema))
+        return cls(*image.size, data=image.tobytes("raw", "BGRX"))
+
+
+def premultiplied(image) -> bytes:
+    """RGBA 画像を、色にアルファを掛けた BGRA のバイト列にする。"""
+    from PIL import Image, ImageChops
+
+    red, green, blue, alpha = image.split()
+    return Image.merge("RGBA", (
+        ImageChops.multiply(blue, alpha), ImageChops.multiply(green, alpha),
+        ImageChops.multiply(red, alpha), alpha)).tobytes()
+
+
+def cut_tile(image, left, top) -> tuple:
+    """(left, top) に置く RGBA 画像から、何も無い縁を落とした Tile を作る。
+
+    描かれた所が無ければ空の組を返す。
     """
-    tiles = []
-    for x, y, width, height in layout.screens:
-        box = (max(0, x - left), max(0, y - top),
-               min(image.width, x + width - left),
-               min(image.height, y + height - top))
-        if box[0] >= box[2] or box[1] >= box[3]:
-            continue
-        part = image if box == (0, 0, *image.size) else image.crop(box)
-        used = part.getchannel("A").getbbox()
-        if used is None:
-            continue
-        data, tile_width, tile_height = layered_bitmap_bytes(part.crop(used))
-        tiles.append(Tile(left + box[0] + used[0], top + box[1] + used[1],
-                          tile_width, tile_height, data))
-    return tuple(tiles)
+    used = image.getchannel("A").getbbox()
+    if used is None:
+        return ()
+    part = image.crop(used)
+    return (Tile(left + used[0], top + used[1], *part.size,
+                 premultiplied(part)),)
+
+
+@dataclass(frozen=True)
+class AreaLayer:
+    """エリアの層。panels は見た目 -> 体の置き場所、tiles は上に置く文字。"""
+
+    panels: dict = field(default_factory=dict)
+    tiles: tuple = ()
+
+
+#: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
+_USUAL_HEIGHT = 1080
+#: アイコンの上の余白のうち、見出しに使う割合。残りは縁に掛からない分。
+_TITLE_BAND = 20 / DEFAULT_PADDING
+#: 見出しの左右に空ける幅（細かさ 1 のときの画素）。丸い角に掛からない分。
+_TITLE_SIDE = 18
+#: 長い名前は、省略する前に、余白に入る大きさのこの割合まで縮める。
+_TITLE_SHRINK = 0.6
 
 
 # 描かないエリアの代わりに置く物。並び順で決まる既定の色をずらさない。
 _BLANK_GROUP = {"name": "", "items": ()}
 
 
-def _split_groups(groups, layout):
-    """場所（rect）を持つエリアと、格子に並べるエリアに分ける。
-
-    どのモニターにも掛からないエリアは、見えないのでどちらにも入れない。
-    """
-    pinned, grid = [], []
-    for index, group in enumerate(groups or ()):
-        rect = _render._normalise_group(group, index)[3]
-        pinned.append(group if rect and _overlaps(rect, layout)
-                      else _BLANK_GROUP)
-        grid.append(_BLANK_GROUP if rect else group)
-    return pinned, grid
-
-
-def shift_groups(groups, dx, dy) -> list:
-    """場所を持つエリアを (dx, dy) だけずらした一覧を返す。"""
-    moved = []
+def _pinned(groups, layout):
+    """場所を持つエリアを (モニターの番号, 面の上の矩形, 名前, 色, 物, 余白)
+    で返す。見えないエリアは除く。"""
     for index, group in enumerate(groups or ()):
         name, color, items, rect, enabled = _render._normalise_group(
             group, index)
-        if rect is not None:
-            x0, y0, x1, y1 = rect
-            group = {"name": name, "color": color, "items": items,
-                     "enabled": enabled,
-                     "rect": (x0 + dx, y0 + dy, x1 + dx, y1 + dy)}
-        moved.append(group)
-    return moved
+        if rect is None or not items or not enabled:
+            continue
+        home = home_of(rect, layout.monitors)
+        if home is None or layout.contents[home].look is None:
+            continue
+        screen = layout.monitors[home]
+        x0, y0, x1, y1 = rect
+        yield home, (
+            max(x0, screen.x) - layout.left, max(y0, screen.y) - layout.top,
+            min(x1, screen.right) - layout.left,
+            min(y1, screen.bottom) - layout.top,
+        ), name, color, items, _render._get(
+            group, "pad", default=DEFAULT_PADDING)
 
 
-@dataclass(frozen=True)
-class AreaLayer:
-    """エリアの層。panels が体の置き場所、tiles がその上に置く文字。"""
+def _grid(groups, layout, config):
+    """場所を持たないエリアを、主モニターの格子に並べて返す。
 
-    panels: tuple = ()
-    tiles: tuple = ()
-
-
-#: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
-_USUAL_HEIGHT = 1080
-#: 見出しを収める、矩形とアイコンの間の余白（細かさ 1 のときの画素）。
-_TITLE_BAND = 20
-#: 見出しの左右に空ける幅（同じ単位）。丸い角と縁に掛からない分。
-_TITLE_SIDE = 18
-#: 長い名前は、省略する前に、余白に入る大きさのこの割合まで縮める。
-_TITLE_SHRINK = 0.6
+    返すのは (描く設定, 主モニターの中での配置)。
+    """
+    _left, _top, width, height = layout.screen(layout.primary)
+    if layout.contents[layout.primary].look is None:
+        groups = ()
+    return _render._layout_panels(
+        [_BLANK_GROUP if _render._normalise_group(group, index)[3] else group
+         for index, group in enumerate(groups or ())], width, height, config)
 
 
-def _overlaps(rect, layout) -> list:
-    """rect が掛かっているモニターを (左, 上, 右, 下) で返す。"""
-    x0, y0, x1, y1 = rect
-    return [(x, y, x + w, y + h) for x, y, w, h in layout.screens
-            if x0 < x + w and x1 > x and y0 < y + h and y1 > y]
-
-
-def _fineness(screen) -> float:
-    left, top, right, bottom = screen
-    return max(0.5, min(right - left, bottom - top) / _USUAL_HEIGHT)
-
-
-def _screens_of(rect, layout) -> list:
-    """体を描くモニター。余白だけが掛かっている隣のモニターは除く。"""
-    x0, y0, x1, y1 = rect
-    found = _overlaps(rect, layout)
-    return [s for s in found
-            if min(x1, s[2]) - max(x0, s[0]) > DEFAULT_PADDING * _fineness(s)
-            and min(y1, s[3]) - max(y0, s[1]) > DEFAULT_PADDING * _fineness(s)
-            ] or found[:1]
-
-
-def _panel_of(rect, name, color, items, layout) -> AreaPanel:
-    """体 1 つぶんの置き場所。はみ出してよい範囲と細かさをモニターで決める。"""
-    screens = _screens_of(rect, layout)
-    bounds = (min(s[0] for s in screens), min(s[1] for s in screens),
-              max(s[2] for s in screens), max(s[3] for s in screens))
-    x0, y0, x1, y1 = (float(value) for value in rect)
+def _panel_of(rect, name, color, items, screen) -> AreaPanel:
+    left, top, width, height = screen
     return AreaPanel(
-        name=name,
-        rect=(max(x0, bounds[0]), max(y0, bounds[1]),
-              min(x1, bounds[2]), min(y1, bounds[3])),
-        bounds=bounds, color=tuple(color[:3]), items=tuple(items),
-        scale=_fineness(screens[0]))
+        name=name, rect=tuple(map(float, rect)),
+        bounds=(left, top, left + width, top + height),
+        color=tuple(color[:3]), items=tuple(items),
+        scale=max(0.5, min(width, height) / _USUAL_HEIGHT))
 
 
-def _title_only(draw, panel, cfg, size) -> tuple:
-    """場所を持つエリアの見出しを余白に描き、描いた範囲を返す。
+def _title_only(draw, panel, cfg, size, band) -> tuple:
+    """場所を持つエリアの見出しを、高さ band の余白に描き、範囲を返す。
 
     丸い角を避けるため中央に置く。余白より大きい文字はアイコンの後ろに
     隠れるので、余白に入る大きさまで小さくする。画面の上端に触れるエリアは
     上の余白が欠けていてアイコンと重なるため、下の余白に描く。
     """
-    band = max(_TITLE_BAND, round(_TITLE_BAND * panel.scale))
     size = min(size, band)
     left, top, right, bottom = panel.rect
     width, height = round(right) - round(left), round(bottom) - round(top)
@@ -219,78 +229,80 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
 
     場所を持つ物はその場所へ、残りは主モニターの格子へ置く。物の名前の
     一覧は格子のエリアにだけ付ける。場所を持つエリアでは、アイコンそのものが
-    見えていて、一覧を描くと重なるため。文字の大きさは静止画の壁紙と同じく
-    画面の高さで決める（仮想画面ではなく主モニターの高さを使う）。
+    見えていて、一覧を描くと重なるため。文字の大きさは画面の高さで決める。
+    設定の text_enabled がオフなら、文字は作らない。
     """
     from PIL import Image, ImageDraw
 
-    left, top, width, height = layout.primary
-    pinned, grid = _split_groups(groups, layout)
-    title_size = (config or {}).get("title_size") or max(20, height // 34)
-    item_size = (config or {}).get("item_size") or max(15, height // 52)
-    panels, tiles = [], ()
-    for part, x, y, part_width, part_height in (
-            (grid, left, top, width, height),
-            (pinned, 0, 0, layout.width, layout.height)):
-        cfg, placed = _video._layout_panels(
-            part, part_width, part_height, config)
-        for x0, y0, x1, y1, name, color, items in placed:
-            panel = _panel_of((x0 + x, y0 + y, x1 + x, y1 + y),
-                              name, color, items, layout)
+    cfg, placed = _grid(groups, layout, config)
+    panels, tiles = {}, ()
+
+    def add(home, panel, write):
+        nonlocal tiles
+        if cfg["text_enabled"]:
+            height = layout.monitors[home].height
+            title_size = cfg["title_size"] or max(20, height // 34)
             # 文字は、格子の端数を落とした画素の上に描く。にじませないため。
             x0, y0, x1, y1 = map(round, panel.rect)
-            size = max(1, x1 - x0), max(1, y1 - y0)
-            image = Image.new("RGBA", size, (0, 0, 0, 0))
-            draw = ImageDraw.Draw(image)
-            if part is pinned:
-                box = _title_only(draw, panel, cfg, title_size)
-            else:
-                box = _video.draw_panel_text(
-                    draw, (0, 0, size[0]), name, items, cfg, title_size,
-                    item_size)
-            panels.append(replace(panel, title=(
-                x0 + box[0], y0 + box[1], x0 + box[2], y0 + box[3])))
-            tiles += cut_tiles(image, x0, y0, layout)
-    return AreaLayer(tuple(panels), tiles)
+            image = Image.new(
+                "RGBA", (max(1, x1 - x0), max(1, y1 - y0)), (0, 0, 0, 0))
+            box = write(ImageDraw.Draw(image), panel, title_size,
+                        cfg["item_size"] or max(15, height // 52))
+            panel = replace(panel, title=(
+                x0 + box[0], y0 + box[1], x0 + box[2], y0 + box[3]))
+            tiles += cut_tile(image, x0, y0)
+        look = layout.contents[home].look
+        panels[look] = (*panels.get(look, ()), panel)
 
-
-def widget_area_rects(groups, layout, config=None) -> dict:
-    """ウィジェットを載せられるエリアの矩形を、主モニターの座標で返す。
-
-    ウィジェットは主モニターに描くので、別のモニターにあるエリアは除く
-    （そこを指すウィジェットは、既定の位置に出る）。
-    """
-    left, top, width, height = layout.primary
-    pinned, grid = _split_groups(groups, layout)
-    rects = _video.area_rects(grid, width, height, config)
-    for name, (x0, y0, x1, y1) in _video.area_rects(
-            pinned, layout.width, layout.height, config).items():
-        if x0 < left + width and x1 > left and y0 < top + height and y1 > top:
-            rects[name] = (x0 - left, y0 - top, x1 - left, y1 - top)
-    return rects
+    home = layout.primary
+    screen = layout.screen(home)
+    for x0, y0, x1, y1, name, color, items in placed:
+        add(home, _panel_of(
+            (x0 + screen[0], y0 + screen[1], x1 + screen[0], y1 + screen[1]),
+            name, color, items, screen),
+            lambda draw, panel, title_size, item_size: _render.draw_panel_text(
+                draw, (0, 0, round(panel.rect[2]) - round(panel.rect[0])),
+                panel.name, list(panel.items), cfg, title_size, item_size))
+    for home, rect, name, color, items, pad in _pinned(groups, layout):
+        add(home, _panel_of(rect, name, color, items, layout.screen(home)),
+            lambda draw, panel, title_size, _item_size, pad=pad: _title_only(
+                draw, panel, cfg, title_size, max(1, round(pad * _TITLE_BAND))))
+    return AreaLayer(panels, tiles)
 
 
 def widget_tiles(draw_layer, groups, layout, config=None) -> tuple:
-    """ウィジェットの層。draw_layer(画像, エリアの矩形) が主モニターへ描く。"""
+    """ウィジェットの層。draw_layer(画像, エリアの矩形) が主モニターへ描く。
+
+    エリアの矩形は {名前: 主モニターの中での矩形}。別のモニターにあるエリアは
+    除く（そこを指すウィジェットは、既定の位置に出る）。
+    """
     from PIL import Image
 
-    left, top, width, height = layout.primary
+    if layout.contents[layout.primary].look is None:
+        return ()
+    left, top, width, height = layout.screen(layout.primary)
+    rects = _render._named_rects(_grid(groups, layout, config)[1])
+    for home, (x0, y0, x1, y1), name, *_rest in _pinned(groups, layout):
+        if home == layout.primary:
+            rects[name] = (x0 - left, y0 - top, x1 - left, y1 - top)
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw_layer(image, widget_area_rects(groups, layout, config))
-    return cut_tiles(image, left, top, layout)
+    draw_layer(image, rects)
+    return cut_tile(image, left, top)
 
 
 class LayerPainter:
     """1 つの層を別のスレッドで作り、できた物を描画のスレッドへ渡す。
 
     paint() は request() のたびと、interval 秒ごとに呼ばれる。失敗しても
-    スレッドは続き、前の層がそのまま残る。
+    スレッドは続き、前の層がそのまま残る。None は、変わっていないことを
+    表す。
     """
 
-    def __init__(self, paint, interval=None, name="層"):
+    def __init__(self, paint, interval=None, name="層", made=None):
         self._paint = paint
         self._interval = interval
         self._name = name
+        self._made = made or (lambda: None)      # 新しい層ができたら呼ぶ
         self._changed = threading.Condition()
         self._wanted = True
         self._stopped = False
@@ -346,67 +358,101 @@ class LayerPainter:
                     self._result = result
                 self._finished += 1
                 self._changed.notify_all()
+                stopped = self._stopped
+            if result is not None and not stopped:
+                self._made()
 
 
 class EffectScene:
-    """泡・ゼリーの壁紙の、今の 1 コマ。
+    """デスクトップの、今の 1 コマ。
 
     advance() で動きを進め、draw() で面へ描く。どちらも描画のスレッド
     から呼ぶ。面が作り直されたら、筆と画像は draw() が作り直す。
     """
 
-    # 体の上に重ねる画像（奥から）。"areas" はエリアの文字。
-    LAYERS = ("areas", "widgets")
+    # エリアの上に重ねる画像（奥から）。"areas" はエリアの文字、"leaving" は
+    # 消えていく途中の文字。
+    LAYERS = ("leaving", "areas", "widgets")
+    #: エリアの切り替わりに、1 秒に何コマかける物として長さを決めるか。
+    FADE_FPS = 30
 
-    def __init__(self, mode, layout, config=None, seed=None):
-        self.sim = EffectSim(mode, seed)
-        self._config = config
+    def __init__(self, layout, config=None, seed=None):
+        config = config or {}
+        self.sims = {mode: EffectSim(mode, seed) for mode in MODES}
+        self._still = ()         # 動かないエリア
+        self._leaving = ()       # 消えていく途中の、動かないエリア
+        self._arriving = frozenset()     # 現れる途中のエリアと文字
+        self._fade = 1.0         # 切り替わりの進み具合。1 で終わり
+        self._fade_time = (animation_frames(config) / self.FADE_FPS
+                           if animation_enabled(config) else 0.0)
         self._style = AreaStyle.from_config(config)
-        self._backgrounds = {}   # 大きさ -> 色 (r, g, b) か、BGRX のバイト列
         self._tiles = {name: () for name in self.LAYERS}
+        self._pictures = {}      # モニターの見分け -> Picture
+        self._live = {}          # 動く背景の名前 -> Picture か VideoFrame
         self._surface = None
         self._generation = None
         self._images = {}        # 層の名前 -> [(画像, Tile)]
-        self.layout = None
-        self.relayout(layout)
+        self._painted = {}       # Picture -> 画像
+        self._live_images = {}   # 動く背景の名前 -> (画像, 今の絵)
+        self.layout = layout
+        self._ready = False      # エリアを 1 度でも受け取ったか
+
+    @staticmethod
+    def place_key(monitor) -> tuple:
+        """背景をどのモニターの物か見分ける値。大きさが変われば別の物。"""
+        return monitor.id or monitor.rect[:2], monitor.width, monitor.height
+
+    @property
+    def moving(self) -> bool:
+        """次のコマで絵が変わるか。背景の動画と写真は含まない。"""
+        return self._fade < 1 or (self._style.visible and any(
+            sim.bodies for sim in self.sims.values()))
 
     def relayout(self, layout) -> None:
         """モニターの並びを替える。エリアの揺れは続ける。
 
-        新しい並びで作った層が set_areas() に届くまで、エリアは主モニターから
-        見て前と同じ所に描く。左や上にモニターが増えると座標の原点が動くので、
-        ずらしておかないと、動いていないエリアまで動いた物として揺れる。
+        新しい並びで作った層が set_areas() に届くまで、エリアは画面の同じ所に
+        描く。左や上にモニターが増えると面の原点が動くので、ずらしておかないと、
+        動いていないエリアまで動いた物として揺れる。
         """
-        before = self.layout or layout
-        dx, dy = (layout.primary[axis] - before.primary[axis]
-                  for axis in (0, 1))
+        dx, dy = self.layout.left - layout.left, self.layout.top - layout.top
+        self._end_fade()
         if dx or dy:
-            self.sim.shift(dx, dy)
+            for sim in self.sims.values():
+                sim.shift(dx, dy)
+            self._still = tuple(replace(
+                panel, rect=_moved(panel.rect, dx, dy),
+                bounds=_moved(panel.bounds, dx, dy)) for panel in self._still)
             self._tiles = {name: tuple(
                 replace(tile, left=tile.left + dx, top=tile.top + dy)
                 for tile in tiles) for name, tiles in self._tiles.items()}
-        sizes = {rect[2:] for rect in layout.screens}
-        self._backgrounds = {
-            size: self._backgrounds.get(size) or self._make_background(size)
-            for size in sizes}
+            self._images = {}
         self.layout = layout
-        self._surface = None     # 背景と筆を作り直させる
 
-    def _make_background(self, size):
-        """静止画の壁紙と同じ背景。1 色だけなら、画像を持たずに色で返す。"""
-        image = _render.backdrop(*size, self._config)
-        extrema = image.getextrema()
-        if all(low == high for low, high in extrema):
-            return tuple(low for low, _high in extrema)
-        return image.tobytes("raw", "BGRX")
+    def _end_fade(self) -> None:
+        self._fade, self._leaving = 1.0, ()
+        self._arriving = frozenset()
+        self.set_tiles("leaving", ())
 
     def set_areas(self, layer) -> None:
         """エリアを差し替える。変わっていないエリアの揺れは続く。"""
-        self.sim.update(layer.panels)
+        for mode, sim in self.sims.items():
+            sim.update(layer.panels.get(mode, ()))
+        still = tuple(layer.panels.get("still", ()))
+        old = {*self._still, *self._tiles["areas"]}
+        new = {*still, *layer.tiles}
+        if self._ready and self._fade_time and old != new:
+            self._leaving = tuple(p for p in self._still if p not in new)
+            self._arriving = frozenset(new - old)
+            self.set_tiles("leaving", tuple(
+                tile for tile in self._tiles["areas"] if tile not in new))
+            self._fade = 0.0
+        self._ready = True
+        self._still = still
         self.set_tiles("areas", layer.tiles)
 
     def set_tiles(self, name, tiles) -> None:
-        """体の上に重ねる画像を差し替える。動きには触らない。"""
+        """エリアの上に重ねる画像を差し替える。動きには触らない。"""
         if tiles == self._tiles[name]:
             return
         self._tiles[name] = tiles
@@ -414,19 +460,46 @@ class EffectScene:
             for image, _tile in self._images.pop(name, ()):
                 self._surface.discard(image)
 
+    def set_pictures(self, pictures) -> None:
+        """動かない背景を {place_key: Picture} で差し替える。"""
+        self._pictures = dict(pictures)
+        for picture in set(self._painted) - set(self._pictures.values()):
+            self._surface.discard(self._painted.pop(picture))
+
+    def set_live(self, name, picture) -> None:
+        """動く背景の今の絵を差し替える。None なら、動かない背景に戻す。"""
+        if picture is None:
+            self._live.pop(name, None)
+        else:
+            self._live[name] = picture
+
+    @staticmethod
+    def live_key(content, monitor):
+        """モニターが映す動く背景の名前。動かない背景なら None。"""
+        if content.look is None:
+            return None
+        if content.background == "video":
+            return "video", content.path
+        if content.background == "photo":
+            return "photo", (monitor.width, monitor.height)
+        return None
+
     def advance(self, seconds) -> None:
-        self.sim.step(seconds)
+        for sim in self.sims.values():
+            sim.step(seconds)
+        if self._fade < 1:
+            self._fade = min(1.0, self._fade + seconds / self._fade_time)
+            if self._fade >= 1:
+                self._end_fade()
 
     def _prepare(self, surface) -> None:
         """この面で使う筆と画像をそろえる。"""
         if (surface is not self._surface
                 or surface.generation != self._generation):
-            self._images = {}
-            self._look = EffectLook(surface, self.sim.mode, self._style)
-            self._pictures = {
-                size: surface.bitmap(background, *size, opaque=True)
-                for size, background in self._backgrounds.items()
-                if isinstance(background, bytes)}
+            self._images, self._painted, self._live_images = {}, {}, {}
+            self._looks = {mode: EffectLook(surface, mode, self._style)
+                           for mode in self.sims}
+            self._still_look = StillLook(surface, self._style)
             self._surface = surface
             self._generation = surface.generation
         for name in self.LAYERS:
@@ -435,24 +508,91 @@ class EffectScene:
                     (surface.bitmap(tile.data, tile.width, tile.height), tile)
                     for tile in self._tiles[name]]
 
+    def _picture(self, monitor):
+        """モニターに敷く、動かない背景。無ければ None。
+
+        大きさが変わったモニターには、新しい絵が届くまで前の絵を敷く。
+        """
+        key = self.place_key(monitor)
+        return self._pictures.get(key) or next(
+            (picture for (name, *_size), picture in self._pictures.items()
+             if name == key[0]), None)
+
+    def ready(self, index) -> bool:
+        """index 番のモニターに敷く背景が、もうあるか。"""
+        monitor = self.layout.monitors[index]
+        return (self.live_key(self.layout.contents[index], monitor) in self._live
+                or self._picture(monitor) is not None)
+
+    def _live_image(self, surface, name, picture):
+        """動く背景の画像を、今の絵にして返す。"""
+        image, last = self._live_images.get(name, (None, None))
+        if picture is last:
+            return image
+        if last is not None and (last.width, last.height) == (
+                picture.width, picture.height):
+            surface.update_bitmap(image, picture.data, picture.width)
+        else:
+            if image is not None:
+                surface.discard(image)
+            image = surface.bitmap(
+                picture.data, picture.width, picture.height, opaque=True)
+        self._live_images[name] = image, picture
+        return image
+
+    def _draw_background(self, surface, index) -> None:
+        monitor, content = self.layout.monitors[index], self.layout.contents[index]
+        rect = self.layout.screen(index)
+        # モニターごとに切り抜き、背景をその画面だけに描く。
+        surface.push_clip(*rect)
+        name = self.live_key(content, monitor)
+        if name in self._live:
+            picture = self._live[name]
+            surface.draw_cover(self._live_image(surface, name, picture),
+                               (picture.width, picture.height), *rect)
+        else:
+            picture = self._picture(monitor)
+            if picture is not None and picture.data is not None:
+                if picture not in self._painted:
+                    self._painted[picture] = surface.bitmap(
+                        picture.data, picture.width, picture.height,
+                        opaque=True)
+                size = picture.width, picture.height
+                if size == rect[2:]:
+                    surface.draw_bitmap(self._painted[picture], *rect)
+                else:
+                    surface.draw_cover(self._painted[picture], size, *rect)
+            else:
+                # 絵がまだ無い所は、窓に穴があいていて見えない。
+                color = picture.color if picture is not None else (0, 0, 0)
+                surface.fill((*(value / 255 for value in color), 1))
+        surface.pop_clip()
+
     def draw(self, surface) -> None:
         """1 コマを描く。surface.begin() と end() の間で呼ぶ。"""
         self._prepare(surface)
-        for rect in self.layout.screens:
-            size = rect[2:]
-            # モニターごとに切り抜き、背景をその画面だけに描く。
-            surface.push_clip(*rect)
-            if size in self._pictures:
-                surface.draw_bitmap(self._pictures[size], *rect)
-            else:
-                surface.fill((*(value / 255 for value in
-                                self._backgrounds[size]), 1))
-            surface.pop_clip()
-        self._look.draw(self.sim)
+        for index, content in enumerate(self.layout.contents):
+            if content.look is not None:
+                self._draw_background(surface, index)
+
+        def opacity(entry):
+            return self._fade if entry in self._arriving else 1.0
+
+        for panel in self._leaving:
+            self._still_look.draw(panel, 1 - self._fade)
+        for panel in self._still:
+            self._still_look.draw(panel, opacity(panel))
+        for mode, sim in self.sims.items():
+            self._looks[mode].draw(sim)
         for name in self.LAYERS:
             for image, tile in self._images[name]:
                 surface.draw_bitmap(
-                    image, tile.left, tile.top, tile.width, tile.height)
+                    image, tile.left, tile.top, tile.width, tile.height,
+                    1 - self._fade if name == "leaving" else opacity(tile))
+
+
+def _moved(rect, dx, dy) -> tuple:
+    return rect[0] + dx, rect[1] + dy, rect[2] + dx, rect[3] + dy
 
 
 class FramePacer:

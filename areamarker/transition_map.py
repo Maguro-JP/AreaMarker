@@ -7,7 +7,7 @@
 必ずここに通してから描画側を呼ぶ。
 
 - cut は描画側に対応が無い。意味自体が「演出なし」なので、
-  特殊値 None に解決し、呼び出し側は演出フレームを挟まずに
+  特殊値 None に解決し、呼び出し側は途中の画像を挟まずに
   そのまま切り替える。
 - blur も描画側に無いため、最も近い柔らかい切り替わりである
   fade（クロスフェード）に落とす。dissolve は粒子状の置き換えで
@@ -52,15 +52,14 @@ def resolve_render_name(core_name, seed=None) -> str | None:
     return CORE_TO_RENDER[core_name]
 
 
-def transition_frames_for(old_img, new_img, core_name, seconds, seed=None):
-    """核の演出名で、古い画像から新しい画像へのフレーム列を作る。
+def transition_for(old_img, new_img, core_name, seed=None):
+    """核の演出名で、切り替わりの途中を描く関数を作る。
 
-    cut のときは空のリスト（演出フレームなし）。それ以外は
-    解決した描画側の名前で transitions.transition_frames を呼ぶ。
+    cut のときは None（途中を挟まない）。それ以外は、解決した描画側の
+    名前で transitions.transition_painter を呼ぶ。
     """
     render_name = resolve_render_name(core_name, seed=seed)
     if render_name is None:
-        return []
-    return transitions.transition_frames(
-        old_img, new_img, render_name, seconds=seconds, seed=seed
-    )
+        return None
+    return transitions.transition_painter(
+        old_img, new_img, render_name, seed=seed)

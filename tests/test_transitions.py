@@ -39,6 +39,12 @@ def top_bottom(top, bottom, size=SIZE):
     return img
 
 
+def play(old, new, name, seed=None, count=5):
+    """演出を始めから終わりまで、等しい間隔の count 枚で描く。"""
+    paint = transitions.transition_painter(old, new, name, seed=seed)
+    return [paint(index / (count - 1)) for index in range(count)]
+
+
 def pixels(img):
     return list(img.getdata())
 
@@ -50,7 +56,7 @@ def assert_near(testcase, pixel, color, tol=40):
 
 
 class AllEffectsTest(unittest.TestCase):
-    """全ての演出に共通の約束（枚数・大きさ・端の一致）。"""
+    """全ての演出に共通の約束（大きさ・端の一致）。"""
 
     def setUp(self):
         self.old = solid(RED)
@@ -60,36 +66,24 @@ class AllEffectsTest(unittest.TestCase):
         for name in transitions.AVAILABLE:
             self.assertIn(name, transitions._EFFECTS)
 
-    def test_count_size_and_endpoints(self):
+    def test_size_and_endpoints(self):
         for name in transitions.AVAILABLE:
             with self.subTest(name=name):
-                result = transitions.transition_frames(
-                    self.old, self.new, name, seconds=1.0, fps=10, seed=7
-                )
-                self.assertEqual(len(result), 10)
+                result = play(self.old, self.new, name, seed=7, count=10)
                 for frame in result:
                     self.assertEqual(frame.size, SIZE)
                     self.assertEqual(frame.mode, "RGB")
                 self.assertEqual(pixels(result[0]), pixels(self.old))
                 self.assertEqual(pixels(result[-1]), pixels(self.new))
 
-    def test_default_is_one_second_at_30fps(self):
-        result = transitions.transition_frames(self.old, self.new, "fade")
-        self.assertEqual(len(result), 30)
-
-    def test_frame_count_has_minimum_two(self):
-        result = transitions.transition_frames(
-            self.old, self.new, "fade", seconds=0.01, fps=10
-        )
-        self.assertEqual(len(result), 2)
-        self.assertEqual(pixels(result[0]), pixels(self.old))
-        self.assertEqual(pixels(result[-1]), pixels(self.new))
+    def test_outside_the_range_is_one_of_the_two(self):
+        paint = transitions.transition_painter(self.old, self.new, "slide_up")
+        self.assertEqual(pixels(paint(-0.5)), pixels(self.old))
+        self.assertEqual(pixels(paint(1.5)), pixels(self.new))
 
     def test_different_sizes_matched_to_new(self):
         bigger_old = solid(RED, size=(80, 48))
-        result = transitions.transition_frames(
-            bigger_old, self.new, "slide_left", seconds=0.5, fps=10
-        )
+        result = play(bigger_old, self.new, "slide_left")
         for frame in result:
             self.assertEqual(frame.size, SIZE)
         self.assertEqual(pixels(result[-1]), pixels(self.new))
@@ -98,15 +92,13 @@ class AllEffectsTest(unittest.TestCase):
         old_before = pixels(self.old)
         new_before = pixels(self.new)
         for name in transitions.AVAILABLE:
-            transitions.transition_frames(
-                self.old, self.new, name, seconds=0.5, fps=6, seed=3
-            )
+            play(self.old, self.new, name, seed=3, count=3)
         self.assertEqual(pixels(self.old), old_before)
         self.assertEqual(pixels(self.new), new_before)
 
     def test_unknown_name_raises(self):
         with self.assertRaises(ValueError):
-            transitions.transition_frames(self.old, self.new, "spin")
+            play(self.old, self.new, "spin")
 
 
 class ResolveTest(unittest.TestCase):
@@ -124,10 +116,7 @@ class ResolveTest(unittest.TestCase):
         )
 
     def test_random_frames_run(self):
-        result = transitions.transition_frames(
-            solid(RED), solid(BLUE), "random", seconds=1.0, fps=6, seed=42
-        )
-        self.assertEqual(len(result), 6)
+        result = play(solid(RED), solid(BLUE), "random", seed=42, count=6)
         self.assertEqual(pixels(result[0]), pixels(solid(RED)))
         self.assertEqual(pixels(result[-1]), pixels(solid(BLUE)))
 
@@ -138,10 +127,7 @@ class ResolveTest(unittest.TestCase):
 
 class FadeTest(unittest.TestCase):
     def test_middle_is_between(self):
-        result = transitions.transition_frames(
-            solid((0, 0, 0)), solid((200, 100, 40)), "fade",
-            seconds=1.0, fps=5,
-        )
+        result = play(solid((0, 0, 0)), solid((200, 100, 40)), "fade")
         r, g, b = result[2].getpixel((0, 0))
         self.assertTrue(0 < r < 200)
         self.assertTrue(0 < g < 100)
@@ -149,10 +135,7 @@ class FadeTest(unittest.TestCase):
 
     def test_fade_black_middle_is_dark(self):
         # 白から白でも、真ん中は黒に沈むこと
-        result = transitions.transition_frames(
-            solid((255, 255, 255)), solid((255, 255, 255)), "fade_black",
-            seconds=1.0, fps=5,
-        )
+        result = play(solid((255, 255, 255)), solid((255, 255, 255)), "fade_black")
         self.assertEqual(result[2].getpixel((0, 0)), (0, 0, 0))
         # 沈み切る前と浮かび上がる途中は中間の暗さ
         self.assertLess(result[1].getpixel((0, 0))[0], 255)
@@ -162,10 +145,7 @@ class FadeTest(unittest.TestCase):
 
     def test_fade_white_middle_is_bright(self):
         # 黒から黒でも、真ん中は白に飛ぶこと
-        result = transitions.transition_frames(
-            solid((0, 0, 0)), solid((0, 0, 0)), "fade_white",
-            seconds=1.0, fps=5,
-        )
+        result = play(solid((0, 0, 0)), solid((0, 0, 0)), "fade_white")
         self.assertEqual(result[2].getpixel((0, 0)), (255, 255, 255))
         self.assertGreater(result[1].getpixel((0, 0))[0], 0)
         self.assertLess(result[3].getpixel((0, 0))[0], 255)
@@ -176,9 +156,7 @@ class SlideTest(unittest.TestCase):
         self.old = solid(RED)
         # 新しい画像は左が青・右が黄（どちらがどちら側から来たか分かる）
         self.new = halves(BLUE, YELLOW)
-        self.frames = transitions.transition_frames(
-            self.old, self.new, "slide_left", seconds=1.0, fps=5
-        )
+        self.frames = play(self.old, self.new, "slide_left")
 
     def test_slide_left_boundary_in_middle(self):
         mid = self.frames[2]
@@ -192,9 +170,7 @@ class SlideTest(unittest.TestCase):
         self.assertIn(BLUE, row)
 
     def test_slide_right_mirror(self):
-        frames = transitions.transition_frames(
-            self.old, self.new, "slide_right", seconds=1.0, fps=5
-        )
+        frames = play(self.old, self.new, "slide_right")
         mid = frames[2]
         w, h = SIZE
         # 左から入るので、左端は新しい画像の右端（黄）、右端は古い画像
@@ -203,15 +179,11 @@ class SlideTest(unittest.TestCase):
 
     def test_slide_up_and_down(self):
         new = top_bottom(BLUE, YELLOW)
-        up = transitions.transition_frames(
-            self.old, new, "slide_up", seconds=1.0, fps=5
-        )[2]
+        up = play(self.old, new, "slide_up")[2]
         w, h = SIZE
         self.assertEqual(up.getpixel((w // 2, 0)), RED)
         self.assertEqual(up.getpixel((w // 2, h - 1)), BLUE)
-        down = transitions.transition_frames(
-            self.old, new, "slide_down", seconds=1.0, fps=5
-        )[2]
+        down = play(self.old, new, "slide_down")[2]
         self.assertEqual(down.getpixel((w // 2, 0)), YELLOW)
         self.assertEqual(down.getpixel((w // 2, h - 1)), RED)
 
@@ -220,9 +192,7 @@ class PushTest(unittest.TestCase):
     def test_push_left_moves_both(self):
         old = halves(RED, GREEN)     # 左:赤 右:緑
         new = halves(BLUE, YELLOW)   # 左:青 右:黄
-        mid = transitions.transition_frames(
-            old, new, "push_left", seconds=1.0, fps=5
-        )[2]
+        mid = play(old, new, "push_left")[2]
         w, h = SIZE
         # 左半分は押し出される途中の古い画像の右半分（緑）、
         # 右半分は続いて入る新しい画像の左半分（青）
@@ -232,9 +202,7 @@ class PushTest(unittest.TestCase):
     def test_push_up_moves_both(self):
         old = top_bottom(RED, GREEN)
         new = top_bottom(BLUE, YELLOW)
-        mid = transitions.transition_frames(
-            old, new, "push_up", seconds=1.0, fps=5
-        )[2]
+        mid = play(old, new, "push_up")[2]
         w, h = SIZE
         self.assertEqual(mid.getpixel((w // 2, h // 4)), GREEN)
         self.assertEqual(mid.getpixel((w // 2, 3 * h // 4)), BLUE)
@@ -244,9 +212,7 @@ class WipeTest(unittest.TestCase):
     def test_wipe_right_reveals_in_place(self):
         old = solid(RED)
         new = halves(BLUE, YELLOW)
-        mid = transitions.transition_frames(
-            old, new, "wipe_right", seconds=1.0, fps=5
-        )[2]
+        mid = play(old, new, "wipe_right")[2]
         w, h = SIZE
         # 左半分は新しい画像の左半分（青）がその場に現れ、右は古い画像。
         # slide と違い、新しい画像は動かないので右半分は黄にならない
@@ -256,9 +222,7 @@ class WipeTest(unittest.TestCase):
     def test_wipe_left_reveals_in_place(self):
         old = solid(RED)
         new = halves(BLUE, YELLOW)
-        mid = transitions.transition_frames(
-            old, new, "wipe_left", seconds=1.0, fps=5
-        )[2]
+        mid = play(old, new, "wipe_left")[2]
         w, h = SIZE
         self.assertEqual(mid.getpixel((3 * w // 4, h // 2)), YELLOW)
         self.assertEqual(mid.getpixel((w // 4, h // 2)), RED)
@@ -266,9 +230,7 @@ class WipeTest(unittest.TestCase):
 
 class ZoomTest(unittest.TestCase):
     def test_zoom_in_grows_from_center(self):
-        mid = transitions.transition_frames(
-            solid(RED), solid(BLUE), "zoom_in", seconds=1.0, fps=5
-        )[2]
+        mid = play(solid(RED), solid(BLUE), "zoom_in")[2]
         w, h = SIZE
         # 中央は新しい画像、四隅はまだ古い画像
         self.assertEqual(mid.getpixel((w // 2, h // 2)), BLUE)
@@ -280,9 +242,7 @@ class ZoomTest(unittest.TestCase):
         # 広い範囲を占め、引くにつれて元の広さに落ち着く
         new = solid(BLUE)
         new.paste(solid(YELLOW, size=(16, 12)), (12, 6))
-        frames = transitions.transition_frames(
-            solid(RED), new, "zoom_out", seconds=1.0, fps=5
-        )
+        frames = play(solid(RED), new, "zoom_out")
         w, h = SIZE
         early = frames[1]
         assert_near(self, early.getpixel((w // 2, h // 2)), YELLOW)
@@ -302,28 +262,20 @@ class DissolveTest(unittest.TestCase):
         self.new = solid(BLUE)
 
     def test_same_seed_same_result(self):
-        a = transitions.transition_frames(
-            self.old, self.new, "dissolve", seconds=1.0, fps=5, seed=99
-        )
-        b = transitions.transition_frames(
-            self.old, self.new, "dissolve", seconds=1.0, fps=5, seed=99
-        )
+        a = play(self.old, self.new, "dissolve", seed=99)
+        b = play(self.old, self.new, "dissolve", seed=99)
         for fa, fb in zip(a, b):
             self.assertEqual(pixels(fa), pixels(fb))
 
     def test_middle_is_a_mix_of_both(self):
-        frames = transitions.transition_frames(
-            self.old, self.new, "dissolve", seconds=1.0, fps=5, seed=99
-        )
+        frames = play(self.old, self.new, "dissolve", seed=99)
         mid_colors = set(pixels(frames[2]))
         self.assertIn(RED, mid_colors)
         self.assertIn(BLUE, mid_colors)
 
     def test_replacement_grows_monotonically(self):
         # 後のフレームほど新しい画像の画素が多い（散らばり方が固定）
-        frames = transitions.transition_frames(
-            self.old, self.new, "dissolve", seconds=1.0, fps=9, seed=99
-        )
+        frames = play(self.old, self.new, "dissolve", seed=99, count=9)
         counts = [
             sum(1 for p in pixels(f) if p == BLUE) for f in frames
         ]

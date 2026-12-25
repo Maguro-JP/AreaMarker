@@ -1,8 +1,9 @@
-"""本物の Windows デスクトップで、泡・ゼリーが見えているかを確かめる。
+"""本物の Windows デスクトップで、エリア・泡・ゼリー・動画が見えているかを確かめる。
 
 窓の中身ではなく画面そのものを撮って判定する。窓が正しく描けていても、
 デスクトップの後ろに隠れたり、一部しか覆わなかったりすることがあるため。
 撮った画像は判定の前に保存し、失敗したときも原因を目で追えるようにする。
+利用者の壁紙の設定が、どの段階でも変わっていないことも確かめる。
 
 使い方（Windows の CI だけ）::
 
@@ -15,6 +16,8 @@ import ctypes
 import faulthandler
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +25,10 @@ import traceback
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageGrab
 
+#: 動く演出。
 MODES = ("bubble", "jelly")
+#: 動かないエリアに、設定のどこを変えて出すか。None の背景は利用者の壁紙。
+STILLS = ("areas", "no-text", "own-wallpaper")
 
 #: 元の壁紙と見分けやすい背景色の候補。元の壁紙から一番遠い色を使う。
 BACKGROUNDS = ((150, 90, 20), (20, 110, 90), (120, 30, 110))
@@ -63,10 +69,17 @@ LEFTOVER_MAX = 0.02
 #: なので、塗り変わる割合は低い（実機で泡が約 41%、ゼリーが約 99%）。
 ICON_KEPT_MIN = 0.6
 ICON_BEHIND_MIN = 0.25
-#: アイコン 1 つが占める大きさ（画素）の目安。エリアの広さを決めるのに使う。
-ICON_CELL = (100, 110)
+#: アイコンの矩形の中で、アイコンの画素が占める割合の下限。読んだ場所に
+#: アイコンがあれば、小さな絵でもこれを超える。
+ICON_THERE_MIN = 0.03
+#: エリアのすぐ外で、アイコンのはみ出しを探す幅（画素）。
+ICON_REACH = 10
+#: 文字を探すときに、エリアの内側へ避ける枠と丸い角の幅（画素）。
+TEXT_INSET = 20
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
 MIN_FPS = 20.0
+#: 試しに流す動画の 1 秒の枚数と、それに対して描けていてほしい枚数の下限。
+VIDEO_FPS, VIDEO_MIN_FPS = 24, 12.0
 
 
 # ---------------------------------------------------------------------------
@@ -209,13 +222,51 @@ def icon_layers(before, after, rect):
     return kept, share(changed, ImageChops.invert(icons)) or 0.0
 
 
-def icon_rect(points, monitor):
-    """アイコンの座標の並びを包む矩形を、monitor の中に収めて返す。"""
-    x0, y0, x1, y1 = monitor
-    return (max(x0, min(x for x, _ in points) - 24),
-            max(y0, min(y for _, y in points) - 24),
-            min(x1, max(x for x, _ in points) + ICON_CELL[0]),
-            min(y1, max(y for _, y in points) + ICON_CELL[1]))
+def icon_problems(image, icons, areas):
+    """エリアがアイコンを包んでいるかを、写っている画素で調べる。
+
+    image はアイコンと単色の背景だけの画面。読んだ矩形の数字どうしを比べる
+    だけでは、読み方そのもののずれを見落とすため、画面の絵と比べる。
+    """
+    wall = max(image.getcolors(image.width * image.height))[1]
+    drawn = changed_mask(Image.new("RGB", image.size, wall), image, CHANGED)
+    problems = []
+    for x0, y0, x1, y1 in icons:
+        part = drawn.crop((x0, y0, x1, y1))
+        if part.histogram()[255] < part.width * part.height * ICON_THERE_MIN:
+            problems.append(f"{x0, y0, x1, y1} にアイコンが写っていません")
+        if not any(left <= x0 and top <= y0 and x1 <= right and y1 <= bottom
+                   for left, top, right, bottom in areas):
+            problems.append(f"{x0, y0, x1, y1} のアイコンを包むエリアがありません")
+    for left, top, right, bottom in areas:
+        around = drawn.copy()
+        around.paste(0, (left, top, right, bottom))
+        box = around.crop((
+            max(0, left - ICON_REACH), max(0, top - ICON_REACH),
+            min(image.width, right + ICON_REACH),
+            min(image.height, bottom + ICON_REACH))).getbbox()
+        if box:
+            problems.append(
+                f"エリア {left, top, right, bottom} からアイコンがはみ出しています")
+    return problems
+
+
+def has_text(image, rect):
+    """動かないエリアの中に、塗りと違う色の物（文字）があるか。"""
+    x0, y0, x1, y1 = rect
+    inside = image.crop((x0 + TEXT_INSET, y0 + TEXT_INSET,
+                         x1 - TEXT_INSET, y1 - TEXT_INSET)).convert("RGB")
+    fill = max(inside.getcolors(inside.width * inside.height))[1]
+    drawn = changed_mask(Image.new("RGB", inside.size, fill), inside, CHANGED)
+    return drawn.getbbox() is not None
+
+
+def outside(mask, rects, reach):
+    """mask から、rects とその周り reach 画素を除いた物を返す。"""
+    rest = mask.copy()
+    for x0, y0, x1, y1 in rects:
+        rest.paste(0, (x0 - reach, y0 - reach, x1 + reach, y1 + reach))
+    return rest
 
 
 def border_box(image):
@@ -293,11 +344,11 @@ class Desktop:
         self.monitors = self._monitors()
 
     def _monitors(self):
-        from areamarker.livewall import enumerate_monitors
+        from areamarker.monitors import list_monitors
 
         left, top = self.origin
         return [(m.x - left, m.y - top, m.right - left, m.bottom - top)
-                for m in enumerate_monitors()] or [self.primary]
+                for m in list_monitors()] or [self.primary]
 
     def scale(self):
         return self._user.GetDpiForSystem() / 96
@@ -359,6 +410,31 @@ class Desktop:
         return mask.filter(ImageFilter.MinFilter(SHADOW * 2 + 1))
 
 
+def wallpaper_setting():
+    """利用者の壁紙の設定。(SPI_GETDESKWALLPAPER, レジストリの値の辞書)。"""
+    import winreg
+
+    text = ctypes.create_unicode_buffer(260)
+    ctypes.WinDLL("user32").SystemParametersInfoW(0x0073, 260, text, 0)
+    values = {}
+    with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as key:
+        for name in ("WallPaper", "WallpaperStyle", "TileWallpaper"):
+            try:
+                values[name] = winreg.QueryValueEx(key, name)[0]
+            except OSError:
+                values[name] = None
+    return text.value, values
+
+
+def setting_problems(original, when):
+    """壁紙の設定が original のままかを調べる。"""
+    now = wallpaper_setting()
+    if now == original:
+        return []
+    return [f"{when}に壁紙の設定が変わっています（{original} → {now}）"]
+
+
 class Session(threading.Thread):
     """トレイと同じく、作る・回す・片付けるを 1 本のスレッドで行う。"""
 
@@ -376,8 +452,7 @@ class Session(threading.Thread):
     def run(self):
         try:
             self.wallpaper = self._factory(
-                None, groups=self._groups, config=self._config,
-                stop_event=self.stopping)
+                self._groups, self._config, stop_event=self.stopping)
             self.result = self.wallpaper.start()
             self.started.set()
             if self.result.ok:
@@ -394,7 +469,7 @@ class Session(threading.Thread):
 
 
 # ---------------------------------------------------------------------------
-# 1 種類ぶんの確認
+# 1 種類ずつの確認
 # ---------------------------------------------------------------------------
 
 def _wait_for_border(desktop, rect, visible, timeout):
@@ -409,18 +484,27 @@ def _wait_for_border(desktop, rect, visible, timeout):
         time.sleep(0.1)
 
 
-def _observe(mode, desktop, session, before, out, rects):
-    """動いている間の判定。見つけた問題を文のリストで返す。"""
-    wallpaper = session.wallpaper
-    problems = []
-    print(f"{mode}: form={wallpaper.form}", flush=True)
-
-    # 画面を撮る間は描画が遅れるので、コマ数は撮らない時間に数える。
-    time.sleep(0.5)
+def _frame_rate(mode, wallpaper):
+    """1 秒に描いたコマの数。画面を撮ると遅れるので、撮らない時間に数える。"""
     count, since = wallpaper.frame_count, time.monotonic()
     time.sleep(2)
     fps = (wallpaper.frame_count - count) / (time.monotonic() - since)
     print(f"{mode}: {fps:.1f} fps", flush=True)
+    return fps
+
+
+def _grab(desktop, out, name):
+    image = desktop.grab()
+    image.save(out / f"{name}.png")
+    return image
+
+
+def _observe_effect(mode, desktop, session, before, out, rects):
+    """泡・ゼリーが動いている間の判定。"""
+    wallpaper = session.wallpaper
+    problems = []
+    time.sleep(0.5)
+    fps = _frame_rate(mode, wallpaper)
     if fps < MIN_FPS:
         problems.append(f"コマ数が {fps:.1f} fps しかありません")
 
@@ -453,8 +537,80 @@ def _observe(mode, desktop, session, before, out, rects):
     if not border_fits(found):
         problems.append(f"エリアが {first} に描かれていません（四辺 {found}）")
 
-    # デスクトップの変化を反映するときと同じ差し替え。動きは止まらない。
     count = wallpaper.frame_count
+    problems += _check_update(mode, desktop, wallpaper, out, visible, rects)
+    time.sleep(0.5)
+    if wallpaper.frame_count <= count:
+        problems.append("エリアを差し替えたあと、動きが止まりました")
+    return problems + _check_icons(mode, desktop, wallpaper, out)
+
+
+def _observe_still(mode, desktop, session, before, out, rects):
+    """動かないエリアの判定。変わらない間は描き直さないことも見る。"""
+    wallpaper = session.wallpaper
+    problems = []
+    time.sleep(1)               # 出るときのフェードが終わるまで
+    if _frame_rate(mode, wallpaper):
+        problems.append("変わっていないのに描き直しています")
+    image = _grab(desktop, out, f"{mode}-1-first")
+    visible = desktop.visible()
+    rect = rects[0]
+    found = border_shares(image, rect, visible, fineness(desktop.primary))
+    print(f"{mode}: area {rect} drawn {border_box(image)}", flush=True)
+    if not border_fits(found):
+        problems.append(f"エリアが {rect} に描かれていません（四辺 {found}）")
+
+    if mode == "own-wallpaper":
+        around = outside(visible, [rect], BORDER_OUT)
+        differs = share(changed_mask(before, image, CHANGED), around)
+        print(f"{mode}: outside the area differs {differs}", flush=True)
+        if differs is None or differs > LEFTOVER_MAX:
+            problems.append(f"エリアの外が元のデスクトップと違います（{differs}）")
+        return problems
+    text = has_text(image, rect)
+    print(f"{mode}: text {text}", flush=True)
+    if text != (mode == "areas"):
+        problems.append("文字が出ています" if text else "文字がありません")
+    if mode == "areas":
+        problems += _check_update(
+            mode, desktop, wallpaper, out, visible, rects)
+        problems += _check_icons(mode, desktop, wallpaper, out)
+    return problems
+
+
+def _observe_video(mode, desktop, session, before, out, rects):
+    """動画が背景の全体で動き、その上にエリアが出ているかの判定。"""
+    problems = []
+    # 最初のコマが届くまでは、利用者の壁紙が見えている。
+    deadline = time.monotonic() + 10
+    while (session.wallpaper.frame_count < VIDEO_FPS
+           and time.monotonic() < deadline):
+        time.sleep(0.2)
+    fps = _frame_rate(mode, session.wallpaper)
+    if not VIDEO_MIN_FPS <= fps <= VIDEO_FPS * 1.5:
+        problems.append(f"動画のコマ数が {fps:.1f} fps です")
+    first = _grab(desktop, out, f"{mode}-1-first")
+    time.sleep(0.5)
+    last = _grab(desktop, out, f"{mode}-2-last")
+    visible = desktop.visible()
+    for index, monitor in enumerate(desktop.monitors, 1):
+        problems += [f"画面 {index} {text}" for text in coverage_problems(
+            changed_mask(before, last, CHANGED), visible, monitor)]
+    moved = share(changed_mask(first, last, MOVED),
+                  outside(visible, [rects[0]], BORDER_OUT)) or 0.0
+    print(f"{mode}: moved {moved:.1%}", flush=True)
+    if moved < MOTION_MIN:
+        problems.append("動画が動いていません")
+    found = border_shares(last, rects[0], visible, fineness(desktop.primary))
+    if not border_fits(found):
+        problems.append(f"動画の上にエリアがありません（四辺 {found}）")
+    return problems
+
+
+def _check_update(mode, desktop, wallpaper, out, visible, rects):
+    """デスクトップの変化を反映するときと同じ差し替えを確かめる。"""
+    first, second = rects
+    problems = []
     wallpaper.update_groups(area_group(_to_screen(desktop, second)))
     image, found = _wait_for_border(desktop, second, visible, 3)
     image.save(out / f"{mode}-3-updated.png")
@@ -462,45 +618,54 @@ def _observe(mode, desktop, session, before, out, rects):
           flush=True)
     if not border_fits(found):
         problems.append(f"差し替えたエリアが {second} に出ません（四辺 {found}）")
-    if any((value or 0.0) > 1 - EDGE_MIN
-           for value in border_shares(image, first, visible, scale)):
+    left_over = border_shares(image, first, visible, fineness(desktop.primary))
+    if any((value or 0.0) > 1 - EDGE_MIN for value in left_over):
         problems.append("差し替える前のエリアが残っています")
-    time.sleep(0.5)
-    if wallpaper.frame_count <= count:
-        problems.append("エリアを差し替えたあと、動きが止まりました")
-    problems += _check_icons(mode, desktop, wallpaper, image, out)
-    if not session.is_alive():
-        problems.append("止めていないのに演出が終わりました")
     return problems
 
 
-def _check_icons(mode, desktop, wallpaper, before, out):
-    """本物のアイコンを包むエリアを出し、アイコンが手前に残るかを見る。"""
-    from areamarker import positions
+def _check_icons(mode, desktop, wallpaper, out):
+    """本物のアイコンから作ったエリアを出し、包む範囲と前後を見る。"""
+    from areamarker import monitors, positions
 
+    wallpaper.update_groups([])
+    time.sleep(1)
+    plain = _grab(desktop, out, f"{mode}-5-no-area")
     found = positions.read_icon_positions()
+    groups = positions.areas_from_positions(
+        [{**icon, "kind": "other"} for icon in found or ()],
+        monitors.list_monitors())
+    if not groups:
+        return ["デスクトップのアイコンを読めず、エリアを作れません"]
     left, top = desktop.origin
-    x0, y0, x1, y1 = desktop.primary
-    points = [(icon["x"] - left, icon["y"] - top) for icon in found or ()]
-    points = [(x, y) for x, y in points if x0 <= x < x1 and y0 <= y < y1]
-    if not points:
-        return ["デスクトップのアイコンを読めず、前後を確かめられません"]
-    rect = icon_rect(points, desktop.primary)
-    wallpaper.update_groups(area_group(_to_screen(desktop, rect)))
+
+    def in_image(rect):
+        return (rect[0] - left, rect[1] - top, rect[2] - left, rect[3] - top)
+
+    icons = [in_image(icon["rect"]) for icon in found if icon["rect"]]
+    areas = [in_image(group["rect"]) for group in groups]
+    print(f"{mode}: icons {icons} cell {found[0]['cell']} areas {areas}",
+          flush=True)
+    if len(icons) < len(found):
+        return ["アイコンの矩形を読めていません"]
+    problems = icon_problems(plain, icons, areas)
+    wallpaper.update_groups(groups)
     time.sleep(1.5)
-    image = desktop.grab()
-    image.save(out / f"{mode}-5-icons.png")
-    layers = icon_layers(before, image, rect)
-    if layers is None:
-        return [f"{rect} にアイコンが写っていません"]
-    kept, behind = layers
-    print(f"{mode}: icons {len(points)} in {rect} kept {kept:.1%} "
-          f"behind {behind:.1%}", flush=True)
-    problems = []
-    if behind < ICON_BEHIND_MIN:
-        problems.append(f"アイコンの後ろにエリアが出ていません（{behind:.1%}）")
-    if kept < ICON_KEPT_MIN:
-        problems.append(f"エリアがアイコンの上に重なっています（{kept:.1%}）")
+    image = _grab(desktop, out, f"{mode}-6-icons")
+    for area in areas:
+        layers = icon_layers(plain, image, area)
+        if layers is None:
+            problems.append(f"{area} にアイコンが写っていません")
+            continue
+        kept, behind = layers
+        print(f"{mode}: area {area} kept {kept:.1%} behind {behind:.1%}",
+              flush=True)
+        if behind < ICON_BEHIND_MIN:
+            problems.append(
+                f"アイコンの後ろにエリアが出ていません（{behind:.1%}）")
+        if kept < ICON_KEPT_MIN:
+            problems.append(
+                f"エリアがアイコンの上に重なっています（{kept:.1%}）")
     return problems
 
 
@@ -531,19 +696,54 @@ def _check_restored(mode, desktop, before, out):
     return []
 
 
-def check_mode(mode, factory, desktop, before, out):
-    """1 種類を動かして止め、見つけた問題をすべて返す。
-
-    CI の実行回数を減らすため、最初の問題で止めずに全部を集める。
-    """
-    rects = sample_rects(desktop.primary)
+def scenario(mode, before, out, video=None):
+    """mode で使う設定と、動いている間の判定をする関数を返す。"""
     config = {
-        "animated_effect": mode,
-        "background": pick_background(before),
+        "animated_effect": mode if mode in MODES else "off",
+        "text_enabled": mode != "no-text",
+        "background": None,
         "border_color": BORDER_COLOR,
         "border_width": BORDER_WIDTH,
         "border_opacity": 100,
     }
+    if mode == "video":
+        return {**config, "background": str(video)}, _observe_video
+    if mode != "own-wallpaper":
+        plain = out / "plain.png"
+        Image.new("RGB", (64, 64), pick_background(before)).save(plain)
+        config["background"] = str(plain)
+    return config, _observe_effect if mode in MODES else _observe_still
+
+
+def make_video(before, out):
+    """試しに流す短い動画を作る。ffmpeg が無ければ None。
+
+    元の壁紙からも枠の色からも遠い 2 色が、混ざりながら回り続ける。
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    path = out / "sample.mp4"
+    one = pick_background(before)
+    colors = "0x%02x%02x%02x" % one, "0x%02x%02x%02x" % tuple(
+        value // 2 for value in one)
+    source = (f"gradients=size=640x360:rate={VIDEO_FPS}:duration=3"
+              f":c0={colors[0]}:c1={colors[1]}:nb_colors=2:speed=0.05")
+    subprocess.run(
+        [ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", source,
+         "-pix_fmt", "yuv420p", str(path)],
+        check=True, timeout=60)
+    return path
+
+
+def check_mode(mode, factory, desktop, before, out, original, video=None):
+    """1 種類を動かして止め、見つけた問題をすべて返す。
+
+    CI の実行回数を減らすため、最初の問題で止めずに全部を集める。
+    original は、始める前の壁紙の設定（wallpaper_setting の値）。
+    """
+    rects = sample_rects(desktop.primary)
+    config, observe = scenario(mode, before, out, video)
     session = Session(factory, area_group(_to_screen(desktop, rects[0])),
                       config)
     problems = []
@@ -554,7 +754,11 @@ def check_mode(mode, factory, desktop, before, out):
         elif session.result is not None and not session.result.ok:
             problems.append(f"始められません: {session.result.message}")
         elif session.error is None:
-            problems += _observe(mode, desktop, session, before, out, rects)
+            print(f"{mode}: form={session.wallpaper.form}", flush=True)
+            problems += observe(mode, desktop, session, before, out, rects)
+            problems += setting_problems(original, "動いている間")
+            if not session.is_alive():
+                problems.append("止めていないのに表示が終わりました")
     except Exception:
         problems.append(f"確認の途中で失敗しました\n{traceback.format_exc()}")
     finally:
@@ -563,12 +767,13 @@ def check_mode(mode, factory, desktop, before, out):
     if session.is_alive():
         problems.append("合図から 10 秒たっても止まりません")
     if session.error:
-        problems.append(f"演出のスレッドで失敗しました\n{session.error}")
+        problems.append(f"表示のスレッドで失敗しました\n{session.error}")
     failure = getattr(session.wallpaper, "failure", None)
     if failure:
-        problems.append(f"演出が自分から止まりました: {failure}")
+        problems.append(f"表示が自分から止まりました: {failure}")
     try:
         problems += _check_restored(mode, desktop, before, out)
+        problems += setting_problems(original, "止めたあと")
     except Exception:
         problems.append(f"止めたあとを確認できません\n{traceback.format_exc()}")
     return [f"{mode}: {text}" for text in problems]
@@ -616,20 +821,25 @@ def main(argv=None):
     desktop = Desktop()
     out.mkdir(parents=True, exist_ok=True)
     _print_environment(desktop)
+    original = wallpaper_setting()
+    print(f"wallpaper: {original}", flush=True)
     desktop.clear()
-    before = desktop.grab()
-    before.save(out / "0-before.png")
+    before = _grab(desktop, out, "0-before")
 
     from areamarker.livewall import LiveWallpaper
 
+    video = make_video(before, out)
+    if video is None:
+        print("SKIP video: ffmpeg が無いので、動画は確かめていません", flush=True)
     problems = []
-    for mode in MODES:
-        problems += check_mode(mode, LiveWallpaper, desktop, before, out)
+    for mode in (*STILLS, *MODES, *(["video"] if video else [])):
+        problems += check_mode(
+            mode, LiveWallpaper, desktop, before, out, original, video)
     for text in problems:
         print(f"NG {text}", flush=True)
     if not problems:
-        print("OK: 動き・覆う範囲・エリアの位置・アイコンの前後・"
-              "止めたあとの戻りを確認しました")
+        print("OK: 動き・覆う範囲・エリアの位置・文字・アイコンの前後・"
+              "壁紙の設定・止めたあとの戻りを確認しました")
     return 1 if problems else 0
 
 

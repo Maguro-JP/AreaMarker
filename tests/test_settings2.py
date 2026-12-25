@@ -276,26 +276,17 @@ class StyleFormConversionTest(unittest.TestCase):
                 settings_mod.settings_from_form(values)
 
 
-class StyleApplyFormTest(unittest.TestCase):
-    def test_apply_form_passes_style_to_rebuild(self):
+class StyleSaveFormTest(unittest.TestCase):
+    def test_save_form_returns_the_style(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
-            calls = []
-
-            def stub_rebuild(cfg):
-                calls.append(cfg)
-                return Path(tmp) / "wall.png"
-
             values = settings_mod.form_values(settings_mod.default_settings())
             values["area_opacity"] = 25
             values["fill_enabled"] = False
             values["border_color"] = "#010101"
             values["background"] = "bg.mp4"
             values["area_enabled"]["画像"] = False
-            out = settings_mod.apply_form(values, path, rebuild=stub_rebuild)
-            self.assertEqual(out, Path(tmp) / "wall.png")
-            self.assertEqual(len(calls), 1)
-            cfg = calls[0]
+            cfg = settings_mod.save_form(values, path)
             self.assertEqual(cfg["area_opacity"], 25)
             self.assertFalse(cfg["fill_enabled"])
             self.assertEqual(cfg["border_color"], "#010101")
@@ -305,15 +296,13 @@ class StyleApplyFormTest(unittest.TestCase):
             self.assertEqual(loaded["area_opacity"], 25)
             self.assertFalse(loaded["areas"]["画像"]["enabled"])
 
-    def test_apply_form_bad_style_writes_nothing(self):
+    def test_save_form_bad_style_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
             values = settings_mod.form_values(settings_mod.default_settings())
             values["area_opacity"] = 200
             with self.assertRaises(ValueError):
-                settings_mod.apply_form(
-                    values, path, rebuild=lambda cfg: Path("x.png")
-                )
+                settings_mod.save_form(values, path)
             self.assertFalse(path.exists())
 
 

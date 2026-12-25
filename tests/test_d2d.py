@@ -64,11 +64,31 @@ class SurfaceTest(unittest.TestCase):
         self.path = FakeCom(self.log, "path", {
             17: (c_int32, [POINTER(c_void_p)], self.hand_out(self.sink)),
         })
-        self.image = FakeCom(self.log, "image")
+        self.image = FakeCom(self.log, "image", {
+            10: (c_int32, [c_void_p, c_void_p, c_uint32],
+                 lambda _area, data, pitch: self.seen.update(
+                     copied=(ctypes.string_at(data, 16), pitch)) or 0),
+        })
+
+        def draw_bitmap(_image, area, opacity, mode, source):
+            corners = [part and tuple(getattr(part[0], name) for name in (
+                "left", "top", "right", "bottom")) for part in (area, source)]
+            self.seen["drawn"] = (corners[0], opacity, mode, corners[1] or None)
+
+        def rounded(shape, *_rest):
+            s = shape.contents
+            self.seen["rounded"] = (
+                s.rect.left, s.rect.top, s.rect.right, s.rect.bottom,
+                s.radius_x, s.radius_y)
 
         self.target = FakeCom(self.log, "target", {
             4: (c_int32, [d2d.SizeU, c_void_p, c_uint32, POINTER(d2d.BitmapProperties),
                           POINTER(c_void_p)], self.hand_out(self.image)),
+            18: (None, [POINTER(d2d.RoundedRect), c_void_p, c_float, c_void_p],
+                 rounded),
+            19: (None, [POINTER(d2d.RoundedRect), c_void_p], rounded),
+            26: (None, [c_void_p, POINTER(d2d.Rect), c_float, c_uint32,
+                        POINTER(d2d.Rect)], draw_bitmap),
             30: (None, [c_void_p], None),
             45: (None, [POINTER(d2d.Rect), c_uint32], clip),
             46: (None, [], None),
@@ -183,6 +203,29 @@ class SurfaceTest(unittest.TestCase):
         surface.close()
         self.assertEqual(self.released("image"), 2)
 
+    def test_video_frame_replaces_the_pixels_and_covers_the_area(self):
+        surface = self.surface()
+        image = surface.bitmap(bytearray(16), 2, 2, opaque=True)
+        surface.update_bitmap(image, bytearray(range(16)), 2)
+        self.assertEqual(self.seen["copied"], (bytes(range(16)), 8))
+        # 正方形の絵を横長の場所へ。上下を同じだけ切り落とす。
+        surface.draw_cover(image, (2, 2), 10, 20, 40, 20)
+        self.assertEqual(self.seen["drawn"],
+                         ((10, 20, 50, 40), 1.0, 1, (0, 0.5, 2, 1.5)))
+
+    def test_picture_is_drawn_as_it_is_with_an_opacity(self):
+        surface = self.surface()
+        image = surface.bitmap(bytes(16), 2, 2)
+        surface.draw_bitmap(image, 3, 4, 2, 2, 0.5)
+        self.assertEqual(self.seen["drawn"], ((3, 4, 5, 6), 0.5, 0, None))
+
+    def test_rounded_rect_is_filled_or_outlined(self):
+        surface = self.surface()
+        for width, index in ((None, 19), (3, 18)):
+            surface.rounded_rect((1, 2, 30, 40), 6, None, width)
+            self.assertEqual(self.log[-1], ("target", index))
+            self.assertEqual(self.seen["rounded"], (1, 2, 30, 40, 6, 6))
+
     def test_other_failures_carry_the_code(self):
         surface = self.surface()
         self.end_results = [-2147467259]
@@ -205,7 +248,8 @@ class SurfaceTest(unittest.TestCase):
         for structure, size in (
                 (d2d.RenderTargetProperties, 28), (d2d.BitmapProperties, 16),
                 (d2d.GradientStop, 20), (d2d.RadialGradient, 24), (d2d.Matrix, 24),
-                (d2d.Bezier, 24), (d2d.Ellipse, 16), (d2d.GUID, 16)):
+                (d2d.Bezier, 24), (d2d.Ellipse, 16),
+                (d2d.RoundedRect, 24), (d2d.GUID, 16)):
             self.assertEqual(ctypes.sizeof(structure), size, structure.__name__)
         if ctypes.sizeof(c_void_p) == 8:
             self.assertEqual(ctypes.sizeof(d2d.HwndRenderTargetProperties), 24)

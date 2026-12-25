@@ -1,4 +1,4 @@
-"""泡・ゼリーの 1 コマの組み立て（層・モニターの並び・コマの間隔）の試験。"""
+"""デスクトップに出す 1 コマの組み立て（層・モニターの並び・コマの間隔）の試験。"""
 import threading
 import unittest
 from unittest.mock import patch
@@ -7,19 +7,40 @@ from PIL import Image, ImageDraw
 
 from areamarker import animated_effects as effects
 from areamarker.animated_effects import (
-    AreaLayer, EffectScene, FramePacer, LayerPainter, ScreenLayout,
-    area_layer, cut_tiles, widget_area_rects, widget_tiles,
+    AreaLayer, EffectScene, FramePacer, LayerPainter, Picture, ScreenLayout,
+    area_layer, cut_tile, premultiplied, widget_tiles,
 )
+from areamarker.monitors import Monitor
 from areamarker.effect_look import AreaStyle
 from areamarker.effect_sim import MODES
 from areamarker.positions import areas_from_positions
 
-FULL_HD = ScreenLayout.from_monitors([(0, 0, 1920, 1080)])
+EFFECT = {"animated_effect": "bubble"}
+FULL_HD = ScreenLayout.from_monitors([(0, 0, 1920, 1080)], EFFECT)
+
+
+def screens(*rects, **config):
+    """(左, 上, 幅, 高さ) の並びから作る。最初の物が主モニターで、id は A, B…。"""
+    return ScreenLayout.from_monitors([
+        Monitor(*rect, id=name, primary=name == "A")
+        for name, rect in zip("ABC", rects)], {**EFFECT, **config})
+
+
 GROUPS = [
     {"name": "Apps", "color": "#336699", "items": ["Editor", "Browser"], "rect": (100, 100, 400, 500)},
     {"name": "Photos", "items": ["trip.jpg"], "rect": (1520, 580, 1820, 980)},
     {"name": "Tools", "items": ["Calc"]},
 ]
+
+
+def panels_of(layer):
+    return [panel for panels in layer.panels.values() for panel in panels]
+
+
+def widget_area_rects(groups, layout):
+    seen = []
+    widget_tiles(lambda _image, rects: seen.append(rects), groups, layout)
+    return seen[0]
 
 
 def bounds(tiles):
@@ -31,20 +52,31 @@ class LayoutTest(unittest.TestCase):
         layout = ScreenLayout.from_monitors(
             [(0, 0, 1920, 1080), (-1280, -200, 1280, 1024)])
         self.assertEqual((layout.width, layout.height), (3200, 1280))
-        self.assertEqual(layout.screens, ((1280, 200, 1920, 1080), (0, 0, 1280, 1024)))
-        self.assertEqual(layout.primary, (1280, 200, 1920, 1080))
+        self.assertEqual([layout.screen(i) for i in (0, 1)],
+                         [(1280, 200, 1920, 1080), (0, 0, 1280, 1024)])
+        self.assertEqual(layout.primary, 0)
 
     def test_mirrored_monitor_counts_once_and_no_monitor_is_an_error(self):
-        self.assertEqual(ScreenLayout.from_monitors([(0, 0, 800, 600)] * 2).screens,
-                         ((0, 0, 800, 600),))
+        mirrored = screens((0, 0, 800, 600), (0, 0, 800, 600))
+        self.assertEqual([m.id for m in mirrored.monitors], ["A"])
         with self.assertRaises(ValueError):
             ScreenLayout.from_monitors([(0, 0, 0, 0)])
+
+
+    def test_each_monitor_has_its_own_content(self):
+        layout = screens((0, 0, 800, 600), (800, 0, 800, 600), (1600, 0, 800, 600),
+                         monitors={"b": {"mode": "off"},
+                                   "C": {"mode": "jelly", "background": "x.mp4"}})
+        self.assertEqual([content.look for content in layout.contents],
+                         ["bubble", None, "jelly"])
+        self.assertEqual([layout.screen(index) for index in layout.shown()],
+                         [(0, 0, 800, 600), (1600, 0, 800, 600)])
 
 
 class AreaLayerTest(unittest.TestCase):
     @staticmethod
     def panels(groups, layout, config=None):
-        return {p.name: p for p in area_layer(groups, layout, config).panels}
+        return {p.name: p for p in panels_of(area_layer(groups, layout, config))}
 
     def test_every_area_becomes_one_panel(self):
         panels = self.panels(GROUPS + [
@@ -79,16 +111,18 @@ class AreaLayerTest(unittest.TestCase):
 
     def test_name_avoids_the_icon_in_the_top_row_of_the_screen(self):
         """上端のアイコンには上の余白が無いので、名前は下の余白に出す。"""
-        def title_of(*icons, screens=((0, 0, 1920, 1080),)):
-            layout = ScreenLayout.from_monitors(screens)
+        def title_of(*icons, monitors=((0, 0, 1920, 1080),)):
+            layout = screens(*monitors)
             groups = areas_from_positions(
-                [(f"{n}", "shortcut", *icon) for n, icon in enumerate(icons)])
+                [(f"{n}", "shortcut", *icon) for n, icon in enumerate(icons)],
+                layout.monitors)
+            icons = [(x - layout.left, y - layout.top) for x, y in icons]
             layer = area_layer(groups, layout)
             (left, top, right, bottom), = bounds(layer.tiles)
             for x, y in icons:
                 self.assertFalse(left < x + 76 and right > x
                                  and top < y + 100 and bottom > y)
-            x0, y0, x1, y1 = layer.panels[0].rect
+            x0, y0, x1, y1 = panels_of(layer)[0].rect
             self.assertTrue(x0 <= left and right <= x1 and y0 <= top and bottom <= y1)
             return top
         self.assertGreater(title_of((21, 2), (21, 102), (21, 202)), 300)
@@ -96,7 +130,7 @@ class AreaLayerTest(unittest.TestCase):
         self.assertLess(title_of((300, 300)), 300)
         # 上にもモニターがあり、余白だけがそちらへ掛かっている。
         self.assertGreater(title_of(
-            (21, 1082), screens=((0, 0, 1920, 1080), (0, -1080, 1920, 1080))), 1100)
+            (21, 2), monitors=((0, 0, 1920, 1080), (0, -1080, 1920, 1080))), 1100)
 
     def test_long_names_shrink_before_they_are_cut(self):
         def title(name, width):
@@ -125,31 +159,32 @@ class AreaLayerTest(unittest.TestCase):
         self.assertEqual(set(widget_area_rects(groups, two)), {"Seen"})
 
     def test_margin_alone_does_not_reach_the_next_monitor(self):
-        layout = ScreenLayout.from_monitors([(0, 0, 1920, 1080), (-1280, 0, 1280, 1080)])
-        panel, = area_layer([{"name": "A", "items": ["x"],
-                              "rect": (1277, 0, 1401, 326)}], layout).panels
+        layout = screens((0, 0, 1920, 1080), (-1280, 0, 1280, 1080))
+        panel, = panels_of(area_layer([
+            {"name": "A", "items": ["x"], "rect": (-3, 0, 121, 326)}], layout))
         self.assertEqual(panel.rect, (1280, 0, 1401, 326))
         self.assertEqual(panel.bounds, (1280, 0, 3200, 1080))
 
     def test_text_is_as_fine_as_the_screen(self):
         rect = (300, 200, 1100, 600)
-        for height, least in ((1080, 14), (2160, 28)):
+        for height, pad, least in ((1080, 24, 14), (2160, 48, 28)):
             layout = ScreenLayout.from_monitors([(0, 0, height * 16 // 9, height)])
             (_l, top, _r, bottom), = bounds(area_layer(
-                [{"name": "Apps", "items": ["x"], "rect": rect}], layout).tiles)
+                [{"name": "Apps", "items": ["x"], "rect": rect, "pad": pad}],
+                layout).tiles)
             self.assertGreater(bottom - top, least)
 
     def test_several_monitors(self):
         layout = ScreenLayout.from_monitors([(0, 0, 1920, 1080), (-1280, 0, 1280, 2160)])
         panels = self.panels([
-            {"name": "Left", "items": ["x"], "rect": (50, 1500, 350, 1700)},
-            {"name": "Both", "items": ["x"], "rect": (1200, 100, 1400, 300)},
+            {"name": "Left", "items": ["x"], "rect": (-1230, 1500, -930, 1700)},
+            {"name": "Both", "items": ["x"], "rect": (-80, 100, 160, 300)},
             {"name": "Grid", "items": ["x"]},
         ], layout)
-        # rect は仮想画面の座標のまま、格子のエリアは主モニター（右）の中。
+        # 格子のエリアは主モニター（右）の中。2 台には跨がせない。
         self.assertEqual(panels["Left"].rect, (50, 1500, 350, 1700))
         self.assertEqual(panels["Left"].bounds, (0, 0, 1280, 2160))
-        self.assertEqual(panels["Both"].bounds, (0, 0, 3200, 2160))
+        self.assertEqual(panels["Both"].rect, (1280, 100, 1440, 300))
         self.assertEqual(panels["Grid"].bounds, (1280, 0, 3200, 1080))
         self.assertGreaterEqual(panels["Grid"].rect[0], 1280)
         self.assertLessEqual(panels["Grid"].rect[3], 1080)
@@ -165,19 +200,48 @@ class AreaLayerTest(unittest.TestCase):
             self.assertEqual(self.panels(groups, FULL_HD)[name].color,
                              self.panels(groups, two)[name].color)
 
-    def test_a_layer_is_cut_at_the_edges_of_the_monitors(self):
-        two = ScreenLayout.from_monitors([(0, 0, 100, 100), (100, 0, 100, 100)])
-        tiles = cut_tiles(Image.new("RGBA", (120, 20), (9, 9, 9, 255)), 40, 10, two)
-        self.assertEqual(bounds(tiles), [(40, 10, 100, 30), (100, 10, 160, 30)])
-        self.assertEqual(cut_tiles(Image.new("RGBA", (50, 50)), 0, 0, two), ())
+    def test_empty_edges_of_a_picture_are_dropped(self):
+        image = Image.new("RGBA", (120, 20))
+        image.paste((9, 9, 9, 255), (30, 5, 40, 15))
+        self.assertEqual(bounds(cut_tile(image, 40, 10)), [(70, 15, 80, 25)])
+        self.assertEqual(cut_tile(Image.new("RGBA", (50, 50)), 0, 0), ())
+
+    def test_pixels_are_handed_over_as_premultiplied_bgra(self):
+        image = Image.new("RGBA", (1, 1), (200, 100, 50, 128))
+        self.assertEqual(premultiplied(image), bytes((25, 50, 100, 128)))
+
+    def test_text_can_be_turned_off(self):
+        """文字だけが消え、エリアの場所は変わらない。"""
+        shown, hidden = (area_layer(GROUPS, FULL_HD, {"text_enabled": value})
+                         for value in (True, False))
+        self.assertTrue(shown.tiles)
+        self.assertEqual(hidden.tiles, ())
+        self.assertEqual([panel.rect for panel in panels_of(shown)],
+                         [panel.rect for panel in panels_of(hidden)])
+        self.assertFalse(any(panel.title for panel in panels_of(hidden)))
+
+    def test_areas_take_the_look_of_their_monitor(self):
+        layout = screens((0, 0, 800, 600), (800, 0, 800, 600), (1600, 0, 800, 600),
+                         monitors={"B": {"mode": "off"}, "C": {"mode": "areas"}})
+        groups = [{"name": name, "items": ["x"], "rect": (x, 100, x + 200, 300)}
+                  for name, x in (("one", 100), ("two", 900), ("three", 1700))]
+        layer = area_layer(groups, layout)
+        self.assertEqual({look: [panel.name for panel in panels]
+                          for look, panels in layer.panels.items()},
+                         {"bubble": ["one"], "still": ["three"]})
+        # 主モニターに何も出さないなら、格子のエリアとウィジェットも出さない。
+        off = screens((0, 0, 800, 600), monitors={"A": {"mode": "off"}})
+        self.assertEqual(area_layer([{"name": "G", "items": ["x"]}], off),
+                         AreaLayer({}, ()))
+        self.assertEqual(widget_tiles(None, groups, off), ())
 
 
 class WidgetLayerTest(unittest.TestCase):
     def test_drawn_on_the_primary_monitor_in_its_own_pixels(self):
         layout = ScreenLayout.from_monitors([(0, 0, 1920, 1080), (-800, 0, 800, 600)])
         groups = [
-            {"name": "Here", "items": ["x"], "rect": (900, 100, 1200, 300)},
-            {"name": "Elsewhere", "items": ["x"], "rect": (10, 10, 210, 210)},
+            {"name": "Here", "items": ["x"], "rect": (100, 100, 400, 300)},
+            {"name": "Elsewhere", "items": ["x"], "rect": (-790, 10, -590, 210)},
         ]
         seen = []
 
@@ -266,6 +330,18 @@ class FakeSurface:
         assert len(data) == width * height * 4
         return object()
 
+    def update_bitmap(self, image, data, width):
+        self.calls.append(("update", width))
+
+    def fade_brush(self, brush, opacity):
+        self.faded = opacity
+
+    def rounded_rect(self, rect, radius, brush, width=None):
+        self.calls.append(("round", rect, brush, self.faded, width))
+
+    def draw_cover(self, image, size, *rect):
+        self.calls.append(("cover", size, rect))
+
     def discard(self, image):
         self.discarded.append(image)
 
@@ -279,7 +355,7 @@ class FakeSurface:
         self.calls.append(("fill", color))
 
     def draw_bitmap(self, image, *rect):
-        self.calls.append(("image", rect))
+        self.calls.append(("image", rect[:4], *rect[4:]))
 
     def transform(self, *args):
         pass
@@ -325,15 +401,23 @@ def center(points):
 
 
 ONE = [{"name": "A", "color": "#336699", "items": ["x"], "rect": (40, 40, 240, 160)}]
-SMALL = ScreenLayout.from_monitors([(0, 0, 320, 200)])
+SMALL = screens((0, 0, 320, 200))
+
+
+def small(mode):
+    return screens((0, 0, 320, 200), animated_effect=mode)
+
+
+def scene_of(mode, config=None):
+    return EffectScene(small(mode), config, seed=1)
 
 
 class LookTest(unittest.TestCase):
     """設定が、体の描き方に届くこと。"""
 
     def draw(self, mode, groups=ONE, **config):
-        scene = EffectScene(mode, SMALL, config, seed=1)
-        scene.set_areas(area_layer(groups, SMALL, config))
+        scene = scene_of(mode, config)
+        scene.set_areas(area_layer(groups, scene.layout, config))
         surface = FakeSurface()
         scene.draw(surface)
         self.assertEqual(surface.open_shapes, 0)
@@ -403,6 +487,19 @@ class LookTest(unittest.TestCase):
             self.assertEqual({call[0] for call in surface.calls},
                              {"clip", "fill", "unclip", "image"})
 
+    def test_still_areas_look_like_the_wallpaper_file(self):
+        fill, line = self.draw("off").named("round")
+        self.assertEqual(fill[1], (40, 40, 240, 160))
+        self.assertAlmostEqual(fill[3], 56 / 255, delta=0.005)
+        # 線は太さの半分だけ内側に引き、エリアの外へはみ出さない。
+        self.assertEqual(line[1], (41.5, 41.5, 238.5, 158.5))
+        self.assertAlmostEqual(line[3], 200 / 255, delta=0.005)
+        self.assertEqual(line[4], 3)
+        only, = self.draw("off", fill_enabled=False).named("round")
+        self.assertEqual(only[4], 3)
+        self.assertEqual(self.draw(
+            "off", fill_enabled=False, border_enabled=False).named("round"), [])
+
     def test_area_colour_reaches_the_look(self):
         for mode in MODES:
             red, blue = (
@@ -418,27 +515,31 @@ class LookTest(unittest.TestCase):
 
     def test_brushes_are_made_once_per_colour(self):
         for mode in MODES:
-            scene = EffectScene(mode, SMALL, seed=1)
+            scene = scene_of(mode)
             surface = FakeSurface()
-            scene.set_areas(area_layer(ONE, SMALL))
+            scene.set_areas(area_layer(ONE, scene.layout))
             scene.draw(surface)
             count = len(surface.brushes)
             for _ in range(5):
                 scene.advance(1 / 60)
                 scene.draw(surface)
-            scene.set_areas(area_layer([dict(ONE[0], rect=(50, 50, 200, 150))], SMALL))
+            scene.set_areas(area_layer([dict(ONE[0], rect=(50, 50, 200, 150))], scene.layout))
             scene.draw(surface)
             self.assertEqual(len(surface.brushes), count)
 
 
 class SceneTest(unittest.TestCase):
     def test_layers_are_drawn_back_to_front_on_every_monitor(self):
-        two = ScreenLayout.from_monitors([(0, 0, 320, 200), (320, 0, 200, 200)])
-        scene = EffectScene("bubble", two, {"background": (255, 0, 51)})
-        scene.set_tiles("widgets", cut_tiles(
-            Image.new("RGBA", (5, 5), (1, 1, 1, 255)), 1, 1, two))
-        scene.set_areas(AreaLayer(area_layer(ONE, two).panels, cut_tiles(
-            Image.new("RGBA", (9, 9), (1, 1, 1, 255)), 0, 0, two)))
+        two = screens((0, 0, 320, 200), (320, 0, 200, 200))
+        scene = EffectScene(two)
+        scene.set_pictures({
+            scene.place_key(monitor): Picture.from_image(
+                Image.new("RGB", (monitor.width, monitor.height), (255, 0, 51)))
+            for monitor in two.monitors})
+        scene.set_tiles("widgets", cut_tile(
+            Image.new("RGBA", (5, 5), (1, 1, 1, 255)), 1, 1))
+        scene.set_areas(AreaLayer(area_layer(ONE, two).panels, cut_tile(
+            Image.new("RGBA", (9, 9), (1, 1, 1, 255)), 0, 0)))
         surface = FakeSurface()
         scene.draw(surface)
         self.assertEqual(surface.calls[:6], [
@@ -448,21 +549,86 @@ class SceneTest(unittest.TestCase):
         self.assertEqual({call[0] for call in surface.calls[6:-2]},
                          {"shape", "line", "spot"})
         self.assertEqual(surface.calls[-2:], [
-            ("image", (0, 0, 9, 9)), ("image", (1, 1, 5, 5))])
+            ("image", (0, 0, 9, 9), 1.0), ("image", (1, 1, 5, 5), 1.0)])
 
-    def test_background_photo_is_loaded_once_and_not_scaled(self):
-        photo = Image.linear_gradient("L").convert("RGB")
-        with patch.object(effects._render, "backdrop",
-                          wraps=effects._render.backdrop) as load:
-            scene = EffectScene("jelly", SMALL, {"background_image": photo})
-            for surface in (FakeSurface(), FakeSurface()):   # 面の作り直し
+    def test_background_picture_is_kept_until_it_changes(self):
+        scene = EffectScene(SMALL)
+        key = scene.place_key(SMALL.monitors[0])
+        photo = Picture.from_image(
+            Image.linear_gradient("L").convert("RGB").resize((320, 200)))
+        surface = FakeSurface()
+        with patch.object(surface, "bitmap", wraps=surface.bitmap) as bitmap:
+            for _ in range(3):
+                scene.set_pictures({key: photo})
                 scene.draw(surface)
-                self.assertIn(("image", (0, 0, 320, 200)), surface.calls)
-        self.assertEqual(load.call_count, 1)
+            self.assertIn(("image", (0, 0, 320, 200)), surface.calls)
+            self.assertEqual(bitmap.call_count, 1)
+            scene.set_pictures({key: Picture(320, 200, color=(1, 2, 3))})
+            self.assertEqual(len(surface.discarded), 1)
+
+    def test_two_videos_and_an_untouched_monitor(self):
+        layout = screens((0, 0, 320, 200), (320, 0, 200, 200), (520, 0, 200, 200),
+                         monitors={"A": {"mode": "bubble", "background": "a.mp4"},
+                                   "B": {"mode": "video", "background": "b.mp4"},
+                                   "C": {"mode": "off"}})
+        scene, surface = EffectScene(layout), FakeSurface()
+        frames = [Picture(8, 4, data=bytearray(128)) for _ in range(3)]
+        scene.set_live(("video", "a.mp4"), frames[0])
+        scene.set_live(("video", "b.mp4"), frames[1])
+        with patch.object(surface, "bitmap", wraps=surface.bitmap) as bitmap:
+            scene.draw(surface)
+            self.assertEqual(surface.named("cover"), [
+                ("cover", (8, 4), (0, 0, 320, 200)), ("cover", (8, 4), (320, 0, 200, 200))])
+            self.assertEqual(len(surface.named("clip")), 2)
+            # 次のコマは、同じ画像の中身だけを替える。
+            scene.set_live(("video", "b.mp4"), frames[2])
+            scene.draw(surface)
+            self.assertEqual(surface.named("update"), [("update", 8)])
+            self.assertEqual(bitmap.call_count, 2)
+        # 再生できなくなったモニターだけが、動かない背景に戻る。
+        scene.set_live(("video", "b.mp4"), None)
+        surface.calls.clear()
+        scene.draw(surface)
+        self.assertEqual(len(surface.named("cover")), 1)
+        self.assertEqual(len(surface.named("fill")), 1)
+
+    def test_still_areas_ask_for_frames_only_while_they_fade(self):
+        scene = scene_of("off", {"animation_frames": 30})
+        surface = FakeSurface()
+        scene.set_areas(area_layer(ONE, scene.layout))
+        self.assertFalse(scene.moving)
+        scene.set_areas(area_layer(
+            [dict(ONE[0], rect=(50, 50, 200, 150))], scene.layout))
+        self.assertTrue(scene.moving)
+        scene.advance(0.5)
+        scene.draw(surface)
+        self.assertEqual(len(surface.named("round")), 4)     # 消える物と現れる物
+        for call in surface.named("round")[::2]:
+            self.assertAlmostEqual(call[3], 28 / 255, delta=0.005)
+        scene.advance(0.6)
+        self.assertFalse(scene.moving)
+        surface.calls.clear()
+        scene.draw(surface)
+        self.assertEqual(len(surface.named("round")), 2)
+        same = area_layer([dict(ONE[0], rect=(50, 50, 200, 150))], scene.layout)
+        scene.set_areas(same)
+        self.assertFalse(scene.moving)
+
+    def test_fade_can_be_turned_off(self):
+        scene = scene_of("off", {"animation_enabled": False})
+        for groups in (ONE, []):
+            scene.set_areas(area_layer(groups, scene.layout))
+            self.assertFalse(scene.moving)
+
+    def test_effects_rest_when_there_is_nothing_to_move(self):
+        scene = scene_of("bubble")
+        self.assertFalse(scene.moving)
+        scene.set_areas(area_layer(ONE, scene.layout))
+        self.assertTrue(scene.moving)
 
     def test_pictures_are_remade_only_when_needed(self):
-        scene = EffectScene("bubble", SMALL)
-        tiles = cut_tiles(Image.new("RGBA", (9, 9), (1, 1, 1, 255)), 0, 0, SMALL)
+        scene = EffectScene(SMALL)
+        tiles = cut_tile(Image.new("RGBA", (9, 9), (1, 1, 1, 255)), 0, 0)
         scene.set_tiles("areas", tiles)
         surface = FakeSurface()
         with patch.object(surface, "bitmap", wraps=surface.bitmap) as bitmap:
@@ -481,8 +647,8 @@ class SceneTest(unittest.TestCase):
 
     def test_every_frame_draws_a_new_outline(self):
         for mode in MODES:
-            scene = EffectScene(mode, SMALL, seed=1)
-            scene.set_areas(area_layer(ONE, SMALL))
+            scene = scene_of(mode)
+            scene.set_areas(area_layer(ONE, scene.layout))
             shapes = []
             for _ in range(3):
                 surface = FakeSurface()
@@ -492,41 +658,42 @@ class SceneTest(unittest.TestCase):
             self.assertEqual(len(set(shapes)), 3)
 
     def test_motion_goes_on_when_monitors_or_areas_change(self):
-        two = ScreenLayout.from_monitors([(0, 0, 320, 200), (-640, 0, 640, 200)])
-        scene = EffectScene("jelly", SMALL)
-        scene.set_areas(area_layer(ONE, SMALL))
+        two = screens((0, 0, 320, 200), (-640, 0, 640, 200), animated_effect="jelly")
+        scene = scene_of("jelly")
+        sim = scene.sims["jelly"]
+        scene.set_areas(area_layer(ONE, scene.layout))
         scene.advance(0.05)
-        body, modes = scene.sim.bodies[0], list(scene.sim.bodies[0].modes)
+        body, modes = sim.bodies[0], list(sim.bodies[0].modes)
         scene.relayout(two)
-        scene.set_areas(area_layer([dict(ONE[0], rect=(680, 40, 880, 160))], two))
-        self.assertIs(scene.sim.bodies[0], body)
+        scene.set_areas(area_layer(ONE, two))
+        self.assertIs(sim.bodies[0], body)
         self.assertEqual(body.modes, modes)
-        self.assertAlmostEqual(scene.sim.time, 0.05)
+        self.assertAlmostEqual(sim.time, 0.05)
         self.assertEqual(body.shape.bounds, (640, 0, 960, 200))
-
 
     def test_a_new_monitor_on_the_left_does_not_shake_the_areas(self):
         """原点が動いて値が変わっても、主モニターから見て同じ所なら動いていない。"""
-        def layer(shift, layout):
+        def layer(layout):
             groups = areas_from_positions(
-                [("a", "other", 21 + shift, 2), ("b", "other", 900 + shift, 500)])
+                [("a", "other", 21, 2), ("b", "other", 900, 500)], layout.monitors)
             return area_layer([*groups, {"name": "Grid", "items": ["x"]}], layout)
-        wide = ScreenLayout.from_monitors([(0, 0, 1920, 1080), (-1920, 0, 1920, 1080)])
-        scene = EffectScene("jelly", FULL_HD, seed=1)
-        scene.set_areas(layer(0, FULL_HD))
-        for layout, shift in ((wide, 1920), (FULL_HD, 0)):
+        wide = screens((0, 0, 1920, 1080), (-1920, 0, 1920, 1080))
+        scene = EffectScene(FULL_HD, seed=1)
+        sim = scene.sims["bubble"]
+        scene.set_areas(layer(FULL_HD))
+        for layout in (wide, FULL_HD):
             for _ in range(600):
                 scene.advance(0.1)
-            bodies = list(scene.sim.bodies)
+            bodies = list(sim.bodies)
             before = [body.panel.rect for body in bodies]
             tile = scene._tiles["areas"][0]
-            step = layout.primary[0] - scene.layout.primary[0]
+            step = scene.layout.left - layout.left
             scene.relayout(layout)
             self.assertEqual([body.panel.rect[0] for body in bodies],
                              [rect[0] + step for rect in before])
             self.assertEqual(scene._tiles["areas"][0].left, tile.left + step)
-            scene.set_areas(layer(shift, layout))
-            self.assertEqual(scene.sim.bodies, bodies)
+            scene.set_areas(layer(layout))
+            self.assertEqual(sim.bodies, bodies)
             for body in bodies:
                 self.assertLess(max(map(abs, body.speeds)), 0.1)
 

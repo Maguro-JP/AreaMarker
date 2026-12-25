@@ -1,80 +1,94 @@
+"""トレイで種類を切り替えるときの、始める順番と失敗の扱いの試験。"""
 import threading
 import unittest
 from unittest.mock import patch
 
 from areamarker import cli
+from areamarker.livewall import LiveResult
+
+STATIC = {"photoframe": {"enabled": False}}
+PHOTO = {"photoframe": {"enabled": True}}
+
+
+class Session:
+    """LiveWallpaper の代わり。stop_event が立つまで動く。"""
+
+    form, failure, frame_count = "classic", None, 0
+
+    def __init__(self, stop_event, result=LiveResult(True, "ok"), release=None):
+        self._until = release or stop_event
+        self._result = result
+        self.pumping, self.done = threading.Event(), threading.Event()
+
+    def start(self):
+        return self._result
+
+    def pump_messages(self):
+        self.pumping.set()
+        self._until.wait(3)
+        self.done.set()
+
+    def update_groups(self, groups):
+        pass
 
 
 class TrayModeTransitions(unittest.TestCase):
-    def setUp(self):
-        # The static worker applies once on start; keep that off the disk.
-        for name in ("build_wallpaper", "_animated_apply"):
-            patcher = patch.object(cli, name)
+    def controller(self, configs, make):
+        self.sessions = []
+
+        def session(cfg, _path, stop_event, _on_problem):
+            made = make(cfg, stop_event)
+            self.sessions.append((cfg, made))
+            return made
+
+        for patcher in (
+            patch.object(cli, "load_config", side_effect=configs),
+            patch("areamarker.settings.open_settings"),
+            patch.object(cli, "_desktop_observer", return_value=dict),
+            patch.object(cli, "_follow_desktop"),
+            patch.object(cli, "_desktop_session", session),
+        ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        controller = cli._TrayController(notify=lambda message: None)
+        self.addCleanup(controller.quit)
+        return controller
 
     def test_static_switches_to_photo_and_toggle_stops_it(self):
-        static = {"photoframe": {"enabled": False}}
-        photo = {"photoframe": {"enabled": True}}
-        static_ready, photo_ready = threading.Event(), threading.Event()
-        static_done = threading.Event()
+        def make(_cfg, stop_event):
+            # 次の表示は、前の表示が片付いてから作る。
+            self.assertTrue(all(s.done.is_set() for _, s in self.sessions))
+            return Session(stop_event)
 
-        def watch_loop(stop_event, **_):
-            static_ready.set()
-            stop_event.wait(3)
-            static_done.set()
+        controller = self.controller([STATIC, PHOTO], make)
+        controller.toggle_watch()
+        self.assertTrue(self.sessions[0][1].pumping.wait(1))
+        controller.open_settings()
+        self.assertEqual([cfg for cfg, _ in self.sessions], [STATIC, PHOTO])
+        self.assertTrue(self.sessions[1][1].pumping.wait(1))
+        self.assertTrue(controller.watching)
+        controller.toggle_watch()
+        self.assertFalse(controller.watching)
 
-        def run_photo(cfg, stop_event):
-            self.assertTrue(static_done.is_set())
-            photo_ready.set()
-            stop_event.wait(3)
-
-        with patch.object(cli, "load_config", side_effect=[static, photo]), \
-             patch("areamarker.settings.open_settings"), \
-             patch("areamarker.watch.watch_loop", watch_loop), \
-             patch.object(cli, "_run_photoframe", run_photo):
-            controller = cli._TrayController()
-            controller.toggle_watch()
-            self.addCleanup(controller.quit)
-            self.assertTrue(static_ready.wait(1))
+    def test_busy_worker_blocks_the_switch(self):
+        release = threading.Event()
+        controller = self.controller(
+            [STATIC, PHOTO], lambda _cfg, stop: Session(stop, release=release))
+        controller.toggle_watch()
+        self.addCleanup(release.set)
+        with self.assertRaisesRegex(RuntimeError, "停止中"):
             controller.open_settings()
-            self.assertTrue(photo_ready.wait(1))
-            self.assertIsNone(controller._thread)
-            self.assertTrue(controller.watching)
+        self.assertTrue(controller.watching)
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_failed_start_is_not_marked_running(self):
+        controller = self.controller(
+            [{"background": "movie.mp4"}],
+            lambda _cfg, stop: Session(stop, LiveResult(False, "not available")))
+        with self.assertRaisesRegex(RuntimeError, "not available"):
             controller.toggle_watch()
-            self.assertFalse(controller.watching)
+        self.assertFalse(controller.watching)
 
-    def test_busy_static_worker_blocks_switch_without_starting_photo(self):
-        static = {"photoframe": {"enabled": False}}
-        photo = {"photoframe": {"enabled": True}}
-        ready, release = threading.Event(), threading.Event()
 
-        def watch_loop(**_):
-            ready.set()
-            release.wait(3)
-
-        with patch.object(cli, "load_config", side_effect=[static, photo]), \
-             patch("areamarker.settings.open_settings"), \
-             patch("areamarker.watch.watch_loop", watch_loop), \
-             patch.object(cli, "_run_photoframe") as start_photo:
-            controller = cli._TrayController()
-            controller.toggle_watch()
-            try:
-                self.assertTrue(ready.wait(1))
-                with self.assertRaisesRegex(RuntimeError, "停止中"):
-                    controller.open_settings()
-                self.assertIsNotNone(controller._thread)
-                start_photo.assert_not_called()
-            finally:
-                release.set()
-                controller.quit()
-
-    def test_failed_video_start_is_not_marked_running(self):
-        from areamarker.livewall import LiveResult
-
-        with patch.object(cli, "load_config", return_value={"background": "movie.mp4"}), \
-             patch.object(cli, "_start_live", return_value=LiveResult(False, "not available")):
-            controller = cli._TrayController()
-            with self.assertRaisesRegex(RuntimeError, "not available"):
-                controller.toggle_watch()
-            self.assertFalse(controller.watching)
+if __name__ == "__main__":
+    unittest.main()

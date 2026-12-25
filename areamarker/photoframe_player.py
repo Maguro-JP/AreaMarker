@@ -1,27 +1,26 @@
-"""フォトフレームの再生: スライドを壁紙として順に表示する。
+"""フォトフレームの再生: スライドを順に表示する。
 
-核（photoframe）が決めた再生並び（Slide の列）を受け取り、1枚
-ごとに「背景に敷いた画像の上にエリアを描いた壁紙」を作って、
-切り替わりの瞬間には演出フレーム（transition_map 経由で
-transitions が生成）を挟みながら表示する。
+核（photoframe）が決めた再生並び（Slide の列）を受け取り、1枚ずつ
+間隔をあけて進める（run_photoframe_cycle）。PhotoPlayer は、それを別の
+スレッドで回し、モニターの大きさに合わせた画像と切り替わりの演出
+（transition_map 経由で transitions が作る）を、描くスレッドへ渡す。
 
-このモジュールは壁紙の設定そのものは行わない。表示用の画像を
-作る関数（render_slide）と、画像と演出フレームを実際に表示する
-関数（apply_slide）を呼び出し側（cli）から受け取る。待機も
-sleep_fn / stop_event を差し替えられるため、試験では実時間も
-壁紙設定も使わずに再生の流れを確認できる。
+run_photoframe_cycle は、表示する関数を呼び出し側から受け取り、待機も
+sleep_fn / stop_event を差し替えられるため、試験では実時間も画面も
+使わずに再生の流れを確認できる。
 """
 
 from __future__ import annotations
 
 import logging
 import random
+import threading
 import time
 
 from PIL import Image
 
 from . import transition_map
-from .photoframe import PhotoFrame
+from .photoframe import PhotoFrame, collect_images
 
 #: 収まりが悪いときの地の色（render の背景色に合わせる）
 DEFAULT_BACKGROUND = (24, 26, 32)
@@ -80,25 +79,9 @@ def load_slide_image(slide, size):
         return fit_image(img, size, slide.fit)
 
 
-def frames_between(old_img, new_img, slide, seed=None):
-    """前の壁紙から Slide の壁紙への切り替わりのフレーム列を作る。
-
-    演出の名前は Slide.transition（核の語彙）を transition_map で
-    描画側の名前に解決してから使う。cut のときは空のリスト。
-    old_img が None（最初の1枚）のときも空のリスト。
-    """
-    if old_img is None:
-        return []
-    return transition_map.transition_frames_for(
-        old_img, new_img, slide.transition,
-        seconds=slide.transition_seconds, seed=seed,
-    )
-
-
 def run_photoframe_cycle(
     section,
-    render_slide,
-    apply_slide,
+    show_slide,
     *,
     stop_event=None,
     sleep_fn=None,
@@ -108,9 +91,9 @@ def run_photoframe_cycle(
     """フォトフレームを再生し続け、表示した枚数を返す。
 
     section は photoframe 節（核の normalize を通す前でもよい）。
-    render_slide(slide) はその Slide の壁紙画像（PIL Image）を返し、
-    apply_slide(image, frames) は演出フレーム列を挟んで画像を
-    表示する。False を返したときは表示枚数に含めず再生を止める。
+    show_slide(slide) はその Slide を表示する。画像を開けなければ
+    SlideImageError を出し、その 1 枚を飛ばさせる。False を返した
+    ときは表示枚数に含めず再生を止める。
     表示の間隔は Slide.interval で、stop_event があれば
     event.wait で、無ければ sleep_fn で待つ（どちらも無ければ
     time.sleep）。stop_event が立ったら、待機の途中でも止まる。
@@ -121,7 +104,6 @@ def run_photoframe_cycle(
     if len(frame) == 0:
         return 0
     shown = 0
-    previous = None
     failed = set()
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -130,7 +112,7 @@ def run_photoframe_cycle(
         if slide is None:
             break
         try:
-            image = render_slide(slide)
+            kept = show_slide(slide)
         except SlideImageError as exc:
             if slide.path not in failed:
                 logger.warning("フォトフレーム画像を読み込めません: %s: %s", slide.path, exc)
@@ -140,15 +122,9 @@ def run_photoframe_cycle(
             frame.next_slide()
             continue
         failed.clear()
-        if stop_event is not None and stop_event.is_set():
-            break
-        frames = frames_between(previous, image, slide, seed=seed)
-        if stop_event is not None and stop_event.is_set():
-            break
-        if apply_slide(image, frames) is False:
+        if kept is False:
             break
         shown += 1
-        previous = image
         if max_slides is not None and shown >= max_slides:
             break
         if stop_event is not None:
@@ -160,3 +136,105 @@ def run_photoframe_cycle(
             time.sleep(slide.interval)
         frame.next_slide()
     return shown
+
+
+class PhotoPlayer:
+    """写真を別のスレッドで進め、大きさごとの今の絵を渡す。
+
+    sizes は描く先の (幅, 高さ) の集まり。どのモニターも同じ写真を同時に
+    映し、絵はそれぞれの大きさで作る。transitions が False なら、演出を
+    挟まずに切り替える。新しい絵ができるたびに on_change を呼び、映せる
+    写真が無くなったら、そのたびに理由を on_error に 1 度渡す。画像の
+    ファイルが見つからないのなら、現れるのを待って始め直す。
+    """
+
+    #: 切り替わりの間に、1 秒に作る絵の数の上限。
+    FPS = 30
+    #: 画像が見つからないとき（つながる前のネットワークの場所など）に
+    #: 見直す間隔（秒）。広いフォルダーもあるので、短くしない。
+    RETRY_INTERVAL = 10.0
+
+    def __init__(self, section, sizes, transitions=True, on_error=None,
+                 on_change=None):
+        self._section = section
+        self._sizes = tuple(sizes)
+        self._transitions = transitions
+        self._on_error = on_error or (lambda reason: None)
+        self._on_change = on_change or (lambda: None)
+        self._stopped = threading.Event()
+        self._changed = threading.Lock()
+        self._ready = {}
+        self._shown = {}
+        self._thread = threading.Thread(
+            target=self._run, name="areamarker-写真", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def take(self) -> dict:
+        """前に渡したあとで替わった絵を {大きさ: RGB 画像} で返す。"""
+        with self._changed:
+            ready, self._ready = self._ready, {}
+            return ready
+
+    def _run(self) -> None:
+        while True:
+            reason = "写真を 1 枚も開けません"
+            try:
+                if not self._found():
+                    reason = ("フォトフレームの対象画像がありません"
+                              "（対象フォルダや画像の設定を確認してください）")
+                run_photoframe_cycle(
+                    self._section, self._show, stop_event=self._stopped)
+            except Exception as exc:
+                logger.exception("フォトフレームが止まりました")
+                reason = str(exc)
+            if self._stopped.is_set():
+                return
+            self._on_error(f"フォトフレームを再生できません。\n{reason}")
+            if self._found():
+                return          # 待っても変わらない
+            while not self._found():
+                if self._stopped.wait(self.RETRY_INTERVAL):
+                    return
+            self._shown = {}    # 前の写真からの演出は挟まない
+
+    def _found(self) -> bool:
+        """映す画像のファイルが 1 つでもあるか。"""
+        try:
+            return bool(collect_images(self._section))
+        except OSError:
+            return False
+
+    def _publish(self, images) -> None:
+        with self._changed:
+            self._ready.update(images)
+        self._on_change()
+
+    def _show(self, slide):
+        images = {size: load_slide_image(slide, size) for size in self._sizes}
+        painters = {}
+        if self._transitions:
+            seed = random.randrange(2 ** 32)
+            painters = {
+                size: transition_map.transition_for(
+                    self._shown[size], image, slide.transition, seed=seed)
+                for size, image in images.items() if size in self._shown}
+            painters = {size: painter for size, painter in painters.items()
+                        if painter is not None}
+        began = time.monotonic()
+        while painters and not self._stopped.is_set():
+            now = time.monotonic()
+            progress = (now - began) / slide.transition_seconds
+            if progress >= 1:
+                break
+            self._publish({size: painter(progress)
+                           for size, painter in painters.items()})
+            self._stopped.wait(
+                max(0.0, 1 / self.FPS - (time.monotonic() - now)))
+        self._shown = images
+        self._publish(images)
+        return None if not self._stopped.is_set() else False

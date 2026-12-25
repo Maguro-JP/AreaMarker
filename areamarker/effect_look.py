@@ -1,6 +1,6 @@
-"""泡・ゼリーの見た目。effect_sim の輪郭を、d2d の面へ描く。
+"""エリアの見た目。動かないエリアと、effect_sim の輪郭（泡・ゼリー）を描く。
 
-輪郭は毎コマ作り直すが、筆は色ごとに 1 度だけ作って使い回す。色の変化は
+泡・ゼリーの輪郭は毎コマ作り直すが、筆は色ごとに 1 度だけ作って使い回す。色の変化は
 「中心が (0, 0)、半径が 1」の座標で決め、エリアの大きさには筆の変換で合わせる。
 
 アイコンはこの窓より手前にあり、隠れない。アイコンの名前の文字と背景が
@@ -45,6 +45,11 @@ class AreaStyle:
     border_width: float
     border_color: tuple | None
 
+    @property
+    def visible(self) -> bool:
+        """塗りと縁の、どちらかでも描くか。"""
+        return self.fill > 0 or self.border > 0
+
     @classmethod
     def from_config(cls, config=None) -> "AreaStyle":
         """既定値と「無ければ」の規則は、静止画の壁紙と同じにする。"""
@@ -62,6 +67,40 @@ class AreaStyle:
             border=border / 255 if cfg["border_enabled"] and width > 0 else 0.0,
             border_width=float(width),
             border_color=color and color[:3])
+
+
+class StillLook:
+    """動かないエリアを、壁紙のファイルと同じ見た目の角丸の矩形で描く。"""
+
+    def __init__(self, surface, style):
+        self._surface = surface
+        self._style = style
+        self._brushes = {}
+
+    def _brush(self, color, opacity):
+        if color not in self._brushes:
+            self._brushes[color] = self._surface.solid_brush((*_unit(color), 1))
+        self._surface.fade_brush(self._brushes[color], opacity)
+        return self._brushes[color]
+
+    def draw(self, panel, opacity=1.0) -> None:
+        """panel 1 つを描く。opacity は、現れたり消えたりする途中の濃さ。"""
+        style, (left, top, right, bottom) = self._style, panel.rect
+        usual = _render.DEFAULT_CONFIG
+        radius = min(usual["radius"] * max(1.0, panel.scale),
+                     (right - left) / 2, (bottom - top) / 2)
+        if style.fill > 0:
+            alpha = min(1.0, usual["fill_alpha"] / 255 * style.fill)
+            self._surface.rounded_rect(
+                panel.rect, radius, self._brush(panel.color, alpha * opacity))
+        if style.border > 0:
+            # 線は中心から両側へ太るので、矩形の外へ出ないよう内側へ寄せる。
+            inset = style.border_width / 2
+            self._surface.rounded_rect(
+                (left + inset, top + inset, right - inset, bottom - inset),
+                max(0.0, radius - inset),
+                self._brush(style.border_color or panel.color,
+                            style.border * opacity), style.border_width)
 
 
 class EffectLook:
@@ -132,7 +171,7 @@ class EffectLook:
 
     def draw(self, sim) -> None:
         """今の輪郭を全て描く。begin() と end() の間で呼ぶ。"""
-        if self._style.fill <= 0 and self._style.border <= 0:
+        if not self._style.visible:
             return               # 塗りも枠も無しなら、静止画と同じく描かない
         self._surface.transform()
         for body in sim.bodies:

@@ -218,30 +218,22 @@ class FormConversionTest(unittest.TestCase):
             settings_mod.settings_from_form(values)
 
 
-class ApplyFormTest(unittest.TestCase):
-    def test_apply_form_saves_and_rebuilds(self):
+class SaveFormTest(unittest.TestCase):
+    def test_save_form_saves_and_returns_the_config(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
-            calls = []
-
-            def stub_rebuild(cfg):
-                calls.append(cfg)
-                return Path(tmp) / "wall.png"
-
             values = settings_mod.form_values(settings_mod.default_settings())
             values["width"] = "1920"
             values["colors"]["アプリ"] = "#000001"
-            out = settings_mod.apply_form(values, path, rebuild=stub_rebuild)
-            self.assertEqual(out, Path(tmp) / "wall.png")
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0]["width"], 1920)
-            self.assertEqual(calls[0]["colors"]["アプリ"], "#000001")
+            cfg = settings_mod.save_form(values, path)
+            self.assertEqual(cfg["width"], 1920)
+            self.assertEqual(cfg["colors"]["アプリ"], "#000001")
             # 保存されたファイルも同じ内容で読める。
             loaded = settings_mod.load_settings(path)
             self.assertEqual(loaded["width"], 1920)
             self.assertEqual(loaded["colors"]["アプリ"], "#000001")
 
-    def test_apply_form_retains_latest_json_only_video_fps(self):
+    def test_save_form_retains_latest_json_only_video_fps(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
             path.write_text('{"video_fps": 24, "width": 1280}', encoding="utf-8")
@@ -249,18 +241,12 @@ class ApplyFormTest(unittest.TestCase):
             # Another process may edit options that the form does not expose.
             path.write_text('{"video_fps": 29.97, "width": 1280}', encoding="utf-8")
             values["width"] = "1920"
-            rebuild_configs = []
-
-            def rebuild(cfg):
-                rebuild_configs.append(cfg)
-                return path.with_suffix(".png")
-
-            self.assertEqual(settings_mod.apply_form(values, path, rebuild), path.with_suffix(".png"))
+            cfg = settings_mod.save_form(values, path)
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved.get("video_fps"), 29.97)
             self.assertEqual(saved["width"], 1920)
             self.assertEqual(config_mod.video_fps(config_mod.load_config(path)), 29.97)
-            self.assertEqual(rebuild_configs, [saved])
+            self.assertEqual(cfg, saved)
 
     def test_save_preserves_fps_without_adding_it_to_new_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,15 +258,13 @@ class ApplyFormTest(unittest.TestCase):
             self.assertEqual(settings_mod.save_settings(defaults, path), path)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")).get("video_fps"), 24)
 
-    def test_apply_form_bad_input_writes_nothing(self):
+    def test_save_form_bad_input_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "areamarker.json"
             values = settings_mod.form_values(settings_mod.default_settings())
             values["animation_frames"] = "0"
             with self.assertRaises(ValueError):
-                settings_mod.apply_form(
-                    values, path, rebuild=lambda cfg: Path("x.png")
-                )
+                settings_mod.save_form(values, path)
             self.assertFalse(path.exists())
 
 

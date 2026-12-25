@@ -47,13 +47,11 @@ class AtomicSaveTest(unittest.TestCase):
         settings._atomic_write_text(self.path, '{"a": 1}\n')
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"a": 1})
 
-    def test_apply_form_reports_save_error_without_rebuild(self):
-        rebuild = mock.Mock()
+    def test_save_form_reports_save_error(self):
         with mock.patch.object(settings, "settings_from_form", return_value={}), \
              mock.patch.object(settings, "_write_settings", side_effect=OSError("disk full")):
             with self.assertRaises(settings.SettingsSaveError):
-                settings.apply_form({}, self.path, rebuild=rebuild)
-        rebuild.assert_not_called()
+                settings.save_form({}, self.path)
 
 
 if __name__ == "__main__":

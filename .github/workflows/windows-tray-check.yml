@@ -7,6 +7,13 @@ on:
       - 'tests/test_tray*.py'
       - 'areamarker/settings.py'
       - 'tests/test_settings_window.py'
+      - 'areamarker/cli.py'
+      - 'areamarker/autostart.py'
+      - 'areamarker/config.py'
+      - 'areamarker/monitors.py'
+      - 'areamarker/wallpaper.py'
+      - 'areamarker/video.py'
+      - 'areamarker/photoframe_player.py'
       - 'areamarker/livewall.py'
       - 'areamarker/animated_effects.py'
       - 'areamarker/d2d.py'
@@ -46,7 +53,7 @@ jobs:
       - run: python -m unittest discover -s tests -p "test_settings_window.py" -v
       - run: python -m unittest discover -s tests -p "test_fonts.py" -v
       - run: python -m unittest discover -s tests -p "test_positions_win32.py" -v
-      - name: Bubble and jelly on the real desktop
+      - name: Every kind of display on the real desktop
         timeout-minutes: 3
         run: python -m tools.native_workerw_smoke --out smoke-captures
       # 失敗したときこそ画像が要るので、取り消されたとき以外は必ず残す。
