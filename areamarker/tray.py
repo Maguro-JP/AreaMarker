@@ -129,11 +129,13 @@ def single_instance():
 # Win32 の定数
 _WM_NULL = 0x0000
 _WM_DESTROY = 0x0002
+_WM_TIMER = 0x0113
 _WM_LBUTTONUP = 0x0202
 _WM_RBUTTONUP = 0x0205
 _WM_APP = 0x8000
 _CALLBACK_MESSAGE = _WM_APP + 1
 _NIM_ADD = 0x00000000
+_NIM_MODIFY = 0x00000001
 _NIM_DELETE = 0x00000002
 _NIF_MESSAGE = 0x00000001
 _NIF_ICON = 0x00000002
@@ -146,6 +148,8 @@ _LR_LOADFROMFILE = 0x0010
 _LR_DEFAULTSIZE = 0x0040
 _IDI_APPLICATION = 32512
 _TRAY_UID = 1
+# アイコンを出せなかったときに、出し直すまでの間隔（ミリ秒）。
+_ICON_RETRY_MS = 1000
 
 
 class _NOTIFYICONDATAW(ctypes.Structure):
@@ -230,6 +234,8 @@ def _bind_user32(user32) -> None:
     _bind(user32, "LoadIconW", h, h, wp)
     _bind(user32, "MessageBoxW", i, h, ws, ws, u)
     _bind(user32, "RegisterWindowMessageW", u, ws)
+    _bind(user32, "SetTimer", w, h, w, u, wp)
+    _bind(user32, "KillTimer", i, h, w)
 
 
 def _create_menu(user32, watching: bool, activity: str = "監視"):
@@ -267,7 +273,9 @@ def run_tray(handlers=None, *, watching=None, activity=None,
     「監視の開始／停止」では内部の監視状態を反転させ、次回の
     メニューのラベルに反映する。watching を指定した場合は実際の稼働状態を表示する。
     activity は動かす物の呼び名を返す関数（build_menu を参照）。
-    on_ready はアイコンが出たあとに 1 回だけ呼ぶ関数。
+    on_ready は常駐の準備ができたあとに 1 回だけ呼ぶ関数。
+    サインインの直後などタスクバーがまだ無いときは、出せるように
+    なるまで待たずに常駐を始め、アイコンはあとから出す。
     Windows 以外では例外にせず TrayResult(ok=False) で知らせる。
     """
     if not _is_windows():
@@ -287,6 +295,16 @@ def run_tray(handlers=None, *, watching=None, activity=None,
     state = {"watching": False, "hwnd": None, "icon": None}
     # Explorer が再起動するとアイコンは消える。この合図で登録し直す。
     taskbar_created = user32.RegisterWindowMessageW("TaskbarCreated")
+
+    def show_icon() -> None:
+        icon = ctypes.byref(state["icon"])
+        # 混み合っていると、出せていても失敗が返ることがある。更新が
+        # 通れば、アイコンはもう出ている。
+        if (shell32.Shell_NotifyIconW(_NIM_ADD, icon)
+                or shell32.Shell_NotifyIconW(_NIM_MODIFY, icon)):
+            user32.KillTimer(state["hwnd"], _TRAY_UID)
+        else:
+            user32.SetTimer(state["hwnd"], _TRAY_UID, _ICON_RETRY_MS, None)
 
     def is_watching():
         return bool(watching()) if watching is not None else state["watching"]
@@ -333,8 +351,8 @@ def run_tray(handlers=None, *, watching=None, activity=None,
                     # menu creation errors (or an exception in a selected item).
                     user32.MessageBoxW(hwnd, str(exc), "AreaMarker", 0x10)
             return 0
-        if message == taskbar_created and state["icon"] is not None:
-            shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(state["icon"]))
+        if message in (taskbar_created, _WM_TIMER) and state["icon"] is not None:
+            show_icon()
             return 0
         if message == _WM_DESTROY:
             user32.PostQuitMessage(0)
@@ -371,12 +389,10 @@ def run_tray(handlers=None, *, watching=None, activity=None,
     data.uCallbackMessage = _CALLBACK_MESSAGE
     data.hIcon = hicon
     data.szTip = "AreaMarker"
-    if not shell32.Shell_NotifyIconW(_NIM_ADD, ctypes.byref(data)):
-        user32.DestroyWindow(hwnd)
-        return TrayResult(False, "トレイアイコンの登録に失敗しました")
     state["icon"] = data
 
     try:
+        show_icon()
         if on_ready is not None:
             try:
                 on_ready()

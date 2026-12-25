@@ -84,6 +84,19 @@ class RenderWallpaperTest(unittest.TestCase):
         colours = img.getcolors(maxcolors=1 << 20)
         self.assertGreater(len(colours), 1)
 
+    def test_text_can_be_turned_off(self):
+        # 何と書いてあっても、パネルの形と色だけの同じ絵になる。
+        with_text, without = (
+            render_wallpaper(dummy_groups(), 800, 600, {"text_enabled": value})
+            for value in (True, False))
+        renamed = render_wallpaper(
+            [{"area": {**group["area"], "name": f"別の名前 {index}"},
+              "items": ["ほかの物"] * len(group["items"])}
+             for index, group in enumerate(dummy_groups())],
+            800, 600, {"text_enabled": False})
+        self.assertNotEqual(with_text.tobytes(), without.tobytes())
+        self.assertEqual(without.tobytes(), renamed.tobytes())
+
 
 if __name__ == "__main__":
     unittest.main()

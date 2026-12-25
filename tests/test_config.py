@@ -12,6 +12,7 @@ sys.path.insert(
 )
 
 from areamarker import config as config_mod
+from areamarker.monitors import Monitor
 
 
 class LoadConfigTest(unittest.TestCase):
@@ -151,6 +152,78 @@ class HelpersTest(unittest.TestCase):
             str(config_mod.output_path({})), config_mod.DEFAULT_OUTPUT
         )
         self.assertEqual(config_mod.color_overrides({}), {})
+
+
+class MonitorContentTest(unittest.TestCase):
+    """モニターごとの内容と、全体の設定に従うときの決まり。"""
+
+    MONITOR = Monitor(0, 0, 1920, 1080, id="DISPLAY#DEL40F1#1",
+                      device="\\\\.\\DISPLAY1")
+
+    def content(self, cfg, **entry):
+        if entry:
+            cfg = {**cfg, "monitors": {"display#del40f1#1": entry}}
+        return config_mod.monitor_content(cfg, self.MONITOR)
+
+    def test_inherit_follows_the_common_settings(self):
+        photo = {"photoframe": {"enabled": True}, "background": "a.mp4",
+                 "animated_effect": "bubble"}
+        Content = config_mod.MonitorContent
+        for cfg, expected in (
+            ({}, Content("still")),
+            ({"background": "a.png"}, Content("still", "image", "a.png")),
+            ({"background": "a.mp4"}, Content("still", "video", "a.mp4")),
+            ({"animated_effect": "jelly"}, Content("jelly")),
+            ({"animated_effect": "jelly", "background": "a.png"},
+             Content("jelly", "image", "a.png")),
+            (photo, Content("still", "photo")),
+        ):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(self.content(cfg), expected)
+                self.assertEqual(
+                    self.content(cfg, mode="inherit", background="x.mp4"),
+                    expected)
+
+    def test_own_content_does_not_take_the_common_one(self):
+        common = {"photoframe": {"enabled": True}, "background": "a.mp4"}
+        Content = config_mod.MonitorContent
+        for entry, expected in (
+            (dict(mode="areas"), Content("still")),
+            (dict(mode="bubble"), Content("bubble")),
+            (dict(mode="jelly", background="b.mp4"),
+             Content("jelly", "video", "b.mp4")),
+            (dict(mode="areas", background="b.jpg"),
+             Content("still", "image", "b.jpg")),
+            (dict(mode="video", background="b.mp4"),
+             Content("still", "video", "b.mp4")),
+            (dict(mode="video"), Content("still", "video", "a.mp4")),
+            (dict(mode="photo"), Content("still", "photo")),
+            (dict(mode="off", background="b.mp4"), Content(None)),
+        ):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.content(common, **entry), expected)
+
+    def test_device_name_also_works_as_a_key(self):
+        cfg = {"monitors": {"\\\\.\\display1": {"mode": "off"}}}
+        self.assertIsNone(
+            config_mod.monitor_content(cfg, self.MONITOR).look)
+
+    def test_saved_values_are_cleaned_and_absent_monitors_are_kept(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "areamarker.json"
+            path.write_text(json.dumps({"text_enabled": False, "monitors": {
+                "gone": {"mode": "video", "background": "b.mp4"},
+                "odd": {"mode": "party", "background": 3},
+                "junk": "x",
+            }}), encoding="utf-8")
+            cfg = config_mod.load_config(path)
+        self.assertFalse(cfg["text_enabled"])
+        self.assertEqual(cfg["monitors"], {
+            "gone": {"mode": "video", "background": "b.mp4"},
+            "odd": {"mode": "inherit", "background": None},
+        })
+        self.assertTrue(config_mod.text_enabled({}))
+        self.assertTrue(config_mod.text_enabled({"text_enabled": "x"}))
 
 
 if __name__ == "__main__":

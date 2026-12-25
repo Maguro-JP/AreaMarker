@@ -3,14 +3,15 @@
 # リリースのあとに、Actions の画面からタグを指定して動かす。
 # この検査そのものを変えた PR では、下の既定のタグで動く。その Release が
 # まだ無い間は、調べる物が無いので飛ばす。
-# エリアの縁の動きを見るので、v1.1.4 より前の Release は合格しない。
+# エリアの縁の動きと、壁紙の設定が変わらないことを見るので、v1.2.0 より前の
+# Release は合格しない。
 name: Installed effect check
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "調べる Release のタグ (例: v1.1.4)"
+        description: "調べる Release のタグ (例: v1.2.0)"
         required: true
         type: string
   pull_request:
@@ -31,7 +32,7 @@ jobs:
     timeout-minutes: 8
     env:
       PYTHONUTF8: '1'
-      TAG: ${{ inputs.tag || 'v1.1.4' }}
+      TAG: ${{ inputs.tag || 'v1.2.0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

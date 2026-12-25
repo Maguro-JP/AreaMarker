@@ -1,12 +1,22 @@
+# インストーラーを作り、入れる・更新する・消すまでを Windows で確かめる。
+# 公開はしない。1 回に 1 分ほどかかるので、インストーラーかスタートアップの
+# 登録に関わる変更のときだけ動かす。
 name: Installer smoke (Windows, no release)
 on:
   pull_request:
-    types: [labeled]
+    paths:
+      - 'installer/**'
+      - 'tools/installer-smoke.ps1'
+      - 'areamarker/autostart.py'
+      - '.github/workflows/installer-smoke.yml'
+concurrency:
+  group: installer-smoke-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   setup-smoke:
-    if: github.event.label.name == 'installer-smoke' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/area-release-1.1.2'
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -80,10 +90,6 @@ jobs:
       - name: Install and check the built package
         shell: pwsh
         run: ./tools/installer-smoke.ps1
-      - name: Actual Explorer WorkerW and effect presentation
-        timeout-minutes: 2
-        shell: pwsh
-        run: python -m tools.native_workerw_smoke
       - name: Retain installer evidence
         if: always()
         uses: actions/upload-artifact@v4

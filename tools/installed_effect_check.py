@@ -3,6 +3,8 @@
 利用者と同じ道を通す。インストーラーで入れ、設定を置き、ショートカットと
 同じ引数で起動し、画面を撮って判定し、トレイのメニューの「終了」で閉じる。
 ソースから動かす検査では、実行ファイルに入れ忘れた部品を見つけられないため。
+入れても動かしても、利用者の壁紙の設定が変わらないことと、入れただけでは
+サインイン時の起動が登録されないことも確かめる。
 
 使い方（Windows の CI だけ）::
 
@@ -128,6 +130,36 @@ class Windows:
         return True
 
 
+def run_values():
+    """サインイン時に起動する物の一覧。{(場所, 名前): コマンド}。"""
+    import winreg
+
+    found = {}
+    for root in ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE"):
+        try:
+            key = winreg.OpenKey(
+                getattr(winreg, root),
+                r"Software\Microsoft\Windows\CurrentVersion\Run", 0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+        except FileNotFoundError:
+            continue
+        with key:
+            for index in range(winreg.QueryInfoKey(key)[1]):
+                name, command, _kind = winreg.EnumValue(key, index)
+                found[root, name] = command
+    return found
+
+
+def new_run_values(before, after):
+    """インストールのあとに増えた、AreaMarker を起動する登録。
+
+    ほかのアプリも同じ場所に登録するので、AreaMarker の物だけを見る。
+    """
+    return {place: command for place, command in after.items()
+            if before.get(place) != command
+            and "areamarker" in f"{place[1]} {command}".casefold()}
+
+
 def install(setup, log):
     """入れた AreaMarker.exe のパスを返す。"""
     subprocess.run(
@@ -139,7 +171,7 @@ def install(setup, log):
     return exe
 
 
-def check_mode(mode, exe, desktop, windows, before, out):
+def check_mode(mode, exe, desktop, windows, before, out, original):
     """1 種類を起動から終了まで通し、見つけた問題をすべて返す。"""
     data = out.resolve() / f"{mode}-profile"
     profile = data / "Maguro-JP" / "AreaMarker"
@@ -167,6 +199,7 @@ def check_mode(mode, exe, desktop, windows, before, out):
             problems.append("40 秒たっても再生が始まりません")
         else:
             problems += _observe(mode, desktop, before, out)
+            problems += smoke.setting_problems(original, "動いている間")
         if app.poll() is not None:
             problems.append(f"アプリが途中で終わりました（{app.returncode}）")
         elif not windows.choose_quit(
@@ -197,6 +230,7 @@ def check_mode(mode, exe, desktop, windows, before, out):
     if reason:
         problems.append(f"再生が自分から止まりました: {reason}")
     problems += smoke._check_restored(mode, desktop, before, out)
+    problems += smoke.setting_problems(original, "終わったあと")
     return [f"{mode}: {problem}" for problem in problems]
 
 
@@ -241,8 +275,13 @@ def main(argv=None):
     desktop, windows = smoke.Desktop(), Windows()
     args.out.mkdir(parents=True, exist_ok=True)
     smoke._print_environment(desktop)
+    original, startup = smoke.wallpaper_setting(), run_values()
     exe = install(args.setup.resolve(), args.out.resolve() / "setup.log")
     print(f"installed: {exe}", flush=True)
+    problems = smoke.setting_problems(original, "入れたあと")
+    added = new_run_values(startup, run_values())
+    if added:
+        problems.append(f"入れただけで、サインイン時の起動が登録されました: {added}")
     # エリアは、デスクトップにある物から作られる。
     for name in ("見積もり.txt", "メモ.txt"):
         (Path.home() / "Desktop" / name).write_text("", encoding="utf-8")
@@ -250,13 +289,14 @@ def main(argv=None):
     time.sleep(1)
     before = desktop.grab()
     before.save(args.out / "0-before.png")
-    problems = []
     for mode in smoke.MODES:
-        problems += check_mode(mode, exe, desktop, windows, before, args.out)
+        problems += check_mode(
+            mode, exe, desktop, windows, before, args.out, original)
     for text in problems:
         print(f"NG {text}", flush=True)
     if not problems:
-        print("OK: 入れたアプリの起動・動き・覆う範囲・エリア・終了を確認しました")
+        print("OK: 入れたアプリの起動・動き・覆う範囲・エリア・終了と、"
+              "壁紙の設定が変わらないことを確認しました")
     return 1 if problems else 0
 
 

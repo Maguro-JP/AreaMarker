@@ -53,3 +53,21 @@ try {
   Move-Item -LiteralPath $fixture -Destination $legacy
 }
 Write-Host 'Fresh user profile, Windows shortcut fields and PNG verified'
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+function Get-Startup($name) { (Get-ItemProperty -Path $run -ErrorAction SilentlyContinue).$name }
+if (Get-Startup 'AreaMarker') { throw 'Setup must not register startup' }
+if (-not (Test-Path $run)) { New-Item -Path $run -Force | Out-Null }
+$uninstaller = Join-Path $dir 'unins000.exe'
+Set-ItemProperty -Path $run -Name 'AreaMarker' -Value ('"' + $exe + '" --installed --startup')
+Set-ItemProperty -Path $run -Name 'AreaMarkerSmokeOther' -Value 'keep'
+try {
+  Invoke-Checked $uninstaller @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') $env:RUNNER_TEMP
+  # 本体は一時フォルダーの写しが消すので、終わるまで少し待つ。
+  for ($i = 0; $i -lt 60 -and ((Test-Path $exe) -or (Get-Startup 'AreaMarker')); $i++) { Start-Sleep 1 }
+  if (Test-Path $exe) { throw 'Executable remains after uninstall' }
+  if (Get-Startup 'AreaMarker') { throw 'Startup value remains after uninstall' }
+  if ((Get-Startup 'AreaMarkerSmokeOther') -ne 'keep') { throw 'Another startup value was removed' }
+} finally {
+  Remove-ItemProperty -Path $run -Name 'AreaMarkerSmokeOther' -ErrorAction SilentlyContinue
+}
+Write-Host 'Uninstall removes only the AreaMarker startup value'

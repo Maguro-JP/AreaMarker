@@ -38,12 +38,14 @@ class Library:
 class TrayWin64Test(unittest.TestCase):
     def run_popup(self, *, append_fails=False, command=tray.MENU_OPEN_SETTINGS, wide_window=False, watching=None,
                   event=tray._WM_RBUTTONUP, before_popup=None,
-                  handlers=None, **options):
+                  handlers=None, icon_results=(), **options):
         hwnd, module, icon = (0x123400000012, 0x234500000056, 0x678900000078) if wide_window else (0x12, 0x56, 0x78)
         menu = 0x567800000034
         wndproc = []
         added, destroyed, posted, errors, selected = [], [], [], [], []
         self.notified = []
+        self.timers = []
+        icon_results = iter(icon_results)
         pending = iter((1, 0))
 
         def register(ptr):
@@ -73,7 +75,7 @@ class TrayWin64Test(unittest.TestCase):
             self.assertEqual(ptr._obj.hWnd, hwnd)
             self.assertEqual(ptr._obj.hIcon, icon)
             self.notified.append(action)
-            return 1
+            return next(icon_results, 1)
 
         user = Library(
             RegisterClassW=register,
@@ -84,6 +86,8 @@ class TrayWin64Test(unittest.TestCase):
             TrackPopupMenu=track,
             DestroyMenu=lambda h: destroyed.append(h) or 1,
             PostMessageW=lambda *a: posted.append(a) or 1,
+            SetTimer=lambda *a: self.timers.append("set") or 1,
+            KillTimer=lambda *a: self.timers.append("kill") or 1,
             LoadImageW=lambda *a: icon,
             LoadIconW=lambda *a: icon,
             GetMessageW=lambda *a: next(pending),
@@ -134,6 +138,21 @@ class TrayWin64Test(unittest.TestCase):
     def test_icon_is_registered_again_after_explorer_restart(self):
         self.run_popup(before_popup=0xC123)
         self.assertEqual(self.notified, [tray._NIM_ADD, tray._NIM_ADD, tray._NIM_DELETE])
+
+    def test_icon_is_retried_while_the_taskbar_is_not_ready(self):
+        _, _, errors, selected = self.run_popup(
+            icon_results=(0, 0), before_popup=tray._WM_TIMER)
+        self.assertEqual(self.notified, [tray._NIM_ADD, tray._NIM_MODIFY,
+                                         tray._NIM_ADD, tray._NIM_DELETE])
+        self.assertEqual(self.timers, ["set", "kill"])
+        self.assertEqual(errors, [])
+        self.assertEqual(selected, ["settings"])
+
+    def test_icon_added_despite_a_reported_failure_is_not_retried(self):
+        self.run_popup(icon_results=(0, 1))
+        self.assertEqual(self.notified, [tray._NIM_ADD, tray._NIM_MODIFY,
+                                         tray._NIM_DELETE])
+        self.assertEqual(self.timers, ["kill"])
 
     def test_ready_failure_is_visible_and_tray_keeps_running(self):
         def on_ready():

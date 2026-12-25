@@ -10,15 +10,20 @@
 - 枠のオンオフ（border_enabled）、枠の色（border_color、
   色の選択ダイアログで変更）、枠の太さ（border_width）、
   枠の不透明度（border_opacity、0〜100 のスライダー）
-- 背景（background。画像または動画ファイルを選ぶ。無しも選べる）
+- 背景（background。画像または動画ファイルを選ぶ。無しなら利用者の
+  Windows の壁紙がそのまま見える）
+- モニターごとの表示（monitors 節。つながっているモニターだけを並べ、
+  つながっていないモニターの設定はそのまま残す）
+- エリアの文字（名前と一覧）を表示するかどうか（text_enabled）
+- Windows の起動時に始めるかどうか（設定ファイルではなく、autostart が
+  読み書きするレジストリの状態をそのまま見せる）
 - フォトフレーム（photoframe 節。対象フォルダと画像の一覧を、
   スクリーンセーバーのように順番・ランダム・おまかせで切り替える。
   間隔・演出・写り方（fit）は全体と画像ごとに設定できる）
 - ウィジェット（widgets 節。時計・カレンダー・システム情報・メモの
   組み込みと、自作プラグイン（plugin:<名前>）の一覧。追加・削除・
   有効／無効の切り替えと、選択中のウィジェットの JSON 編集ができる）
-- 解像度（幅・高さ。空欄なら自動）
-- 出力先
+- build / apply コマンドが書き出す画像の解像度（空欄なら自動）と出力先
 - 監視の間隔（秒）
 - 切り替わりアニメーションの有無とフレーム数
 
@@ -35,16 +40,24 @@ GUI を開かずに試験できる関数に分けてある。GUI はそれを呼
 from __future__ import annotations
 
 import json
+import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
+from . import autostart
 from .areas import DEFAULT_AREAS
 from .config import (
     ANIMATED_EFFECTS,
     CONFIG_FILENAME,
     DEFAULT_OUTPUT,
+    MONITOR_MODES,
+    VIDEO_EXTENSIONS,
     active_mode,
     animated_effect,
+    background_video,
     load_config,
+    monitor_key,
+    monitors_config,
 )
 
 # 監視とアニメーションの既定値。
@@ -63,8 +76,13 @@ DEFAULT_BORDER_WIDTH = 3
 DEFAULT_BORDER_OPACITY = 78
 DEFAULT_BACKGROUND = None
 DEFAULT_AREA_ENABLED = True
+DEFAULT_TEXT_ENABLED = True
 
 EFFECT_LABELS = dict(zip(ANIMATED_EFFECTS, ("なし", "泡", "ゼリー")))
+MONITOR_MODE_LABELS = dict(zip(MONITOR_MODES, (
+    "共通の設定", "エリアだけ", "泡", "ゼリー", "動画", "写真", "何も出さない")))
+#: 画像か動画のファイルを使う内容。ほかの内容ではファイルを選ばせない。
+MONITOR_FILE_MODES = ("areas", "bubble", "jelly", "video")
 _THEME_NAMES = ("アプリ", "フォルダ", "文書", "画像", "圧縮", "その他")
 _STYLE_THEMES = {
     "夜明け": (("#6685C5", "#D59056", "#62967E", "#B6779E", "#9F7E62", "#8793AC"), "#FFE9D3", 25, 72, 2),
@@ -903,6 +921,127 @@ def widgets_from_form(values) -> list:
     return _normalize_widgets(parsed)
 
 
+# ------------------------------------------------- モニターごとの表示
+
+
+def monitor_rows(monitors, saved) -> list:
+    """つながっているモニターを、設定画面の 1 行ずつの値にする。
+
+    saved は設定ファイルの monitors 節。key は保存するときのキーで、
+    すでに設定があるモニターでは、そのキーを使い続ける。
+    """
+    saved = monitors_config({"monitors": saved})
+    rows = []
+    for monitor in monitors:
+        key = monitor_key(saved, monitor)
+        entry = saved.get(key, {"mode": "inherit", "background": None})
+        rows.append({
+            "key": key,
+            "label": monitor.label,
+            "mode": entry["mode"],
+            "background": format_background(entry["background"]),
+        })
+    return rows
+
+
+def away_note(rows, saved) -> str:
+    """つながっていないモニターの設定が残っていることを伝える文。"""
+    away = len(set(monitors_config({"monitors": saved}))
+               - {row["key"] for row in rows})
+    if not away:
+        return ""
+    return (f"今つながっていないモニター {away} 台分の設定も残しています。"
+            "つなぐと、その設定に戻ります。")
+
+
+def monitor_hint(mode: str, background, common_background=None) -> str:
+    """モニターの行に添える、選んだ内容で何が映るかの説明。"""
+    if mode == "inherit":
+        return "上の「共通の設定」と同じ物を出します。"
+    if mode == "off":
+        return "AreaMarker は何も描きません。Windows の壁紙だけが見えます。"
+    if mode == "photo":
+        return "下の「フォトフレーム」で選んだ写真を出します。"
+    if parse_background(background) is not None:
+        return "選んだファイルの上に、エリアを描きます。"
+    if mode == "video":
+        if background_video({"background": parse_background(common_background)}):
+            return "「共通の設定」の動画を出します。"
+        return "「ファイルを選ぶ」で、動画を選んでください。"
+    return "後ろには、今の Windows の壁紙がそのまま見えます。"
+
+
+def monitors_from_form(saved, rows, common_background=None,
+                       photoframe=None) -> dict:
+    """画面の行から monitors 節を作る。行の無いモニターの設定は残す。
+
+    選んだ内容に要る物が足りなければ ValueError。
+    """
+    result = monitors_config({"monitors": saved})
+    photoframe = photoframe or {}
+    for row in rows or ():
+        label, mode = row["label"], row["mode"]
+        path = parse_background(row["background"])
+        if mode == "video":
+            if path is None and not background_video(
+                    {"background": common_background}):
+                raise ValueError(
+                    f"{label}で流す動画が選ばれていません。\n"
+                    "「ファイルを選ぶ」で動画を選んでください。")
+            if path is not None and not background_video({"background": path}):
+                raise ValueError(
+                    f"{label}に選んだファイルは動画ではありません。\n{path}\n"
+                    f"使える動画は {'、'.join(VIDEO_EXTENSIONS)} です。")
+        if mode == "photo" and not (photoframe.get("source_folder")
+                                    or photoframe.get("images")):
+            raise ValueError(
+                f"{label}に出す写真が選ばれていません。\n"
+                "「フォトフレーム」で、対象フォルダか画像を選んでください。")
+        if mode == "inherit" and path is None:
+            result.pop(row["key"], None)
+        else:
+            result[row["key"]] = {"mode": mode, "background": path}
+    return result
+
+
+# ------------------------------------------------- Windows の起動時に始める
+
+
+@dataclass(frozen=True)
+class StartupView:
+    """「Windows の起動時に始める」のチェックに見せる物。"""
+
+    checked: bool
+    note: str = ""
+    usable: bool = True
+    foreign: bool = False       # 別の場所の AreaMarker の登録か
+
+
+def _startup_view(state: str) -> StartupView:
+    return StartupView(
+        state in (autostart.ON, autostart.BLOCKED, autostart.ELSEWHERE),
+        autostart.NOTES.get(state, ""),
+        usable=state != autostart.UNSUPPORTED,
+        foreign=state == autostart.OTHER)
+
+
+def read_startup(command: str, registry=None) -> StartupView:
+    """今の登録の状態を読む。読めなければ、理由を添えて操作を止める。"""
+    try:
+        return _startup_view(autostart.query(command, registry))
+    except OSError as exc:
+        return StartupView(False, f"今の状態を読めませんでした: {exc}", False)
+
+
+def change_startup(command: str, wanted: bool, registry=None) -> StartupView:
+    """登録を wanted に合わせ、そのあとの状態を返す。
+
+    パスが長すぎるときは ValueError、書き込めなければ OSError。
+    """
+    change = autostart.enable if wanted else autostart.disable
+    return _startup_view(change(command, registry))
+
+
 # ------------------------------------------------------------ 設定の形
 
 
@@ -934,6 +1073,8 @@ def default_settings() -> dict:
         "border_width": DEFAULT_BORDER_WIDTH,
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "background": DEFAULT_BACKGROUND,
+        "monitors": {},
+        "text_enabled": DEFAULT_TEXT_ENABLED,
         "photoframe": default_photoframe(),
         "widgets": [],
         "watch_interval": DEFAULT_WATCH_INTERVAL,
@@ -952,8 +1093,8 @@ def _config_path(path) -> Path:
 def load_settings(path=None) -> dict:
     """areamarker.json から設定画面用の設定一式を読み込む。
 
-    width / height / output / colors は config.load_config の検証を通し、
-    監視とアニメーションと見た目のキーは生の JSON から読む。
+    width / height / output / colors / monitors / text_enabled は
+    config.load_config の検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
     ファイルが無ければ既定値、JSON が壊れていれば ValueError
     （config 側と同じ扱い）。
     """
@@ -962,6 +1103,8 @@ def load_settings(path=None) -> dict:
     settings["width"] = cfg["width"]
     settings["height"] = cfg["height"]
     settings["output"] = cfg["output"]
+    settings["monitors"] = cfg["monitors"]
+    settings["text_enabled"] = cfg["text_enabled"]
     for name, color in cfg["colors"].items():
         try:
             settings["colors"][name] = color_to_hex(color)
@@ -1181,6 +1324,10 @@ def settings_to_config(settings: dict) -> dict:
             "枠の不透明度",
         ),
         "background": parse_background(settings.get("background")),
+        "monitors": monitors_config(settings),
+        "text_enabled": bool(
+            settings.get("text_enabled", DEFAULT_TEXT_ENABLED)
+        ),
         "photoframe": photoframe_to_config(settings.get("photoframe")),
         "widgets": widgets_to_config(settings.get("widgets")),
         "watch_interval": float(
@@ -1275,6 +1422,8 @@ def form_values(settings: dict) -> dict:
 
     文字入力の欄は文字列、チェックは bool、スライダーは int で持つ。
     エリアのオンオフは area_enabled（{エリア名: bool}）に平らにする。
+    monitors は保存してある全てのモニターの分で、画面で変えた行は
+    monitor_rows（monitor_rows 関数の形）として足す。
     """
     colors = {}
     for area in DEFAULT_AREAS:
@@ -1312,6 +1461,10 @@ def form_values(settings: dict) -> dict:
             "枠の不透明度",
         ),
         "background": format_background(settings.get("background")),
+        "monitors": monitors_config(settings),
+        "text_enabled": bool(
+            settings.get("text_enabled", DEFAULT_TEXT_ENABLED)
+        ),
         "photoframe": photoframe_form_values(settings.get("photoframe")),
         "widgets": widgets_form_values(settings.get("widgets")),
         "watch_interval": "%g"
@@ -1338,6 +1491,8 @@ def settings_from_form(values: dict) -> dict:
     for name, enabled in values.get("area_enabled", {}).items():
         areas[str(name)] = {"enabled": bool(enabled)}
     output = str(values.get("output", "")).strip()
+    background = parse_background(values.get("background", ""))
+    photoframe = photoframe_from_form(values.get("photoframe"))
     return {
         "width": parse_dimension(values.get("width", "")),
         "height": parse_dimension(values.get("height", "")),
@@ -1364,8 +1519,14 @@ def settings_from_form(values: dict) -> dict:
             values.get("border_opacity", DEFAULT_BORDER_OPACITY),
             "枠の不透明度",
         ),
-        "background": parse_background(values.get("background", "")),
-        "photoframe": photoframe_from_form(values.get("photoframe")),
+        "background": background,
+        "monitors": monitors_from_form(
+            values.get("monitors"), values.get("monitor_rows"),
+            background, photoframe),
+        "text_enabled": bool(
+            values.get("text_enabled", DEFAULT_TEXT_ENABLED)
+        ),
+        "photoframe": photoframe,
         "widgets": widgets_from_form(values.get("widgets")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
@@ -1387,20 +1548,6 @@ def save_form(values: dict, path=None) -> dict:
     return cfg
 
 
-def apply_form(values: dict, path=None, rebuild=None) -> Path:
-    """入力欄の値を保存し、壁紙を作り直して、壁紙のパスを返す。
-
-    rebuild は config 形式の dict を受けて壁紙のパスを返す関数。
-    省略時は cli.build_wallpaper を使う（試験では差し替えられる）。
-    """
-    cfg = save_form(values, path)
-    if rebuild is None:
-        from .cli import build_wallpaper
-
-        rebuild = build_wallpaper
-    return rebuild(cfg)
-
-
 def effect_priority_note(cfg: dict) -> str:
     """選んだ演出より優先される壁紙があるとき、それを伝える文を返す。
 
@@ -1411,46 +1558,46 @@ def effect_priority_note(cfg: dict) -> str:
     if effect == "off" or mode == "effect":
         return ""
     label = EFFECT_LABELS[effect]
+    # モニターごとに選んだ物は、この優先順位に左右されない。
+    where = "\n\n" + ("共通の設定のモニターでは、" if any(
+        entry["mode"] != "inherit"
+        for entry in monitors_config(cfg).values()) else "")
     if mode == "photo":
         return (
-            f"\n\nフォトフレームが優先されるため、{label}は動きません。"
+            f"{where}フォトフレームが優先されるため、{label}は動きません。"
             f"{label}を動かすには、フォトフレームを無効にして保存してください。"
         )
     return (
-        f"\n\n背景の動画が優先されるため、{label}は動きません。"
+        f"{where}背景の動画が優先されるため、{label}は動きません。"
         f"{label}を動かすには、背景を画像か空欄にして保存してください。"
     )
 
 
 def reflect_saved(cfg: dict, on_saved=None) -> str:
-    """保存した設定を壁紙へ反映し、画面に出す文を返す。
+    """保存した設定をデスクトップへ反映し、画面に出す文を返す。
 
     on_saved はトレイが渡す関数で、反映まで行って結果の文を返す。
-    無いとき（設定画面だけを開いたとき）は壁紙の画像を作る。演出は
-    常駐しているトレイが動かすので、画像は作らず始め方を伝える。
+    無いとき（設定画面だけを開いたとき）は、表示は常駐しているトレイが
+    受け持つので、始め方を伝える。
     """
     if on_saved is not None:
         return on_saved()
-    if active_mode(cfg) == "effect":
-        label = EFFECT_LABELS[animated_effect(cfg)]
-        return (
-            f"設定を保存しました。{label}はまだ動いていません。\n\n"
-            "AreaMarker をまだ起動していないときは、起動すると"
-            f"{label}が動き始めます。\n"
-            "すでに起動しているときは、タスクトレイのアイコンを"
-            "右クリックして「今すぐ作り直す」を選んでください。"
-        )
-    from .cli import build_wallpaper
-
-    out = build_wallpaper(cfg)
-    return f"保存して壁紙を作り直しました: {out}{effect_priority_note(cfg)}"
+    return (
+        "設定を保存しました。デスクトップには、まだ反映していません。\n\n"
+        "AreaMarker をまだ起動していないときは、起動すると反映します。\n"
+        "すでに起動しているときは、タスクトレイのアイコンを"
+        "右クリックして「今すぐ作り直す」を選んでください。"
+        f"{effect_priority_note(cfg)}"
+    )
 
 
-def save_and_report(values: dict, path, on_saved, messagebox, parent=None) -> None:
+def save_and_report(values: dict, path, on_saved, messagebox, parent=None,
+                    after_save=None) -> None:
     """保存ボタンの処理。保存の失敗と反映の失敗を分けて伝える。
 
     messagebox は tkinter.messagebox と同じ関数を持つ物。反映に失敗しても
     設定は保存できているので、入力し直さずに反映だけを再試行できる。
+    after_save は、保存できたときに、反映の前に 1 度だけ呼ぶ。
     """
     title = "AreaMarker 設定"
     try:
@@ -1465,13 +1612,15 @@ def save_and_report(values: dict, path, on_saved, messagebox, parent=None) -> No
             parent=parent,
         )
         return
+    if after_save is not None:
+        after_save()
     while True:
         try:
             message = reflect_saved(cfg, on_saved)
         except Exception as exc:
             if messagebox.askretrycancel(
                 title,
-                "設定は保存しました。ただし、壁紙に反映できませんでした。\n\n"
+                "設定は保存しました。ただし、デスクトップに反映できませんでした。\n\n"
                 f"{exc}\n\n「再試行」を押すと、もう一度反映します。",
                 parent=parent,
             ):
@@ -1519,17 +1668,162 @@ def _value_for(labels: dict, label: str) -> str:
     return label
 
 
-def open_settings(config_path=None, on_saved=None) -> None:
-    """設定画面を開く（Tkinter）。保存すると、その場で壁紙へ反映する。
+_IMAGE_TYPES = ("画像ファイル", "*.png *.jpg *.jpeg *.gif *.bmp *.webp")
+_VIDEO_TYPES = ("動画ファイル", " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS))
+_NOTE_WIDTH = 560  # 説明の文を折り返す幅
+
+
+def _note(tk, parent, text=""):
+    """小さめの幅で折り返す説明の文を作る。"""
+    return tk.Label(parent, text=text, fg="#555555", justify="left",
+                    anchor="w", wraplength=_NOTE_WIDTH)
+
+
+def _pick_file(filedialog, var, title, *types) -> None:
+    """ファイルを選んでもらい、選ばれたら var に入れる。"""
+    chosen = filedialog.askopenfilename(
+        title=title, filetypes=[*types, ("すべてのファイル", "*.*")])
+    if chosen:
+        var.set(chosen)
+
+
+def _monitor_section(tk, filedialog, parent, rows, common_background):
+    """モニターごとの表示を選ぶ行を並べ、今の値を返す関数を返す。
+
+    common_background は共通の背景の StringVar。動画の説明に使う。
+    """
+    fields = []
+
+    def add(row):
+        frame = tk.Frame(parent)
+        frame.pack(fill="x", padx=4, pady=(4, 6))
+        tk.Label(frame, text=row["label"]).grid(
+            row=0, column=0, columnspan=4, sticky="w")
+        mode = tk.StringVar(value=MONITOR_MODE_LABELS[row["mode"]])
+        path = tk.StringVar(value=row["background"])
+        menu = tk.OptionMenu(frame, mode, *MONITOR_MODE_LABELS.values())
+        menu.configure(width=12)
+        menu.grid(row=1, column=0, sticky="w")
+        entry = tk.Entry(frame, textvariable=path, width=30)
+        entry.grid(row=1, column=1, padx=2)
+
+        def pick():
+            video = _value_for(MONITOR_MODE_LABELS, mode.get()) == "video"
+            types = (_VIDEO_TYPES,) if video else (_IMAGE_TYPES, _VIDEO_TYPES)
+            _pick_file(filedialog, path, f"{row['label']}のファイル", *types)
+
+        choose = tk.Button(frame, text="ファイルを選ぶ", command=pick)
+        choose.grid(row=1, column=2, padx=2)
+        clear = tk.Button(frame, text="無し", command=lambda: path.set(""))
+        clear.grid(row=1, column=3, padx=2)
+        hint = _note(tk, frame)
+        hint.grid(row=2, column=0, columnspan=4, sticky="w")
+
+        def refresh(*_):
+            value = _value_for(MONITOR_MODE_LABELS, mode.get())
+            state = "normal" if value in MONITOR_FILE_MODES else "disabled"
+            for widget in (entry, choose, clear):
+                widget.configure(state=state)
+            hint.configure(text=monitor_hint(
+                value, path.get(), common_background.get()))
+
+        for var in (mode, path, common_background):
+            var.trace_add("write", refresh)
+        refresh()
+        fields.append((row, mode, path))
+
+    for row in rows:
+        add(row)
+    return lambda: [
+        {**row, "mode": _value_for(MONITOR_MODE_LABELS, mode.get()),
+         "background": path.get()} for row, mode, path in fields]
+
+
+def _startup_section(tk, messagebox, root, parent, command):
+    """「Windows の起動時に始める」のチェックを置き、保存する関数を返す。
+
+    チェックには、いつもレジストリの本当の状態を見せる。別の場所の
+    AreaMarker の登録があるときだけ、それを消すボタンも出す。
+    """
+    view = read_startup(command)
+    var = tk.BooleanVar(value=view.checked)
+    check = tk.Checkbutton(parent, text="Windows の起動時に始める", variable=var)
+    check.pack(anchor="w", padx=4)
+    note = _note(tk, parent)
+    note.pack(anchor="w", padx=8, fill="x")
+
+    def remove():
+        try:
+            show(change_startup(command, False))
+        except OSError as exc:
+            messagebox.showerror(
+                "AreaMarker 設定", f"登録を消せませんでした。\n\n{exc}", parent=root)
+
+    remove_button = tk.Button(parent, text="別の場所の登録を消す", command=remove)
+
+    def show(new):
+        nonlocal view
+        view = new
+        var.set(new.checked)
+        check.configure(state="normal" if new.usable else "disabled")
+        note.configure(text=new.note)
+        if new.foreign:
+            remove_button.pack(anchor="w", padx=8, after=note)
+        else:
+            remove_button.pack_forget()
+
+    def save():
+        wanted = var.get()
+        if wanted == view.checked:
+            show(read_startup(command))
+            return
+        try:
+            show(change_startup(command, wanted))
+        except (OSError, ValueError) as exc:
+            show(read_startup(command))
+            messagebox.showerror(
+                "AreaMarker 設定",
+                "「Windows の起動時に始める」を変更できませんでした。\n"
+                f"ほかの設定は保存しました。\n\n{exc}", parent=root)
+            return
+        if wanted and view.note:
+            # 登録しても、Windows の側で止められていると始まらない。
+            messagebox.showwarning("AreaMarker 設定", view.note, parent=root)
+
+    show(view)
+    return save
+
+
+def _wallpaper_note(monitors, output) -> str:
+    """AreaMarker の画像が Windows の壁紙に残っているとき、戻し方を伝える文。"""
+    from .wallpaper import shows_own_output
+
+    if not shows_own_output(monitors, output):
+        return ""
+    return (
+        "今の Windows の壁紙は、AreaMarker が作った画像です。代わりに"
+        "デスクトップの色を背景に使っています。元の壁紙に戻すには、"
+        "Windows の「設定」の「個人用設定」から「背景」を開き、"
+        "画像を選び直してください。"
+    )
+
+
+def open_settings(config_path=None, on_saved=None, startup_command=None) -> None:
+    """設定画面を開く（Tkinter）。保存すると、その場で表示に反映する。
 
     on_saved は、保存のあとに反映を行って結果の文を返す関数
-    （reflect_saved を参照）。
+    （reflect_saved を参照）。startup_command は、Windows の起動時に
+    動かすコマンド（autostart.startup_command の結果）。無ければ、その
+    チェックを出さない。
     """
     import tkinter as tk
     from tkinter import colorchooser, filedialog, messagebox
 
+    from .monitors import list_monitors
+
     settings = load_settings(config_path)
     values = form_values(settings)
+    connected = list_monitors()
 
     root = tk.Tk()
     root.title("AreaMarker 設定")
@@ -1553,6 +1847,70 @@ def open_settings(config_path=None, on_saved=None) -> None:
     canvas.create_window(0, 0, window=form, anchor="nw")
     form.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
 
+    def on_wheel(event) -> None:
+        # 一覧と文字の欄は、自分の中身を動かす。
+        if not isinstance(event.widget, (tk.Listbox, tk.Text)):
+            steps = max(1, abs(event.delta) // 120)
+            canvas.yview_scroll(-steps if event.delta > 0 else steps, "units")
+
+    root.bind("<MouseWheel>", on_wheel)
+
+    # ------------------------------------------------ 共通とモニターごと
+    common_frame = tk.LabelFrame(form, text="共通の設定")
+    common_frame.grid(row=0, column=0, sticky="ew", padx=8, pady=4)
+    tk.Label(common_frame, text="リアルタイム演出").grid(
+        row=0, column=0, sticky="w", padx=4, pady=2
+    )
+    effect_var = tk.StringVar(value=EFFECT_LABELS[values["animated_effect"]])
+    tk.OptionMenu(common_frame, effect_var, *EFFECT_LABELS.values()).grid(
+        row=0, column=1, sticky="w", pady=2
+    )
+    tk.Label(common_frame, text="背景（画像・動画）").grid(
+        row=1, column=0, sticky="w", padx=4, pady=2
+    )
+    background_var = tk.StringVar(value=values["background"])
+    tk.Entry(common_frame, textvariable=background_var, width=34).grid(
+        row=1, column=1, sticky="w", pady=2
+    )
+    tk.Button(
+        common_frame, text="ファイルを選ぶ",
+        command=lambda: _pick_file(
+            filedialog, background_var, "背景のファイル",
+            _IMAGE_TYPES, _VIDEO_TYPES),
+    ).grid(row=1, column=2, padx=2, pady=2)
+    tk.Button(
+        common_frame, text="無し", command=lambda: background_var.set("")
+    ).grid(row=1, column=3, padx=2, pady=2)
+    notes = [
+        "背景を選ばなければ、今の Windows の壁紙がそのまま見えます。"
+        "AreaMarker は Windows の壁紙の設定を変えません。",
+        _wallpaper_note(connected, settings["output"]),
+        "" if shutil.which("ffmpeg") else
+        "動画を流すには ffmpeg が必要ですが、この PC では見つかりません。",
+    ]
+    _note(tk, common_frame, "\n".join(filter(None, notes))).grid(
+        row=2, column=0, columnspan=4, sticky="w", padx=4, pady=2
+    )
+
+    monitors_frame = tk.LabelFrame(form, text="モニターごとの表示")
+    monitors_frame.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
+    rows = monitor_rows(connected, values["monitors"])
+    gather_monitors = _monitor_section(
+        tk, filedialog, monitors_frame, rows, background_var)
+    away = away_note(rows, values["monitors"]) if rows else (
+        "モニターの一覧を読めませんでした。保存してある設定はそのまま残ります。")
+    if away:
+        _note(tk, monitors_frame, away).pack(anchor="w", padx=4, pady=2)
+
+    basic_frame = tk.LabelFrame(form, text="文字と起動")
+    basic_frame.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
+    text_var = tk.BooleanVar(value=values["text_enabled"])
+    tk.Checkbutton(
+        basic_frame, text="エリアの文字を表示する", variable=text_var
+    ).pack(anchor="w", padx=4)
+    save_startup = None if startup_command is None else _startup_section(
+        tk, messagebox, root, basic_frame, startup_command)
+
     color_vars: dict[str, tk.StringVar] = {}
     swatches: dict[str, tk.Label] = {}
     area_enabled_vars: dict[str, tk.BooleanVar] = {}
@@ -1567,7 +1925,7 @@ def open_settings(config_path=None, on_saved=None) -> None:
             swatches[name].configure(bg=color_vars[name].get())
 
     colors_frame = tk.LabelFrame(form, text="エリアの色と表示")
-    colors_frame.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+    colors_frame.grid(row=3, column=0, sticky="ew", padx=8, pady=4)
     for row, area in enumerate(DEFAULT_AREAS):
         tk.Label(colors_frame, text=area.name).grid(
             row=row, column=0, sticky="w", padx=4, pady=2
@@ -1593,7 +1951,7 @@ def open_settings(config_path=None, on_saved=None) -> None:
         )
 
     style_frame = tk.LabelFrame(form, text="塗りと枠")
-    style_frame.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+    style_frame.grid(row=4, column=0, sticky="ew", padx=8, pady=4)
 
     fill_var = tk.BooleanVar(value=values["fill_enabled"])
     tk.Checkbutton(style_frame, text="塗り", variable=fill_var).grid(
@@ -1671,90 +2029,11 @@ def open_settings(config_path=None, on_saved=None) -> None:
         border_width_var.set(str(style["border_width"]))
 
     tk.Button(design_frame, text="配色を反映", command=preview_theme).pack(side="left", padx=4)
-    tk.Label(design_frame, text="リアルタイム演出").pack(side="left", padx=(8, 0))
-    effect_var = tk.StringVar(value=EFFECT_LABELS[values["animated_effect"]])
-    tk.OptionMenu(design_frame, effect_var, *EFFECT_LABELS.values()).pack(side="left")
-
-    tk.Label(form, text="背景（画像・動画）").grid(
-        row=2, column=0, sticky="w", padx=8, pady=2
-    )
-    background_var = tk.StringVar(value=values["background"])
-    tk.Entry(form, textvariable=background_var, width=40).grid(
-        row=2, column=1, sticky="w", pady=2
-    )
-    background_buttons = tk.Frame(form)
-    background_buttons.grid(row=2, column=2, sticky="w", pady=2)
-
-    def pick_background() -> None:
-        chosen = filedialog.askopenfilename(
-            title="背景のファイル",
-            filetypes=[
-                ("画像ファイル", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"),
-                ("動画ファイル", "*.mp4 *.mov *.webm *.mkv *.avi"),
-                ("すべてのファイル", "*.*"),
-            ],
-        )
-        if chosen:
-            background_var.set(chosen)
-
-    tk.Button(
-        background_buttons, text="ファイルを選ぶ", command=pick_background
-    ).pack(side="left", padx=2)
-    tk.Button(
-        background_buttons,
-        text="無し",
-        command=lambda: background_var.set(""),
-    ).pack(side="left", padx=2)
-
-    tk.Label(form, text="幅（空欄で自動）").grid(
-        row=3, column=0, sticky="w", padx=8, pady=2
-    )
-    width_var = tk.StringVar(value=values["width"])
-    tk.Entry(form, textvariable=width_var, width=12).grid(
-        row=3, column=1, sticky="w", pady=2
-    )
-    tk.Label(form, text="高さ（空欄で自動）").grid(
-        row=4, column=0, sticky="w", padx=8, pady=2
-    )
-    height_var = tk.StringVar(value=values["height"])
-    tk.Entry(form, textvariable=height_var, width=12).grid(
-        row=4, column=1, sticky="w", pady=2
-    )
-
-    tk.Label(form, text="出力先").grid(
-        row=5, column=0, sticky="w", padx=8, pady=2
-    )
-    output_var = tk.StringVar(value=values["output"])
-    tk.Entry(form, textvariable=output_var, width=40).grid(
-        row=5, column=1, columnspan=2, sticky="w", pady=2
-    )
-
-    tk.Label(form, text="監視の間隔（秒）").grid(
-        row=6, column=0, sticky="w", padx=8, pady=2
-    )
-    interval_var = tk.StringVar(value=values["watch_interval"])
-    tk.Entry(form, textvariable=interval_var, width=12).grid(
-        row=6, column=1, sticky="w", pady=2
-    )
-
-    animation_var = tk.BooleanVar(value=values["animation_enabled"])
-    tk.Checkbutton(form, text="切り替わりアニメーション", variable=animation_var).grid(
-        row=7, column=0, sticky="w", padx=8, pady=2
-    )
-    tk.Label(form, text="フレーム数").grid(
-        row=7, column=1, sticky="e", pady=2
-    )
-    frames_var = tk.StringVar(value=values["animation_frames"])
-    tk.Entry(form, textvariable=frames_var, width=8).grid(
-        row=7, column=2, sticky="w", pady=2
-    )
 
     # ---------------------------------------------------- フォトフレーム
     pf_values = values["photoframe"]
     pf_frame = tk.LabelFrame(form, text="フォトフレーム")
-    pf_frame.grid(
-        row=8, column=0, columnspan=3, sticky="ew", padx=8, pady=4
-    )
+    pf_frame.grid(row=5, column=0, sticky="ew", padx=8, pady=4)
 
     pf_enabled_var = tk.BooleanVar(value=pf_values["enabled"])
     tk.Checkbutton(
@@ -2098,9 +2377,7 @@ def open_settings(config_path=None, on_saved=None) -> None:
 
     # ---------------------------------------------------- ウィジェット
     widget_frame = tk.LabelFrame(form, text="ウィジェット")
-    widget_frame.grid(
-        row=9, column=0, columnspan=3, sticky="ew", padx=8, pady=4
-    )
+    widget_frame.grid(row=6, column=0, sticky="ew", padx=8, pady=4)
 
     # ウィジェットの並びは内部の形（正規化済み）で保持し、一覧と
     # JSON 編集はこの状態との変換で賄う（変換は非 GUI の関数に寄せる）。
@@ -2260,6 +2537,46 @@ def open_settings(config_path=None, on_saved=None) -> None:
 
     refresh_widgets()
 
+    # ---------------------------------------------------- 細かい設定
+    detail_frame = tk.LabelFrame(form, text="細かい設定")
+    detail_frame.grid(row=7, column=0, sticky="ew", padx=8, pady=4)
+    tk.Label(detail_frame, text="監視の間隔（秒）").grid(
+        row=0, column=0, sticky="w", padx=4, pady=2
+    )
+    interval_var = tk.StringVar(value=values["watch_interval"])
+    tk.Entry(detail_frame, textvariable=interval_var, width=12).grid(
+        row=0, column=1, sticky="w", pady=2
+    )
+    animation_var = tk.BooleanVar(value=values["animation_enabled"])
+    tk.Checkbutton(
+        detail_frame, text="切り替わりアニメーション", variable=animation_var
+    ).grid(row=1, column=0, sticky="w", padx=4, pady=2)
+    tk.Label(detail_frame, text="フレーム数").grid(
+        row=1, column=1, sticky="e", pady=2
+    )
+    frames_var = tk.StringVar(value=values["animation_frames"])
+    tk.Entry(detail_frame, textvariable=frames_var, width=8).grid(
+        row=1, column=2, sticky="w", pady=2
+    )
+
+    output_frame = tk.LabelFrame(
+        form, text="画像の書き出し（build / apply コマンド用）")
+    output_frame.grid(row=8, column=0, sticky="ew", padx=8, pady=4)
+    width_var = tk.StringVar(value=values["width"])
+    height_var = tk.StringVar(value=values["height"])
+    output_var = tk.StringVar(value=values["output"])
+    for row, (text, var, width) in enumerate((
+        ("幅（空欄で自動）", width_var, 12),
+        ("高さ（空欄で自動）", height_var, 12),
+        ("出力先", output_var, 40),
+    )):
+        tk.Label(output_frame, text=text).grid(
+            row=row, column=0, sticky="w", padx=4, pady=2
+        )
+        tk.Entry(output_frame, textvariable=var, width=width).grid(
+            row=row, column=1, sticky="w", pady=2
+        )
+
     def gather() -> dict:
         return {
             "width": width_var.get(),
@@ -2276,6 +2593,9 @@ def open_settings(config_path=None, on_saved=None) -> None:
             "border_width": border_width_var.get(),
             "border_opacity": border_opacity_var.get(),
             "background": background_var.get(),
+            "monitors": values["monitors"],
+            "monitor_rows": gather_monitors(),
+            "text_enabled": text_var.get(),
             "photoframe": gather_photoframe(),
             "widgets": widgets_form_values(widget_state["items"]),
             "watch_interval": interval_var.get(),
@@ -2285,11 +2605,12 @@ def open_settings(config_path=None, on_saved=None) -> None:
         }
 
     def on_save() -> None:
-        save_and_report(gather(), config_path, on_saved, messagebox, root)
+        save_and_report(gather(), config_path, on_saved, messagebox, root,
+                        after_save=save_startup)
 
     buttons = tk.Frame(root)
     buttons.grid(row=1, column=0, pady=8)
-    tk.Button(buttons, text="保存して壁紙を作り直す", command=on_save).pack(
+    tk.Button(buttons, text="保存する", command=on_save).pack(
         side="left", padx=4
     )
     tk.Button(buttons, text="閉じる", command=root.destroy).pack(

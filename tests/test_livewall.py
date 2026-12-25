@@ -1,15 +1,13 @@
 """livewall.py の試験。
 
-Windows 実機でしか動かない経路（WorkerW への付け込み、mpv の
-埋め込み、GDI 描画）はここでは実行しない。試験するのは純粋な部分
-（探索手順の分岐、候補の選択、再生手段の決定、フレーム番号）と、
-Windows 以外では例外なく「対応していません」が返ること。
+試験するのは、窓を置く場所を選ぶ純粋な部分と、Windows 以外では例外なく
+「対応していません」が返ること。窓を動かす流れは test_effect_runtime.py が
+確かめる。
 """
 
 import os
 import sys
 import unittest
-from unittest import mock
 
 sys.path.insert(
     0, os.path.join(os.path.dirname(__file__), os.pardir)
@@ -116,35 +114,6 @@ class ChoosePlaceTest(unittest.TestCase):
         self.assertIsNone(livewall.choose_place(100, 0, [], []))
 
 
-class ChooseBackendTest(unittest.TestCase):
-    def test_mpv_wins(self):
-        backend, reason = livewall.choose_backend("/usr/bin/mpv", True)
-        self.assertEqual(backend, "mpv")
-        self.assertEqual(reason, "")
-
-    def test_frames_when_no_mpv_but_ffmpeg(self):
-        backend, _reason = livewall.choose_backend(None, True)
-        self.assertEqual(backend, "frames")
-
-    def test_none_when_neither(self):
-        backend, reason = livewall.choose_backend(None, False)
-        self.assertIsNone(backend)
-        self.assertTrue(reason)
-
-
-class FrameIndexAtTest(unittest.TestCase):
-    def test_advances_and_wraps(self):
-        self.assertEqual(livewall.frame_index_at(0.0, 0.1, 30), 0)
-        self.assertEqual(livewall.frame_index_at(0.25, 0.1, 30), 2)
-        self.assertEqual(livewall.frame_index_at(3.05, 0.1, 30), 0)
-        self.assertEqual(livewall.frame_index_at(3.15, 0.1, 30), 1)
-
-    def test_invalid_inputs_give_zero(self):
-        self.assertEqual(livewall.frame_index_at(1.0, 0.1, 0), 0)
-        self.assertEqual(livewall.frame_index_at(1.0, 0, 30), 0)
-        self.assertEqual(livewall.frame_index_at(-1.0, 0.1, 30), 0)
-
-
 class NonWindowsTest(unittest.TestCase):
     """Windows 以外では例外なく ok=False が返ること。"""
 
@@ -156,15 +125,10 @@ class NonWindowsTest(unittest.TestCase):
         self.assertIsNone(livewall.find_desktop())
 
     def test_start_returns_not_supported(self):
-        session = livewall.LiveWallpaper("movie.mp4")
+        session = livewall.LiveWallpaper()
         result = session.start()
         self.assertFalse(result.ok)
         self.assertIn("対応していません", result.message)
-
-    def test_start_live_wallpaper_returns_result(self):
-        result = livewall.start_live_wallpaper("movie.mp4")
-        self.assertIsInstance(result, livewall.LiveResult)
-        self.assertFalse(result.ok)
 
 
 if __name__ == "__main__":

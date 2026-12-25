@@ -1,17 +1,18 @@
 """photoframe_player の試験: fit の整え方と再生の流れを、
-実時間も壁紙設定も使わずに確かめる。
+画面を使わずに確かめる。
 """
 
 import random
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
 from areamarker import photoframe_player
-from areamarker.photoframe import Slide
 
 
 def _save_image(path, size, color):
@@ -53,121 +54,130 @@ class FitImageTest(unittest.TestCase):
         self.assertEqual(img.size, (100, 50))
 
 
-class FramesBetweenTest(unittest.TestCase):
-    def _slide(self, transition):
-        return Slide(
-            path="x.png", interval=1.0, transition=transition,
-            transition_seconds=0.2, fit="cover",
-        )
-
-    def test_first_slide_has_no_frames(self):
-        new = Image.new("RGB", (32, 32), (0, 0, 0))
-        self.assertEqual(
-            photoframe_player.frames_between(None, new, self._slide("fade")),
-            [],
-        )
-
-    def test_cut_has_no_frames(self):
-        old = Image.new("RGB", (32, 32), (255, 0, 0))
-        new = Image.new("RGB", (32, 32), (0, 0, 255))
-        self.assertEqual(
-            photoframe_player.frames_between(old, new, self._slide("cut")),
-            [],
-        )
-
-    def test_fade_makes_frames(self):
-        old = Image.new("RGB", (32, 32), (255, 0, 0))
-        new = Image.new("RGB", (32, 32), (0, 0, 255))
-        frames = photoframe_player.frames_between(
-            old, new, self._slide("fade")
-        )
-        self.assertGreaterEqual(len(frames), 2)
-
-
 class CycleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
-        self.folder = root / "photos"
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name) / "photos"
         self.folder.mkdir()
         _save_image(self.folder / "a.png", (80, 60), (255, 0, 0))
         _save_image(self.folder / "b.png", (80, 60), (0, 255, 0))
         _save_image(self.folder / "c.png", (80, 60), (0, 0, 255))
-        self.applied = []
+        self.shown = []
 
-    def tearDown(self):
-        self.tmp.cleanup()
+    def cycle(self, folder=None, **options):
+        options.setdefault("sleep_fn", lambda _s: None)
+        return photoframe_player.run_photoframe_cycle(
+            {"enabled": True, "source_folder": str(folder or self.folder),
+             "interval": 5.0},
+            lambda slide: self.shown.append(Path(slide.path).name),
+            seed=1, **options)
 
-    def _render(self, slide):
-        with Image.open(slide.path) as img:
-            return img.convert("RGB").resize((80, 60))
-
-    def _apply(self, image, frames):
-        self.applied.append((image, frames))
-
-    def test_cycle_shows_slides_with_transition_frames(self):
-        section = {
-            "enabled": True,
-            "source_folder": str(self.folder),
-            "interval": 5.0,
-            "transition": "fade",
-            "transition_seconds": 0.2,
-        }
-        shown = photoframe_player.run_photoframe_cycle(
-            section, self._render, self._apply,
-            sleep_fn=lambda _s: None, max_slides=3, seed=1,
-        )
-        self.assertEqual(shown, 3)
-        self.assertEqual(len(self.applied), 3)
-        # 最初の1枚は演出フレームなし、2枚目以降は fade のフレームつき
-        self.assertEqual(self.applied[0][1], [])
-        self.assertGreaterEqual(len(self.applied[1][1]), 2)
-        self.assertGreaterEqual(len(self.applied[2][1]), 2)
-
-    def test_cycle_with_cut_never_makes_frames(self):
-        section = {
-            "enabled": True,
-            "source_folder": str(self.folder),
-            "transition": "cut",
-        }
-        shown = photoframe_player.run_photoframe_cycle(
-            section, self._render, self._apply,
-            sleep_fn=lambda _s: None, max_slides=2, seed=1,
-        )
-        self.assertEqual(shown, 2)
-        self.assertTrue(all(frames == [] for _img, frames in self.applied))
+    def test_cycle_shows_every_slide_in_order(self):
+        waited = []
+        self.assertEqual(self.cycle(max_slides=4, sleep_fn=waited.append), 4)
+        self.assertEqual(self.shown, ["a.png", "b.png", "c.png", "a.png"])
+        self.assertEqual(waited, [5.0] * 3)
 
     def test_empty_folder_shows_nothing(self):
         empty = Path(self.tmp.name) / "empty"
         empty.mkdir()
-        shown = photoframe_player.run_photoframe_cycle(
-            {"enabled": True, "source_folder": str(empty)},
-            self._render, self._apply, sleep_fn=lambda _s: None,
-        )
-        self.assertEqual(shown, 0)
-        self.assertEqual(self.applied, [])
+        self.assertEqual(self.cycle(empty), 0)
+        self.assertEqual(self.shown, [])
 
     def test_cycle_ends_cleanly_when_folder_is_emptied_after_last_slide(self):
         def empty_after_third_slide(_seconds):
-            if len(self.applied) == 3:
+            if len(self.shown) == 3:
                 for path in self.folder.iterdir():
                     path.unlink()
 
-        shown = photoframe_player.run_photoframe_cycle(
-            {"enabled": True, "source_folder": str(self.folder), "transition": "cut"},
-            self._render, self._apply, sleep_fn=empty_after_third_slide,
-        )
-        self.assertEqual(shown, 3)
-        self.assertEqual(len(self.applied), 3)
+        self.assertEqual(self.cycle(sleep_fn=empty_after_third_slide), 3)
+        self.assertEqual(len(self.shown), 3)
 
     def test_stop_event_stops_cycle(self):
         stop = threading.Event()
         stop.set()
-        shown = photoframe_player.run_photoframe_cycle(
-            {"enabled": True, "source_folder": str(self.folder)},
-            self._render, self._apply, stop_event=stop,
-        )
-        self.assertEqual(shown, 0)
+        self.assertEqual(self.cycle(stop_event=stop), 0)
+
+
+class PhotoPlayerTest(unittest.TestCase):
+    """別のスレッドで進む写真を、モニターの大きさで受け取れること。"""
+
+    SIZES = ((80, 60), (60, 80))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.changed = threading.Event()
+        self.errors = []
+
+    def player(self, transitions=True, **section):
+        player = photoframe_player.PhotoPlayer(
+            {"enabled": True, "source_folder": str(self.folder), **section},
+            self.SIZES, transitions=transitions, on_error=self.errors.append,
+            on_change=self.changed.set)
+        self.addCleanup(player._thread.join, 5)
+        self.addCleanup(player.stop)
+        player.start()
+        return player
+
+    def colors(self, player, seconds):
+        """seconds の間に出てきた、(80, 60) の絵の左端の色。"""
+        seen, until = [], time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.changed.wait(0.05)
+            self.changed.clear()
+            for size, image in player.take().items():
+                self.assertEqual(image.size, size)
+                if size == self.SIZES[0]:
+                    seen.append(image.getpixel((0, 0)))
+        return seen
+
+    def test_transition_is_drawn_between_two_photos(self):
+        _save_image(self.folder / "a.png", (80, 60), (200, 0, 0))
+        _save_image(self.folder / "b.png", (80, 60), (0, 0, 200))
+        player = self.player(interval=0.2, transition="fade",
+                             transition_seconds=0.4)
+        seen = self.colors(player, 0.9)
+        self.assertEqual(seen[0], (200, 0, 0))
+        self.assertTrue(any(0 < red < 200 and 0 < blue < 200
+                            for red, _green, blue in seen))
+        self.assertIn((0, 0, 200), seen)
+        self.assertEqual(self.errors, [])
+
+    def test_transitions_can_be_turned_off(self):
+        _save_image(self.folder / "a.png", (80, 60), (200, 0, 0))
+        _save_image(self.folder / "b.png", (80, 60), (0, 0, 200))
+        player = self.player(transitions=False, interval=0.2,
+                             transition="fade", transition_seconds=0.4)
+        self.assertLessEqual(set(self.colors(player, 0.7)),
+                             {(200, 0, 0), (0, 0, 200)})
+
+    def test_nothing_to_show_is_told_once(self):
+        with patch.object(photoframe_player.PhotoPlayer, "RETRY_INTERVAL", 0.01):
+            player = self.player()
+            self.assertEqual(self.colors(player, 0.3), [])
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("対象画像がありません", self.errors[0])
+
+    def test_photos_that_appear_later_are_shown(self):
+        with patch.object(photoframe_player.PhotoPlayer, "RETRY_INTERVAL", 0.05):
+            player = self.player()
+            self.assertEqual(self.colors(player, 0.2), [])
+            # 書いている途中の画像を読ませないよう、できた物を移す。
+            with tempfile.TemporaryDirectory(dir=self.folder.parent) as other:
+                _save_image(Path(other) / "a.png", (80, 60), (200, 0, 0))
+                (Path(other) / "a.png").rename(self.folder / "a.png")
+            self.assertEqual(set(self.colors(player, 1)), {(200, 0, 0)})
+        self.assertEqual(len(self.errors), 1)
+
+    def test_unreadable_photos_are_told_once(self):
+        (self.folder / "a.png").write_bytes(b"not an image")
+        with self.assertLogs("areamarker.photoframe_player", "WARNING"):
+            self.player()._thread.join(5)
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("1 枚も開けません", self.errors[0])
 
 
 class SettingsVocabularyTest(unittest.TestCase):

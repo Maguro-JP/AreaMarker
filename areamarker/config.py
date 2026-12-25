@@ -11,8 +11,14 @@
 - animated_effect: リアルタイム演出（"off" / "bubble" = 泡 /
   "jelly" = ゼリー、既定は "off"）
 - background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
-  拡張子（.mp4 等）のパスなら動画の背景として扱う（無ければ従来の濃い単色）
-- video_fps: 動画の背景からフレームを取り出す間隔（1 秒あたりの枚数、正の数）
+  拡張子（.mp4 等）のパスなら動画の背景として扱う。無ければ、デスクトップの
+  表示では利用者の Windows の壁紙、build / apply の画像では濃い単色になる
+- video_fps: 動画の背景を 1 秒に描く枚数の上限（正の数。無ければ動画のまま）
+- text_enabled: エリアの名前と中身の一覧を描くかどうか（真偽値、既定オン）。
+  ウィジェットの文字には影響しない
+- monitors: モニターごとの内容。モニターの id（monitors.Monitor.id）->
+  {"mode": MONITOR_MODES のどれか, "background": 画像か動画のパスか null}。
+  無いモニターと "inherit" は、全体の設定に従う。詳細は monitor_content
 - area_opacity: エリアの塗りの不透明度（0〜100、既定 22 = 従来の
   fill_alpha 56/255 相当）
 - fill_enabled: エリアの塗りのオンオフ（真偽値、既定オン）
@@ -35,6 +41,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from .photoframe import default_photoframe, normalize_photoframe
@@ -44,13 +51,16 @@ DEFAULT_OUTPUT = "areamarker-wallpaper.png"
 DEFAULT_WATCH_INTERVAL = 1.0
 DEFAULT_ANIMATION_FRAMES = 12
 DEFAULT_ANIMATION_ENABLED = True
-DEFAULT_VIDEO_FPS = 10
 DEFAULT_AREA_OPACITY = 22
 DEFAULT_BORDER_WIDTH = 3
 DEFAULT_BORDER_OPACITY = 78
 
 #: リアルタイム演出として選べる値（off は演出なし）
 ANIMATED_EFFECTS = ("off", "bubble", "jelly")
+
+#: モニターごとに選べる内容。inherit は全体の設定に従い、areas は動かない
+#: エリア、off は何も描かずに利用者の壁紙をそのまま見せる。
+MONITOR_MODES = ("inherit", "areas", "bubble", "jelly", "video", "photo", "off")
 
 #: 背景として動画とみなす拡張子（video.VIDEO_EXTENSIONS と揃える）
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
@@ -88,7 +98,9 @@ def default_config() -> dict:
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animated_effect": "off",
         "background": None,
-        "video_fps": DEFAULT_VIDEO_FPS,
+        "video_fps": None,
+        "text_enabled": True,
+        "monitors": {},
         "area_opacity": DEFAULT_AREA_OPACITY,
         "fill_enabled": True,
         "border_enabled": True,
@@ -211,6 +223,8 @@ def load_config(path=None) -> dict:
     video_fps_value = _positive_number(data.get("video_fps"))
     if video_fps_value is not None:
         cfg["video_fps"] = video_fps_value
+    cfg["text_enabled"] = text_enabled(data)
+    cfg["monitors"] = monitors_config(data)
     opacity = _percent(data.get("area_opacity"))
     if opacity is not None:
         cfg["area_opacity"] = opacity
@@ -317,12 +331,46 @@ def background_video(cfg: dict):
     return None
 
 
-def video_fps(cfg: dict) -> float:
-    """設定から動画の取り出し間隔（1 秒あたりの枚数）を取り出す。"""
-    value = _positive_number(cfg.get("video_fps"))
-    if value is None:
-        return float(DEFAULT_VIDEO_FPS)
-    return value
+def video_fps(cfg: dict) -> float | None:
+    """動画を 1 秒に描く枚数の上限。None なら動画そのままの速さ。"""
+    return _positive_number(cfg.get("video_fps"))
+
+
+def text_enabled(cfg: dict) -> bool:
+    """エリアの名前と中身の一覧を描くかどうか（既定オン）。"""
+    value = _bool_value(cfg.get("text_enabled"))
+    return True if value is None else value
+
+
+def monitors_config(cfg: dict) -> dict:
+    """モニターごとの内容を {id: {"mode", "background"}} で取り出す。
+
+    知らない mode は "inherit" に倒す。つながっていないモニターの分も残す。
+    """
+    monitors = cfg.get("monitors")
+    result = {}
+    if not isinstance(monitors, dict):
+        return result
+    for name, spec in monitors.items():
+        if not isinstance(spec, dict):
+            continue
+        mode, path = spec.get("mode"), spec.get("background")
+        result[str(name)] = {
+            "mode": mode if mode in MONITOR_MODES else "inherit",
+            "background": path if isinstance(path, str) and path else None,
+        }
+    return result
+
+
+def monitor_key(monitors: dict, monitor) -> str:
+    """monitors 節の中で、monitor（monitors.Monitor）を表すキー。
+
+    id と、つなぎ口の名前（\\\\.\\DISPLAY1 の形）のどちらで書いてあっても
+    見つける。まだ無ければ、新しく書くときに使う id を返す。
+    """
+    wanted = {monitor.id.casefold(), monitor.device.casefold()} - {""}
+    return next((name for name in monitors if name.casefold() in wanted),
+                monitor.id)
 
 
 def background_path(cfg: dict) -> Path | None:
@@ -419,6 +467,48 @@ def active_mode(cfg: dict) -> str:
     if animated_effect(cfg) != "off":
         return "effect"
     return "static"
+
+
+@dataclass(frozen=True)
+class MonitorContent:
+    """モニター 1 台に出す物。
+
+    look はエリアの見た目（"still" / "bubble" / "jelly"）で、None なら何も
+    描かない。background はエリアの後ろに敷く物（"wallpaper" = 利用者の
+    Windows の壁紙 / "image" / "video" / "photo"）、path はその画像か動画。
+    """
+
+    look: str | None
+    background: str = "wallpaper"
+    path: str | None = None
+
+
+def monitor_content(cfg: dict, monitor) -> MonitorContent:
+    """設定から、monitor（monitors.Monitor）に出す物を決める。
+
+    全体の設定に従うモニターでは active_mode の優先順位を守る。モニターに
+    background が無ければ利用者の壁紙を敷く。"video" で無いときだけは、
+    全体の設定の動画を使う。
+    """
+    monitors = monitors_config(cfg)
+    entry = monitors.get(monitor_key(monitors, monitor))
+    if entry is None or entry["mode"] == "inherit":
+        path = background(cfg)
+        mode = active_mode(cfg)
+        look = animated_effect(cfg) if mode == "effect" else "still"
+    else:
+        mode, path = entry["mode"], entry["background"]
+        if mode == "off":
+            return MonitorContent(None)
+        look = mode if mode in ANIMATED_EFFECTS else "still"
+        if mode == "video" and path is None:
+            path = background_video(cfg)
+    if mode == "photo":
+        return MonitorContent(look, "photo")
+    if path is None:
+        return MonitorContent(look)
+    kind = "video" if background_video({"background": path}) else "image"
+    return MonitorContent(look, kind, path)
 
 
 def widgets_config(cfg: dict) -> list:

@@ -1,18 +1,14 @@
 """Tests for areamarker.positions (位置ベースのエリア化)."""
 
-import contextlib
-import ctypes
 import os
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
-from areamarker import dpi, livewall
 from areamarker.areas import DEFAULT_AREAS
+from areamarker.monitors import Monitor
 from areamarker.positions import (
     PositionedItem,
     areas_from_positions,
-    read_desktop_geometry,
+    place_on_still,
     read_icon_positions,
 )
 from areamarker.render import render_wallpaper
@@ -53,33 +49,22 @@ class AreasFromPositionsTest(unittest.TestCase):
             app("a.lnk", 100, 100),
             app("b.lnk", 250, 100),
             app("c.lnk", 400, 100),
-        ], link_distance=180)
+        ])
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]["items"]), 3)
 
-    def test_link_distance_parameter(self):
-        items = [app("a.lnk", 100, 100), app("b.lnk", 500, 100)]
-        self.assertEqual(len(areas_from_positions(items)), 2)
-        self.assertEqual(
-            len(areas_from_positions(items, link_distance=500)), 1)
-
     def test_rect_has_padding_and_icon_size(self):
-        groups = areas_from_positions(
-            [app("a.lnk", 200, 200)], padding=24, icon_size=(76, 100))
+        groups = areas_from_positions([app("a.lnk", 200, 200)])
         self.assertEqual(groups[0]["rect"], (176, 176, 300, 324))
+        self.assertEqual(groups[0]["pad"], 24)
 
     def test_rect_covers_all_members(self):
         groups = areas_from_positions([
             app("a.lnk", 200, 200),
             app("b.lnk", 260, 320),
-        ], padding=10, icon_size=(50, 60))
-        x0, y0, x1, y1 = groups[0]["rect"]
-        self.assertEqual((x0, y0), (190, 190))
-        self.assertEqual((x1, y1), (260 + 50 + 10, 320 + 60 + 10))
-
-    def test_rect_clamped_to_zero(self):
-        groups = areas_from_positions([app("a.lnk", 5, 5)], padding=24)
-        self.assertEqual(groups[0]["rect"][:2], (0, 0))
+        ])
+        self.assertEqual(groups[0]["rect"],
+                         (176, 176, 260 + 76 + 24, 320 + 100 + 24))
 
     def test_name_by_majority_kind(self):
         groups = areas_from_positions([
@@ -137,42 +122,73 @@ class ReadIconPositionsTest(unittest.TestCase):
         self.assertIsNone(read_icon_positions())
 
 
-class ReadDesktopGeometryTest(unittest.TestCase):
-    """実画素の並びは、実画素で扱う間だけ読める値から取る。"""
+def icon(name, x, y, cell=(100, 110), size=(74, 90)):
+    """リストビューから読んだ形のアイコン。矩形は絵の左上より広い。"""
+    left, top = x - 14, y - 2
+    return {"name": name, "kind": "app", "x": x, "y": y, "cell": cell,
+            "rect": (left, top, left + size[0], top + size[1])}
 
-    def read(self, physical, apparent, supported=True):
-        aware = []
 
-        @contextlib.contextmanager
-        def physical_pixels():
-            aware.append(True)
-            yield
-            aware.pop()
+class RealRectTest(unittest.TestCase):
+    """読んだ矩形・並びの間隔・モニターに、エリアがぴったり合うこと。"""
 
-        user32 = SimpleNamespace(**(
-            {"SetThreadDpiAwarenessContext": None} if supported else {}))
-        with patch("sys.platform", "win32"), \
-             patch.object(ctypes, "WinDLL", return_value=user32, create=True), \
-             patch.object(dpi, "physical_pixels", physical_pixels), \
-             patch.object(livewall, "enumerate_monitors", lambda: [
-                 livewall.Monitor(*m) for m in (physical if aware else apparent)]):
-            return read_desktop_geometry()
+    MAIN = Monitor(0, 0, 1920, 1080, primary=True)
+    LEFT = Monitor(-2560, -200, 2560, 1440, scale=1.5)
 
-    def test_both_sizes_are_read(self):
-        geometry = self.read([(0, 0, 1920, 1080)], [(0, 0, 1280, 720)])
-        self.assertEqual(geometry.physical[0].width, 1920)
-        self.assertEqual(geometry.apparent[0].width, 1280)
+    def test_real_rects_are_enclosed(self):
+        icons = [icon("a", 121, 202), icon("b", 121, 312)]
+        group, = areas_from_positions(icons, [self.MAIN])
+        self.assertEqual(group["rect"], (107 - 24, 200 - 24,
+                                         181 + 24, 400 + 24))
 
-    def test_uncertain_geometry_is_none(self):
-        one, two = [(0, 0, 100, 100)], [(0, 0, 100, 100), (100, 0, 100, 100)]
-        self.assertIsNone(self.read([], []))
-        self.assertIsNone(self.read(two, one))
-        self.assertIsNone(self.read([(5, 5, 100, 100)], one))
-        self.assertIsNone(self.read(one, one, supported=False))
+    def test_label_of_a_selected_icon_does_not_stretch_the_area(self):
+        # 選んだアイコンの矩形は、長い名前の全部を含む。
+        usual, = areas_from_positions([icon("a", 121, 202, size=(74, 110))])
+        opened, = areas_from_positions([icon("a", 121, 202, size=(74, 300))])
+        self.assertLessEqual(opened["rect"][3] - usual["rect"][3], 2)
 
-    @unittest.skipIf(os.name == "nt", "Windows 以外でのみ検証")
-    def test_returns_none_off_windows(self):
-        self.assertIsNone(read_desktop_geometry())
+    def test_reach_follows_the_spacing_of_the_icons(self):
+        # 拡大率 200% では、隣どうしでも 200 画素離れる。
+        wide = [icon("a", 100, 100, (200, 220)), icon("b", 300, 100, (200, 220))]
+        self.assertEqual(len(areas_from_positions(wide)), 1)
+        usual = [icon("a", 100, 100, (76, 100)), icon("b", 300, 100, (76, 100))]
+        self.assertEqual(len(areas_from_positions(usual)), 2)
+
+    def test_icons_on_two_monitors_are_never_one_area(self):
+        icons = [icon("left", -90, 300), icon("main", 21, 300)]
+        groups = areas_from_positions(icons, [self.MAIN, self.LEFT])
+        self.assertEqual([g["items"] for g in groups], [["left"], ["main"]])
+        left, main = (g["rect"] for g in groups)
+        self.assertLessEqual(left[2], 0)
+        self.assertGreaterEqual(main[0], 0)
+
+    def test_negative_places_and_the_scale_of_the_monitor(self):
+        group, = areas_from_positions(
+            [icon("a", -2000, -150)], [self.MAIN, self.LEFT])
+        self.assertEqual(group["pad"], 36)
+        self.assertEqual(group["rect"],
+                         (-2014 - 36, -152 - 36, -1940 + 36, -62 + 36))
+        # 矩形を読めないときは、そのモニターの拡大率の升目とみなす。
+        group, = areas_from_positions(
+            [app("a", -2000, 0)], [self.MAIN, self.LEFT])
+        self.assertEqual(group["rect"], (-2036, -36, -2000 + 114 + 36, 186))
+
+    def test_area_stays_inside_its_monitor(self):
+        group, = areas_from_positions([icon("a", 15, 3)], [self.MAIN])
+        self.assertEqual(group["rect"][:2], (0, 0))
+
+    def test_icon_outside_every_monitor_is_left_out(self):
+        self.assertEqual(
+            areas_from_positions([icon("a", 5000, 100)], [self.MAIN]), [])
+
+    def test_file_holds_only_the_primary_monitor(self):
+        groups = areas_from_positions(
+            [icon("a", 121, 202), icon("b", -2000, 100)],
+            [self.MAIN, self.LEFT])
+        placed, = place_on_still(groups, [self.MAIN, self.LEFT], (960, 540))
+        self.assertEqual(placed["items"], ["a"])
+        # 1920×1080 の画面を、半分の大きさの画像に描く。
+        self.assertEqual(placed["rect"], (42, 88, 102, 157))
 
 
 class RenderRectTest(unittest.TestCase):

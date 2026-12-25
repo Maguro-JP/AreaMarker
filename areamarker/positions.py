@@ -1,73 +1,69 @@
 """実アイコン位置の読み取りと、位置ベースのエリア化。
 
-0.1.0 のエリア分けは種類（kind）ごとに固定だった。このモジュールは
-0.3.0 向けに、デスクトップ上の実際のアイコン配置からエリアを作る。
+デスクトップ上の実際のアイコンの配置からエリアを作る。
 
 * :func:`read_icon_positions` — Windows でデスクトップのリストビュー
-  （Progman / WorkerW 配下の SysListView32）から各アイコンの名前と
-  座標を読む。別プロセスのメモリを読む必要があるため、開けない・
-  読めない場合は例外にせず ``None`` を返す（呼び出し側は種類別の
-  固定エリアに落とす前提）。Windows 以外でも ``None`` を返す。
-* :func:`read_desktop_geometry` — モニターの並びを、実画素と、この
-  プロセスから見える大きさの両方で読む。
-* :func:`place_on_still` / :func:`place_on_video` — 読んだ座標を、
-  静止画の画像・動画の窓の座標に直す純粋関数。
-* :func:`areas_from_positions` — 座標を持つ物を近さでまとめて
-  エリア化する純粋関数。プラットフォームに依存しない。
+  （Progman / WorkerW 配下の SysListView32）から各アイコンの名前と、
+  絵と文字を合わせた矩形、並びの間隔を読む。別プロセスのメモリを読む
+  必要があるため、開けない・読めない場合は例外にせず ``None`` を返す
+  （呼び出し側は種類別の固定エリアに落とす前提）。Windows 以外でも
+  ``None`` を返す。
+* :func:`areas_from_positions` — アイコンを近さでまとめてエリア化する
+  純粋関数。プラットフォームに依存しない。
+* :func:`place_on_still` — 作ったエリアを、静止画のファイルの中の座標に
+  直す純粋関数。
 
-読んだ座標は実画素で、全モニターを囲む矩形（仮想画面）の左上から
-測った値である。一方このアプリは、表示の拡大率（DPI）への対応を
-宣言していないため、画像や動画の窓は拡大率で割った大きさになる。
-
-注意: ``read_icon_positions`` の Windows 実装は、この開発環境
-（Linux）では実行できない。実機の Windows での位置読み取りは
-未検証である。
+座標はどれも、主モニターの左上を (0, 0) とする実画素の画面の座標。
+左や上のモニターにある物は負になる。
 """
 
 from __future__ import annotations
 
-import math
 import logging
+import math
 import os
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from . import dpi as _dpi
 from .areas import DEFAULT_AREAS, area_for_kind
+from .monitors import home_of
 from .scan import KIND_OTHER
 
 __all__ = [
     "PositionedItem",
     "read_icon_positions",
     "areas_from_positions",
-    "DesktopGeometry",
-    "read_desktop_geometry",
     "place_on_still",
-    "place_on_video",
 ]
 
-#: アイコン同士を「近い」とみなす既定の距離（ピクセル、中心ではなく
-#: リストビューが返す左上座標同士のユークリッド距離）。
+#: 標準の間隔（DEFAULT_ICON_SIZE）で並ぶアイコン同士を「近い」とみなす、
+#: 左上から左上までの距離（ピクセル）。実際の間隔に比例して伸び縮みする。
 DEFAULT_LINK_DISTANCE = 180
 
-#: エリア矩形に付ける既定の余白（ピクセル）。
+#: エリア矩形に付ける既定の余白（ピクセル、拡大率 100% のとき）。
 DEFAULT_PADDING = 24
 
-#: アイコン 1 個が占める既定の大きさ (幅, 高さ)。リストビューの座標は
-#: アイコンの左上なので、矩形の右下はこの分だけ広げる。ラベル込みの
-#: 標準的なセル寸法。
+#: 矩形を読めないアイコン 1 個が占める大きさ (幅, 高さ)。文字を含む、
+#: 標準的な升目の寸法（拡大率 100% のとき）。
 DEFAULT_ICON_SIZE = (76, 100)
 
 
 @dataclass(frozen=True)
 class PositionedItem:
-    """座標を持つ物 1 件。"""
+    """座標を持つ物 1 件。
+
+    rect は絵と文字を合わせた (左, 上, 右, 下)、cell は並びの間隔
+    (横, 縦)。どちらも読めていなければ None で、標準の大きさとみなす。
+    """
 
     name: str
     kind: str
     x: int
     y: int
     path: str = ""
+    rect: tuple | None = None
+    cell: tuple | None = None
 
 
 def _coerce_positioned(entry) -> PositionedItem:
@@ -89,6 +85,8 @@ def _coerce_positioned(entry) -> PositionedItem:
             x=int(entry["x"]),
             y=int(entry["y"]),
             path=str(entry.get("path", "")),
+            rect=entry.get("rect"),
+            cell=entry.get("cell"),
         )
     if isinstance(entry, (tuple, list)):
         if len(entry) == 3:
@@ -128,29 +126,52 @@ def _majority_kind(members, areas):
     return max(counts, key=lambda k: (counts[k], -order.get(k, len(order))))
 
 
-def areas_from_positions(items_with_xy, link_distance=DEFAULT_LINK_DISTANCE,
-                         padding=DEFAULT_PADDING,
-                         icon_size=DEFAULT_ICON_SIZE,
-                         areas=DEFAULT_AREAS):
-    """座標を持つ物を近さでまとめ、矩形つきのエリア一覧を返す。
+def _box_of(member, cell) -> tuple:
+    """アイコンの絵と文字を囲む矩形。
+
+    選んだアイコンは長い名前を全部出すので、下は次の行までとする。
+    選ぶたびにエリアの大きさが変わらないようにするため。
+    """
+    if member.rect is None:
+        return (member.x, member.y, member.x + cell[0], member.y + cell[1])
+    left, top, right, bottom = member.rect
+    return left, top, right, min(bottom, max(top, member.y) + cell[1])
+
+
+def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
+    """アイコンを近さでまとめ、矩形つきのエリア一覧を返す。
 
     :param items_with_xy: 座標を持つ物の集まり（:func:`_coerce_positioned`
         が受け付ける形）。
-    :param link_distance: この距離以内にある物同士を同じエリアに
-        つなげる（ピクセル）。
-    :param padding: エリア矩形に付ける余白（ピクセル）。
-    :param icon_size: アイコン 1 個の大きさ ``(幅, 高さ)``。矩形の
-        右下を決めるのに使う。
+    :param monitors: モニターの一覧（monitors.Monitor）。渡すとモニター
+        ごとにまとめ、矩形もそのモニターの中に収める。どのモニターにも
+        載っていないアイコンは見えていないので除く。
     :param areas: エリア定義（名前と色の決定に使う）。
-    :returns: ``{"name", "color", "kind", "items", "rect"}`` の
+    :returns: ``{"name", "color", "kind", "items", "rect", "pad"}`` の
         マッピングのリスト。``items`` は物の名前のリスト、``rect`` は
-        ``(x0, y0, x1, y1)``。並びは矩形の上端・左端の順（読み順）。
+        ``(x0, y0, x1, y1)``、``pad`` はアイコンの上に空けた余白。
+        並びは矩形の上端・左端の順（読み順）。
     """
-    members = [_coerce_positioned(entry) for entry in (items_with_xy or ())]
-    if not members:
-        return []
+    members, boxes, homes, cells = [], [], [], []
+    for entry in items_with_xy or ():
+        member = _coerce_positioned(entry)
+        scale = 1.0
+        if member.cell is None and monitors:
+            home = home_of((member.x, member.y, member.x + 1, member.y + 1),
+                           monitors)
+            scale = monitors[home or 0].scale
+        cell = member.cell or tuple(
+            round(edge * scale) for edge in DEFAULT_ICON_SIZE)
+        box = _box_of(member, cell)
+        home = home_of(box, monitors) if monitors else 0
+        if home is None:
+            continue
+        members.append(member)
+        boxes.append(box)
+        homes.append(home)
+        cells.append(cell)
 
-    # 近い物同士をつなげる（union-find）。
+    # 同じモニターの、近い物同士をつなげる（union-find）。
     parent = list(range(len(members)))
 
     def find(i):
@@ -159,158 +180,65 @@ def areas_from_positions(items_with_xy, link_distance=DEFAULT_LINK_DISTANCE,
             i = parent[i]
         return i
 
-    def union(i, j):
-        ri, rj = find(i), find(j)
-        if ri != rj:
-            parent[rj] = ri
-
-    for i in range(len(members)):
+    usual = math.sqrt(DEFAULT_ICON_SIZE[0] * DEFAULT_ICON_SIZE[1])
+    for i, (one, box) in enumerate(zip(members, boxes)):
+        reach = DEFAULT_LINK_DISTANCE * math.sqrt(
+            cells[i][0] * cells[i][1]) / usual
         for j in range(i + 1, len(members)):
-            dx = members[i].x - members[j].x
-            dy = members[i].y - members[j].y
-            if math.hypot(dx, dy) <= link_distance:
-                union(i, j)
+            other = members[j]
+            if homes[i] == homes[j] and math.hypot(
+                    one.x - other.x, one.y - other.y) <= reach:
+                parent[find(j)] = find(i)
 
-    clusters: dict[int, list[PositionedItem]] = {}
-    for i, member in enumerate(members):
-        clusters.setdefault(find(i), []).append(member)
+    clusters: dict[int, list[int]] = {}
+    for i in range(len(members)):
+        clusters.setdefault(find(i), []).append(i)
 
-    icon_w, icon_h = int(icon_size[0]), int(icon_size[1])
-    pad = int(padding)
     groups = []
-    for cluster in clusters.values():
+    for indexes in clusters.values():
+        cluster = [members[i] for i in indexes]
         kind = _majority_kind(cluster, areas)
         area = area_for_kind(kind, areas)
-        x0 = max(0, min(m.x for m in cluster) - pad)
-        y0 = max(0, min(m.y for m in cluster) - pad)
-        x1 = max(m.x for m in cluster) + icon_w + pad
-        y1 = max(m.y for m in cluster) + icon_h + pad
+        x0, y0 = (min(boxes[i][edge] for i in indexes) for edge in (0, 1))
+        x1, y1 = (max(boxes[i][edge] for i in indexes) for edge in (2, 3))
+        pad = DEFAULT_PADDING
+        rect = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+        if monitors:
+            screen = monitors[homes[indexes[0]]]
+            pad = round(DEFAULT_PADDING * screen.scale)
+            rect = (max(screen.x, x0 - pad), max(screen.y, y0 - pad),
+                    min(screen.right, x1 + pad), min(screen.bottom, y1 + pad))
         groups.append({
             "name": area.name,
             "color": area.color,
             "kind": kind,
-            "items": [m.name for m in cluster],
-            "rect": (x0, y0, x1, y1),
+            "items": [member.name for member in cluster],
+            "rect": rect,
+            "pad": pad,
         })
     groups.sort(key=lambda g: (g["rect"][1], g["rect"][0]))
     return groups
 
 
-# ---------------------------------------------------------------------------
-# 読んだ座標を、描く先の座標に直す
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class DesktopGeometry:
-    """モニターの並び。2 つの一覧の同じ番号は同じモニターを指す。
-
-    physical は実画素、apparent はこのプロセスから見える大きさ。
-    要素は livewall.Monitor で、座標は主モニターの左上が (0, 0)。
-    """
-
-    physical: tuple
-    apparent: tuple
-
-
-def read_desktop_geometry():
-    """モニターの並びを読む。確かな値が得られなければ None。"""
-    if not sys.platform.startswith("win"):
-        return None
-    try:
-        import ctypes
-
-        from .dpi import physical_pixels
-        from .livewall import enumerate_monitors
-
-        if not hasattr(ctypes.WinDLL("user32"), "SetThreadDpiAwarenessContext"):
-            # 実画素の大きさを聞く手段が無く、拡大率で割った値と区別できない。
-            return None
-        apparent = tuple(enumerate_monitors())
-        with physical_pixels():
-            physical = tuple(enumerate_monitors())
-    except Exception as exc:
-        _log.warning("モニターの並びを読めませんでした: %s", exc)
-        return None
-    if len(physical) != len(apparent) or _primary_index(physical) is None:
-        return None
-    return DesktopGeometry(physical, apparent)
-
-
-def _primary_index(monitors):
-    """主モニターの番号。Windows の決まりで、左上が (0, 0) にある物。"""
-    for index, monitor in enumerate(monitors):
-        if (monitor.x, monitor.y) == (0, 0):
-            return index
-    return None
-
-
-def _on_monitors(entries, monitors, icon_size):
-    """(名前, 種類, x, y) を、載っているモニターの番号とその中の座標に直す。
-
-    モニターの境目にあるアイコンは、重なりが一番広いモニターの物とする。
-    どのモニターにも重ならないアイコンは見えていないので除く。
-    """
-    left = min(m.x for m in monitors)
-    top = min(m.y for m in monitors)
-    width, height = icon_size
-    for name, kind, x, y in entries:
-        x, y = x + left, y + top
-
-        def overlap(index):
-            m = monitors[index]
-            return (max(0, min(x + width, m.right) - max(x, m.x))
-                    * max(0, min(y + height, m.bottom) - max(y, m.y)))
-
-        home = max(range(len(monitors)), key=overlap)
-        if overlap(home) > 0:
-            yield name, kind, home, x - monitors[home].x, y - monitors[home].y
-
-
-def place_on_still(entries, geometry, image_size, icon_size):
-    """アイコンの座標を、静止画の壁紙の画像の中の座標に直す。
+def place_on_still(groups, monitors, image_size) -> list:
+    """エリアの矩形を、壁紙のファイルにする画像の中の座標に直す。
 
     Windows は 1 枚の画像を各モニターに 1 回ずつ映すので、画像全体が
-    主モニターに当たる。ほかのモニターのアイコンは、描くと主モニターの
+    主モニターに当たる。ほかのモニターのエリアは、描くと主モニターの
     無関係な場所にも映ってしまうため除く。
-
-    :param entries: ``(名前, 種類, x, y)`` の並び（実画素）。
-    :param image_size: 作る画像の ``(幅, 高さ)``。
-    :param icon_size: アイコン 1 個の大きさ（実画素）。
-    :returns: ``(直した entries, (横, 縦) の縮尺)``。
     """
-    primary = _primary_index(geometry.physical)
-    screen = geometry.physical[primary]
-    ratio = (image_size[0] / screen.width, image_size[1] / screen.height)
-    placed = [
-        (name, kind, round(x * ratio[0]), round(y * ratio[1]))
-        for name, kind, home, x, y in _on_monitors(
-            entries, geometry.physical, icon_size)
-        if home == primary
-    ]
-    return placed, ratio
-
-
-def place_on_video(entries, geometry, icon_size):
-    """アイコンの座標を、動画の壁紙の窓の中の座標に直す。
-
-    動画の窓は全モニターを覆い、その左上が仮想画面の左上に当たる。
-    全モニターのアイコンを、このプロセスから見える大きさに縮めて置く。
-    モニターごとに拡大率が違ってもよいよう、モニターの中の位置で直す。
-
-    引数と返り値は :func:`place_on_still` と同じ。縮尺は主モニターの値。
-    """
-    ratios = [(a.width / p.width, a.height / p.height)
-              for p, a in zip(geometry.physical, geometry.apparent)]
-    left = min(m.x for m in geometry.apparent)
-    top = min(m.y for m in geometry.apparent)
-    placed = [
-        (name, kind,
-         round(x * ratios[home][0]) + geometry.apparent[home].x - left,
-         round(y * ratios[home][1]) + geometry.apparent[home].y - top)
-        for name, kind, home, x, y in _on_monitors(
-            entries, geometry.physical, icon_size)
-    ]
-    return placed, ratios[_primary_index(geometry.physical)]
+    screen = next(monitor for monitor in monitors if monitor.primary)
+    across = image_size[0] / screen.width
+    down = image_size[1] / screen.height
+    placed = []
+    for group in groups:
+        x0, y0, x1, y1 = group["rect"]
+        if home_of(group["rect"], [screen]) is not None:
+            placed.append({**group, "rect": (
+                round((x0 - screen.x) * across), round((y0 - screen.y) * down),
+                round((x1 - screen.x) * across), round((y1 - screen.y) * down),
+            )})
+    return placed
 
 
 # ---------------------------------------------------------------------------
@@ -319,9 +247,12 @@ def place_on_video(entries, geometry, icon_size):
 
 _LVM_FIRST = 0x1000
 _LVM_GETITEMCOUNT = _LVM_FIRST + 4
+_LVM_GETITEMRECT = _LVM_FIRST + 14
 _LVM_GETITEMPOSITION = _LVM_FIRST + 16
+_LVM_GETITEMSPACING = _LVM_FIRST + 51
 _LVM_GETITEMTEXTW = _LVM_FIRST + 115
 _LVIF_TEXT = 0x0001
+_LVIR_BOUNDS = 0          # 絵と文字の全体
 
 _log = logging.getLogger(__name__)
 
@@ -340,7 +271,9 @@ _MAX_TEXT_CHARS = 260
 def read_icon_positions():
     """デスクトップのアイコンの名前と座標を読む。
 
-    :returns: ``{"name": str, "x": int, "y": int}`` のリスト。
+    :returns: ``{"name", "x", "y", "rect", "cell"}`` のリスト。``x`` と
+        ``y`` は絵の左上、``rect`` と ``cell`` は :class:`PositionedItem`
+        と同じ。座標は実画素の画面の座標。
         読めない場合（Windows 以外、リストビューが見つからない、
         プロセスを開けない等）は例外にせず ``None`` を返す。
         アイコンが 1 つも無い場合は空リストを返す。
@@ -348,7 +281,9 @@ def read_icon_positions():
     if os.name != "nt":
         return None
     try:
-        return _read_icon_positions_windows()
+        # 画面の座標への変換が、表示の拡大率に左右されないようにする。
+        with _dpi.physical_pixels():
+            return _read_icon_positions_windows()
     except Exception as exc:
         # 種類別の並びで続けられるが、理由が残らないと原因を追えない。
         _log.warning("アイコンの位置を読めませんでした: %s", exc)
@@ -405,6 +340,8 @@ def _declare_functions(user32, kernel32):
          [window, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
         (user32.FindWindowW, window, [text, text]),
         (user32.FindWindowExW, window, [window, window, text, text]),
+        (user32.ClientToScreen, wintypes.BOOL,
+         [window, ctypes.POINTER(wintypes.POINT)]),
         (user32.GetWindowThreadProcessId, wintypes.DWORD,
          [window, ctypes.POINTER(wintypes.DWORD)]),
         (kernel32.OpenProcess, handle,
@@ -451,8 +388,16 @@ def _read_icon_positions_windows():
     if not process:
         return None
 
-    class POINT(ctypes.Structure):
-        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+    # リストビューが返すのは自分の左上からの位置。左上は、仮想画面の左上に
+    # あることが多いが、決まりではないので毎回読む。
+    origin = wintypes.POINT()
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        kernel32.CloseHandle(process)
+        return None
+    spacing = user32.SendMessageW(hwnd, _LVM_GETITEMSPACING, 0, 0)
+    cell = (spacing & 0xFFFF, spacing >> 16 & 0xFFFF)
+    if not all(cell):
+        cell = None
 
     class LVITEMW(ctypes.Structure):
         _fields_ = [
@@ -475,8 +420,8 @@ def _read_icon_positions_windows():
 
     text_bytes = _MAX_TEXT_CHARS * ctypes.sizeof(wintypes.WCHAR)
     item_size = ctypes.sizeof(LVITEMW)
-    point_offset = item_size + text_bytes
-    total = point_offset + ctypes.sizeof(POINT)
+    place_offset = item_size + text_bytes
+    total = place_offset + ctypes.sizeof(wintypes.RECT)
     remote = kernel32.VirtualAllocEx(process, None, total,
                                      _MEM_COMMIT | _MEM_RESERVE,
                                      _PAGE_READWRITE)
@@ -517,11 +462,22 @@ def _read_icon_positions_windows():
             name = raw.decode("utf-16-le", errors="replace")
             name = name.split("\x00", 1)[0]
             user32.SendMessageW(hwnd, _LVM_GETITEMPOSITION, index,
-                                remote + point_offset)
-            point = POINT.from_buffer_copy(
-                read_remote(point_offset, ctypes.sizeof(POINT)))
-            results.append({"name": name, "x": int(point.x),
-                            "y": int(point.y)})
+                                remote + place_offset)
+            point = wintypes.POINT.from_buffer_copy(
+                read_remote(place_offset, ctypes.sizeof(wintypes.POINT)))
+            # 欲しい範囲の種類を左の欄に入れて渡すと、矩形に置き換わる。
+            wanted = bytes(wintypes.RECT(_LVIR_BOUNDS, 0, 0, 0))
+            rect = None
+            if write_remote(place_offset, wanted) and user32.SendMessageW(
+                    hwnd, _LVM_GETITEMRECT, index, remote + place_offset):
+                box = wintypes.RECT.from_buffer_copy(
+                    read_remote(place_offset, len(wanted)))
+                if box.right > box.left and box.bottom > box.top:
+                    rect = (box.left + origin.x, box.top + origin.y,
+                            box.right + origin.x, box.bottom + origin.y)
+            results.append({"name": name, "x": point.x + origin.x,
+                            "y": point.y + origin.y, "rect": rect,
+                            "cell": cell})
         return results
     finally:
         kernel32.VirtualFreeEx(process, remote, 0, _MEM_RELEASE)

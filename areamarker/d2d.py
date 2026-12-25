@@ -12,6 +12,7 @@ Direct2D は Windows に最初から入っている描画の部品で、GPU が�
 from __future__ import annotations
 
 import ctypes
+import uuid
 from array import array
 from ctypes import POINTER, Structure, byref, c_float, c_uint32, c_void_p
 
@@ -28,6 +29,7 @@ _TARGET_DEFAULT = 0               # GPU（無ければ自動で CPU）
 _TARGET_SOFTWARE = 1
 _PRESENT_IMMEDIATELY = 2          # 待たずに渡す。間隔は呼ぶ側が決める
 _NEAREST = 0
+_LINEAR = 1
 _ALIASED = 1                      # 切り抜きの縁をぼかさない
 
 
@@ -35,11 +37,13 @@ class GUID(Structure):
     _fields_ = [("data1", c_uint32), ("data2", ctypes.c_uint16),
                 ("data3", ctypes.c_uint16), ("data4", ctypes.c_uint8 * 8)]
 
+    @classmethod
+    def parse(cls, text) -> "GUID":
+        """「06152247-6F50-…」の形の文字列から作る。"""
+        return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
 
-IID_ID2D1Factory = GUID(
-    0x06152247, 0x6F50, 0x465A,
-    (ctypes.c_uint8 * 8)(0x92, 0x45, 0x11, 0x8B, 0xFD, 0x3B, 0x60, 0x07),
-)
+
+IID_ID2D1Factory = GUID.parse("06152247-6F50-465A-9245-118BFD3B6007")
 
 
 class PixelFormat(Structure):
@@ -83,6 +87,10 @@ class Ellipse(Structure):
     _fields_ = [("center", Point), ("radius_x", c_float), ("radius_y", c_float)]
 
 
+class RoundedRect(Structure):
+    _fields_ = [("rect", Rect), ("radius_x", c_float), ("radius_y", c_float)]
+
+
 class GradientStop(Structure):
     _fields_ = [("position", c_float), ("color", Color)]
 
@@ -110,7 +118,9 @@ class Bezier(Structure):
 _RELEASE = 2
 _FACTORY_CREATE_PATH = 10
 _FACTORY_CREATE_HWND_TARGET = 14
+_BRUSH_SET_OPACITY = 4
 _BRUSH_SET_TRANSFORM = 5
+_BITMAP_COPY_FROM_MEMORY = 10
 _PATH_OPEN = 17
 _SINK_BEGIN_FIGURE = 5
 _SINK_ADD_BEZIERS = 7
@@ -121,6 +131,8 @@ _RT_CREATE_SOLID_BRUSH = 8
 _RT_CREATE_STOPS = 9
 _RT_CREATE_LINEAR_BRUSH = 10
 _RT_CREATE_RADIAL_BRUSH = 11
+_RT_DRAW_ROUNDED_RECT = 18
+_RT_FILL_ROUNDED_RECT = 19
 _RT_FILL_ELLIPSE = 21
 _RT_DRAW_GEOMETRY = 22
 _RT_FILL_GEOMETRY = 23
@@ -156,6 +168,13 @@ def _method(pointer, index, restype, *argtypes):
     function = _PROTOTYPE(restype, c_void_p, *argtypes)(table[index])
     this = pointer.value
     return lambda *args: function(this, *args)
+
+
+def _pixels(data):
+    """画素の並びを、写しを作らずに渡せる形にする。"""
+    if isinstance(data, bytes):
+        return data
+    return (ctypes.c_char * len(data)).from_buffer(data)
 
 
 def _release(pointer) -> None:
@@ -221,13 +240,18 @@ class Surface:
         self._set_transform = _method(target, _RT_SET_TRANSFORM, None, POINTER(Matrix))
         self._fill_ellipse = _method(
             target, _RT_FILL_ELLIPSE, None, POINTER(Ellipse), c_void_p)
+        self._draw_rounded = _method(
+            target, _RT_DRAW_ROUNDED_RECT, None, POINTER(RoundedRect),
+            c_void_p, c_float, c_void_p)
+        self._fill_rounded = _method(
+            target, _RT_FILL_ROUNDED_RECT, None, POINTER(RoundedRect), c_void_p)
         self._fill_geometry = _method(
             target, _RT_FILL_GEOMETRY, None, c_void_p, c_void_p, c_void_p)
         self._draw_geometry = _method(
             target, _RT_DRAW_GEOMETRY, None, c_void_p, c_void_p, c_float, c_void_p)
         self._draw_bitmap = _method(
             target, _RT_DRAW_BITMAP, None, c_void_p, POINTER(Rect), c_float,
-            c_uint32, c_void_p)
+            c_uint32, POINTER(Rect))
 
     def _drop_target(self) -> None:
         for pointer in reversed(self._owned):
@@ -312,6 +336,11 @@ class Surface:
         """筆の座標から面の座標への変換を決める。次に変えるまで効く。"""
         _method(brush, _BRUSH_SET_TRANSFORM, None, POINTER(Matrix))(byref(matrix))
 
+    @staticmethod
+    def fade_brush(brush, opacity) -> None:
+        """筆の色に掛ける不透明度（0〜1）を決める。次に変えるまで効く。"""
+        _method(brush, _BRUSH_SET_OPACITY, None, c_float)(opacity)
+
     def bitmap(self, data, width, height, opaque=False):
         """BGRA（アルファを乗算済み）のバイト列から、描ける画像を作る。"""
         if len(data) != width * height * 4:
@@ -322,9 +351,16 @@ class Surface:
                          POINTER(c_void_p))
         alpha = _ALPHA_IGNORE if opaque else _ALPHA_PREMULTIPLIED
         properties = BitmapProperties(PixelFormat(_FORMAT_BGRA, alpha), 96, 96)
-        _check(create(SizeU(width, height), data, width * 4, byref(properties),
+        _check(create(SizeU(width, height), _pixels(data), width * 4, byref(properties),
                       byref(image)), "画像を描画の面へ渡せません")
         return self._keep(image)
+
+    @staticmethod
+    def update_bitmap(image, data, width) -> None:
+        """bitmap() で作った画像の中身を、同じ大きさの別の絵に替える。"""
+        copy = _method(image, _BITMAP_COPY_FROM_MEMORY, _HRESULT,
+                       c_void_p, c_void_p, c_uint32)
+        _check(copy(None, _pixels(data), width * 4), "画像を描画の面へ渡せません")
 
     def discard(self, pointer) -> None:
         """もう描かない筆や画像を、面より先に手放す。"""
@@ -403,10 +439,31 @@ class Surface:
     def draw_shape(self, path, brush, width) -> None:
         self._draw_geometry(path, brush, width, None)
 
-    def draw_bitmap(self, bitmap, left, top, width, height) -> None:
+    def rounded_rect(self, rect, radius, brush, width=None) -> None:
+        """角の丸い矩形（左, 上, 右, 下）を塗る。width を渡すと線で描く。"""
+        shape = RoundedRect(Rect(*rect), radius, radius)
+        if width is None:
+            self._fill_rounded(byref(shape), brush)
+        else:
+            self._draw_rounded(byref(shape), brush, width, None)
+
+    def draw_bitmap(self, bitmap, left, top, width, height,
+                    opacity=1.0) -> None:
         """画像を、拡大も縮小もせずに (left, top) へ描く。"""
         area = Rect(left, top, left + width, top + height)
-        self._draw_bitmap(bitmap, byref(area), 1.0, _NEAREST, None)
+        self._draw_bitmap(bitmap, byref(area), opacity, _NEAREST, None)
+
+    def draw_cover(self, bitmap, size, left, top, width, height) -> None:
+        """大きさ size の画像を、縦横比を保って矩形いっぱいに描く。
+
+        はみ出す分は、両端から同じだけ切り落とす。
+        """
+        scale = max(width / size[0], height / size[1])
+        x = (size[0] - width / scale) / 2
+        y = (size[1] - height / scale) / 2
+        self._draw_bitmap(
+            bitmap, byref(Rect(left, top, left + width, top + height)), 1.0,
+            _LINEAR, byref(Rect(x, y, size[0] - x, size[1] - y)))
 
 
 def smooth_segments(points):

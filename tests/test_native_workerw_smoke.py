@@ -1,13 +1,18 @@
 """tools.native_workerw_smoke の、絵の判定と実行の守りの試験。"""
 
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from PIL import Image, ImageDraw
 
+from areamarker.config import monitor_content, text_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
+from areamarker.monitors import Monitor
+from areamarker.render import render_wallpaper
 from tools import native_workerw_smoke as smoke
 
 SIZE = (640, 400)
@@ -160,7 +165,7 @@ class SessionTests(unittest.TestCase):
         threads = []
 
         class Fake:
-            def __init__(self, video, groups, config, stop_event):
+            def __init__(self, groups, config, stop_event):
                 self.stop_event = stop_event
                 threads.append(smoke.threading.get_ident())
 
@@ -224,9 +229,86 @@ class IconLayersTest(unittest.TestCase):
         before = self._desktop((150, 90, 20))
         self.assertIsNone(smoke.icon_layers(before, before, self.RECT))
 
-    def test_icon_rect_wraps_the_icons_inside_the_monitor(self):
-        rect = smoke.icon_rect([(21, 2), (21, 302)], (0, 0, 1024, 768))
-        self.assertEqual(rect, (0, 0, 121, 412))
+
+class IconPlaceTest(unittest.TestCase):
+    """エリアがアイコンを包んでいるかを、写っている絵で判定すること。"""
+
+    ICON = (40, 40, 100, 120)
+
+    def problems(self, drawn, area, icon=ICON):
+        image = _plain((150, 90, 20))
+        image.paste((255, 255, 255), drawn)
+        return smoke.icon_problems(image, [icon], [area])
+
+    def test_enclosed(self):
+        self.assertEqual(self.problems((50, 45, 90, 110), (16, 16, 124, 144)), [])
+
+    def test_misread_place_is_noticed_even_if_the_numbers_agree(self):
+        # 読んだ矩形とエリアは合っているのに、絵は別の所にある。
+        problems = self.problems((300, 45, 340, 110), (16, 16, 124, 144))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("写っていません", problems[0])
+
+    def test_icon_sticking_out_of_the_area(self):
+        problems = self.problems((50, 45, 90, 150), (16, 16, 124, 144))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("はみ出しています", problems[0])
+        problems = self.problems((50, 45, 90, 110), (60, 16, 124, 144))
+        self.assertEqual(len(problems), 2)
+
+
+class StillAreaTest(unittest.TestCase):
+    RECT = (100, 60, 400, 260)
+
+    def image(self, text):
+        return render_wallpaper(
+            [{**smoke.area_group(self.RECT)[0], "pad": 24}], *SIZE,
+            {"border_color": smoke.BORDER_COLOR, "text_enabled": text,
+             "border_width": smoke.BORDER_WIDTH})
+
+    def test_text_is_told_from_an_empty_area(self):
+        self.assertTrue(smoke.has_text(self.image(True), self.RECT))
+        self.assertFalse(smoke.has_text(self.image(False), self.RECT))
+
+    def test_surroundings_leave_out_the_area(self):
+        rest = smoke.outside(_everywhere(), [self.RECT], 4)
+        self.assertEqual(rest.getpixel((97, 100)), 0)
+        self.assertEqual(rest.getpixel((95, 100)), 255)
+        self.assertEqual(rest.getpixel((404, 263)), 255)
+
+
+class ScenarioTest(unittest.TestCase):
+    """実機の確認で使う設定が、名前の通りの表示になること。"""
+
+    def test_config_of_every_scenario(self):
+        monitor = Monitor(0, 0, *SIZE, primary=True)
+        with tempfile.TemporaryDirectory() as folder:
+            for mode, look, background, text in (
+                    ("areas", "still", "image", True),
+                    ("no-text", "still", "image", False),
+                    ("own-wallpaper", "still", "wallpaper", True),
+                    ("bubble", "bubble", "image", True),
+                    ("jelly", "jelly", "image", True),
+                    ("video", "still", "video", True)):
+                with self.subTest(mode=mode):
+                    config, _observe = smoke.scenario(
+                        mode, _plain((0, 0, 80)), Path(folder), "sample.mp4")
+                    content = monitor_content(config, monitor)
+                    self.assertEqual((content.look, content.background),
+                                     (look, background))
+                    self.assertEqual(text_enabled(config), text)
+
+    def test_changed_setting_is_reported(self):
+        original = ("a.jpg", {"WallpaperStyle": "10"})
+        with mock.patch.object(smoke, "wallpaper_setting",
+                               side_effect=[original, ("b.png", {})]):
+            self.assertEqual(smoke.setting_problems(original, "あと"), [])
+            self.assertIn("変わっています",
+                          smoke.setting_problems(original, "あと")[0])
+
+    def test_no_video_without_ffmpeg(self):
+        with mock.patch.object(smoke.shutil, "which", return_value=None):
+            self.assertIsNone(smoke.make_video(_plain((0, 0, 80)), Path("x")))
 
 
 if __name__ == "__main__":

@@ -59,36 +59,26 @@ class ResolveTest(unittest.TestCase):
             transition_map.resolve_render_name("spin")
 
 
-class FramesForTest(unittest.TestCase):
+class TransitionForTest(unittest.TestCase):
     def setUp(self):
         self.old = Image.new("RGB", (64, 48), (200, 30, 30))
         self.new = Image.new("RGB", (64, 48), (30, 30, 200))
 
-    def test_cut_makes_no_frames(self):
-        self.assertEqual(
-            transition_map.transition_frames_for(
-                self.old, self.new, "cut", seconds=1.0
-            ),
-            [],
-        )
+    def test_cut_has_nothing_in_between(self):
+        self.assertIsNone(
+            transition_map.transition_for(self.old, self.new, "cut"))
 
-    def test_every_core_name_makes_frames(self):
+    def test_every_core_name_can_be_drawn(self):
         for name in photoframe.TRANSITION_NAMES:
             if name == "cut":
                 continue
             with self.subTest(name=name):
-                frames = transition_map.transition_frames_for(
-                    self.old, self.new, name, seconds=0.2, seed=1
-                )
-                self.assertGreaterEqual(len(frames), 2)
-                self.assertEqual(frames[0].size, self.new.size)
-                # 端のフレームは入力と一致する（transitions の保証）
-                self.assertEqual(
-                    list(frames[0].getdata()), list(self.old.getdata())
-                )
-                self.assertEqual(
-                    list(frames[-1].getdata()), list(self.new.getdata())
-                )
+                paint = transition_map.transition_for(
+                    self.old, self.new, name, seed=1)
+                # 両端は入力と一致する（transitions の保証）
+                self.assertEqual(paint(0).tobytes(), self.old.tobytes())
+                self.assertEqual(paint(1).tobytes(), self.new.tobytes())
+                self.assertEqual(paint(0.5).size, self.new.size)
 
 
 if __name__ == "__main__":

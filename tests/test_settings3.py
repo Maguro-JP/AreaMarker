@@ -400,22 +400,13 @@ class PhotoframeFormTest(unittest.TestCase):
         unchanged = settings_mod.clear_image_override(pf, "pics/zzz.jpg")
         self.assertEqual(unchanged["per_image"], pf["per_image"])
 
-    def test_apply_form_passes_photoframe_to_rebuild(self):
-        captured = {}
-
-        def fake_rebuild(cfg):
-            captured.update(cfg)
-            return Path("wall.png")
-
+    def test_save_form_returns_the_photoframe(self):
         values = settings_mod.form_values(settings_mod.default_settings())
         values["photoframe"]["enabled"] = True
         values["photoframe"]["images"] = ["pics/a.jpg"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / config_mod.CONFIG_FILENAME
-            out = settings_mod.apply_form(
-                values, path, rebuild=fake_rebuild
-            )
-        self.assertEqual(out, Path("wall.png"))
+            captured = settings_mod.save_form(values, path)
         self.assertTrue(captured["photoframe"]["enabled"])
         self.assertEqual(
             captured["photoframe"]["images"], ["pics/a.jpg"]

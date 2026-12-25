@@ -1,65 +1,57 @@
-"""動画の背景壁紙。
+"""動画の背景。ffmpeg で少しずつ取り出しながら、終わらずに流す。
 
-割り切り: デスクトップの壁紙は静止画しか設定できないため、本物の
-動画壁紙にはしない。方式は次の通り。
+取り出したコマはファイルに書かず、パイプで受け取ってすぐ描く。先に
+用意しておくのは QUEUED コマまでで、描く側が休むと ffmpeg も待つので、
+長い動画でもメモリーは増えない。1 つの動画は 1 つの VideoStream で
+取り出し、いくつのモニターに描いてもよい。
 
-1. 背景に指定された動画から、ffmpeg でフレーム画像列を取り出す
-   （extract_frames）。
-2. 各フレームの上にエリア分けの描画を重ねる（composite_frames）。
-3. 重ねたフレーム列を、常駐側（watch など）が切り替え間隔
-   （plan_frames が決める interval）で順に壁紙へ設定し続けることで、
-   動画らしく見せる。設定を止めれば、その時点のフレームが通常の
-   静止画の壁紙として残る。
-
-ffmpeg が無い環境では probe() が理由を返し、フレームの取り出しは
-VideoError で失敗する（黙って静止画に化けたりはしない）。
-
-エリアの重ね描きについて: render 側に「背景画像の上にエリアを描く」
-入口が用意されればそれを使う想定だが、現時点では無いため、エリア
-だけを透明な画像に描く render_overlay() をここで持ち、フレームへ
-alpha 合成する。描画のレイアウト・フォント・文字の切り詰めは
-render の内部関数を再利用し、静止画の壁紙と見た目を揃える。
+ffmpeg が無い環境では probe() が理由を返す。
 """
 
 from __future__ import annotations
 
-import math
+import os
+import queue
+import re
 import shutil
+import struct
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
-from . import render as _render
-
 __all__ = [
-    "DEFAULT_VIDEO_FPS",
-    "VIDEO_EXTENSIONS",
     "VideoError",
     "ProbeResult",
-    "FramePlan",
+    "VideoFrame",
+    "VideoStream",
     "probe",
-    "is_video_file",
-    "extract_frames",
-    "plan_frames",
-    "render_overlay",
-    "composite_frames",
-    "render_video_frames",
 ]
 
-#: 動画からフレームを取り出す既定のフレームレート（1 秒あたりの枚数）
-DEFAULT_VIDEO_FPS = 10.0
+#: 先に取り出しておくコマの数
+QUEUED = 2
+#: 1 コマの画素数の上限。4K のコマを毎秒 30 枚受け渡すと 1GB/秒になるので、
+#: これより細かく要るモニターへは描くときに拡大する。縦長の動画でも効くよう、
+#: 縦横ではなく画素数で決める。
+LARGEST = 2560 * 1440
+#: ファイルが無いとき（つながる前のネットワークの場所など）に見直す間隔（秒）。
+RETRY_INTERVAL = 5.0
+#: 動画に枚数の情報が無いときと、多すぎるときの、1 秒あたりの枚数。
+USUAL_FPS, HIGHEST_FPS = 30.0, 60.0
 
-#: 背景として動画とみなす拡張子
-VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+#: コンソールを持たない exe から呼んでも、黒い窓を出さない。
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-#: 取り出したフレームのファイル名のパターン
-FRAME_PATTERN = "frame_%04d.png"
+#: BMP の先頭の「BM」から、縦横までの部分。
+_BMP_HEAD = struct.Struct("<2sIHHIIii")
 
 
 class VideoError(RuntimeError):
     """動画を扱えないときに、理由を持って投げる例外。"""
+
+
+class ToolError(VideoError):
+    """ffmpeg が使えない。どの動画でも同じ理由になる。"""
 
 
 @dataclass(frozen=True)
@@ -72,38 +64,13 @@ class ProbeResult:
     version: str | None = None
 
 
-@dataclass(frozen=True)
-class FramePlan:
-    """フレーム列の再生計画（純粋な値）。
+@dataclass(frozen=True, eq=False)
+class VideoFrame:
+    """動画の 1 コマ。data は上の行から並ぶ BGRA（アルファは使わない）。"""
 
-    paths を先頭から順に、interval 秒ずつあけて壁紙へ設定する。
-    """
-
-    paths: tuple = ()
-    interval: float = 1.0 / DEFAULT_VIDEO_FPS
-    fps: float = DEFAULT_VIDEO_FPS
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __iter__(self):
-        return iter(self.paths)
-
-
-def _validate_fps(fps) -> float:
-    """fps が正の数なら float で返し、それ以外は ValueError。"""
-    if isinstance(fps, bool) or not isinstance(fps, (int, float)):
-        raise ValueError(f"fps は正の数が必要です: {fps!r}")
-    if fps <= 0:
-        raise ValueError(f"fps は正の数が必要です: {fps!r}")
-    return float(fps)
-
-
-def is_video_file(path) -> bool:
-    """パス（文字列でも Path でも）の拡張子が動画の物なら True。"""
-    if path is None:
-        return False
-    return str(path).lower().endswith(VIDEO_EXTENSIONS)
+    width: int
+    height: int
+    data: bytearray
 
 
 def probe(ffmpeg_path=None) -> ProbeResult:
@@ -122,8 +89,9 @@ def probe(ffmpeg_path=None) -> ProbeResult:
         proc = subprocess.run(
             [str(path), "-version"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=15,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return ProbeResult(
@@ -142,290 +110,174 @@ def probe(ffmpeg_path=None) -> ProbeResult:
     return ProbeResult(ok=True, path=str(path), version=version)
 
 
-def extract_frames(video_path, out_dir, fps=DEFAULT_VIDEO_FPS,
-                   width=None, height=None, timeout=600):
-    """動画からフレーム画像列を取り出し、パスのリストを返す。
-
-    fps は 1 秒あたりの取り出し枚数。width / height を渡すとその
-    大きさに縮小・拡大する（片方だけなら縦横比を保つ）。
-    フレームは out_dir に frame_0000.png, frame_0001.png, ... と
-    書き出す。out_dir に残っていた同じパターンの古いフレームは
-    先に消す（前の動画のフレームが混ざらないように）。
-
-    動画が無い、ffmpeg が使えない、取り出しに失敗した場合は
-    VideoError を投げる。
-    """
-    fps = _validate_fps(fps)
-    video = Path(video_path)
-    if not video.is_file():
-        raise VideoError(f"動画ファイルがありません: {video}")
-    result = probe()
-    if not result.ok:
-        raise VideoError(result.reason)
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    for stale in out.glob("frame_*.png"):
-        stale.unlink()
-
-    filters = [f"fps={fps:g}"]
-    if width is not None and height is not None:
-        filters.append(f"scale={int(width)}:{int(height)}")
-    elif width is not None:
-        filters.append(f"scale={int(width)}:-2")
-    elif height is not None:
-        filters.append(f"scale=-2:{int(height)}")
-    cmd = [
-        result.path, "-y", "-v", "error",
-        "-i", str(video),
-        "-vf", ",".join(filters),
-        str(out / FRAME_PATTERN),
-    ]
+def _own_rate(ffmpeg, path) -> float:
+    """動画そのものの、1 秒あたりの枚数。"""
+    # 出力先を書かないと、ffmpeg は動画の説明だけを出して終わる。
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise VideoError(
-            f"ffmpeg が時間切れになりました（{timeout} 秒）: {video}"
-        ) from exc
-    except OSError as exc:
+        done = subprocess.run(
+            [ffmpeg, "-hide_banner", "-i", str(path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30,
+            creationflags=NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise VideoError(f"ffmpeg を実行できませんでした: {exc}") from exc
-    if proc.returncode != 0:
-        detail = (proc.stderr or "").strip().splitlines()
-        tail = detail[-1] if detail else f"終了コード {proc.returncode}"
-        raise VideoError(f"フレームを取り出せませんでした: {tail}")
-    frames = sorted(out.glob("frame_*.png"))
-    if not frames:
-        raise VideoError(f"フレームを取り出せませんでした: {video}")
-    return frames
+    if not re.search(r"Stream #.*Video:", done.stderr):
+        detail = (done.stderr.strip().splitlines() or ["理由は不明です"])[-1]
+        raise VideoError(f"動画を開けません: {detail}")
+    found = re.search(r"Video:.*?([\d.]+) fps", done.stderr)
+    rate = float(found[1]) if found else 0.0
+    return rate if rate > 0 else USUAL_FPS
 
 
-def plan_frames(frame_paths, fps=DEFAULT_VIDEO_FPS) -> FramePlan:
-    """フレーム列の並びと切り替え間隔を決める（純粋関数）。
+class VideoStream:
+    """1 つの動画を、終わりまで来たら最初に戻りながら取り出し続ける。
 
-    並びは渡された順をそのまま使い、間隔は 1/fps 秒。
-    fps が正の数でなければ ValueError。
+    box は描く先のうち一番大きい (幅, 高さ)。fps は 1 秒あたりの枚数の
+    上限で、None なら動画のまま。取り出しは別のスレッドで行い、frame()
+    と due は描くスレッドから使う。始められない・途中で止まったときは、
+    そのたびに理由を on_error に 1 度渡す。理由がファイルの無いことなら、
+    現れるのを待って始め直す。
     """
-    fps = _validate_fps(fps)
-    return FramePlan(
-        paths=tuple(frame_paths),
-        interval=1.0 / fps,
-        fps=fps,
-    )
 
+    def __init__(self, path, box, fps=None, on_error=None):
+        self.path = Path(path)
+        self.box = tuple(box)
+        self._limit = min(fps or HIGHEST_FPS, HIGHEST_FPS)
+        self._on_error = on_error or (lambda reason: None)
+        self._frames = queue.Queue(QUEUED)
+        self._stopped = threading.Event()
+        self._process = None
+        self._gap = 1 / USUAL_FPS
+        #: 次のコマを描く時刻。最初のコマを描くまでは None。
+        self.due = None
+        #: 止まっているか。ファイルが現れて始め直すと False に戻る。
+        self.failed = False
+        self._thread = threading.Thread(
+            target=self._run, name="areamarker-動画", daemon=True)
 
-def _layout_panels(groups, width, height, config=None):
-    """エリアのパネル配置を決め、(cfg, panels) を返す（純粋関数）。
+    def start(self) -> None:
+        self._thread.start()
 
-    panels は (x0, y0, x1, y1, 名前, 色, 物の並び) の並び。
-    render_overlay の描画と area_rects の両方がこの配置を使うため、
-    動画の上に描くエリアと、ウィジェットの area 配置は必ず一致する。
-    """
-    cfg = dict(_render.DEFAULT_CONFIG)
-    if config:
-        cfg.update(config)
-    width = int(width)
-    height = int(height)
-
-    normalised = []
-    for index, group in enumerate(groups or ()):
-        name, color, items, rect, enabled = _render._normalise_group(
-            group, index
-        )
-        if items and enabled:
-            normalised.append((name, color, items, rect))
-
-    margin = int(cfg["margin"])
-    gap = int(cfg["gap"])
-    # render_wallpaper と同じく、rect を持つグループはその位置に、
-    # 残りは格子に描く。
-    grid_total = sum(1 for entry in normalised if entry[3] is None)
-    cols = rows = 0
-    cell_w = cell_h = 0.0
-    if grid_total:
-        cols = max(1, math.ceil(
-            math.sqrt(grid_total * width / max(1, height))))
-        rows = math.ceil(grid_total / cols)
-        cell_w = (width - 2 * margin - (cols - 1) * gap) / cols
-        cell_h = (height - 2 * margin - (rows - 1) * gap) / rows
-
-    panels = []
-    grid_i = 0
-    for name, color, items, rect in normalised:
-        if rect is not None:
-            x0, y0, x1, y1 = _render._clamp_rect(rect, width, height)
-        else:
-            col, row = grid_i % cols, grid_i // cols
-            grid_i += 1
-            x0 = margin + col * (cell_w + gap)
-            y0 = margin + row * (cell_h + gap)
-            x1, y1 = x0 + cell_w, y0 + cell_h
-        panels.append((x0, y0, x1, y1, name, color, items))
-    return cfg, panels
-
-
-def area_rects(groups, width, height, config=None):
-    """エリア名 -> パネル矩形 (x0, y0, x1, y1) の対応を返す（純粋関数）。
-
-    配置は render_overlay と同じ規則（_layout_panels を共用）。
-    ウィジェットの area 配置が使う。
-    """
-    _cfg, panels = _layout_panels(groups, width, height, config)
-    return {
-        name: (int(round(x0)), int(round(y0)),
-               int(round(x1)), int(round(y1)))
-        for x0, y0, x1, y1, name, _color, _items in panels
-    }
-
-
-def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
-    """エリア 1 つの見出しと物の一覧を描く。place は (左, 上, 右)。
-
-    返すのは見出しの範囲 (左, 上, 右, 下)。
-    render_overlay と泡・ゼリーが、同じ文字の並べ方を使うための部品。
-    """
-    x0, y0, x1 = place
-    title_fill = _render._parse_color(cfg["title_color"], (255, 255, 255)) \
-        + (255,)
-    item_fill = _render._parse_color(cfg["item_color"], (225, 228, 235)) \
-        + (255,)
-    muted_fill = _render._parse_color(cfg["muted_color"], (160, 165, 178)) \
-        + (255,)
-    padding = int(cfg["padding"])
-    max_items = int(cfg["max_items"])
-    tx = x0 + padding
-    inner_w = (x1 - x0) - 2 * padding
-    y = y0 + padding
-    title_font = _render._font_for(name, title_size, bold=True)
-    heading = _render._fit_text(draw, name, title_font, inner_w)
-    draw.text((tx, y), heading, font=title_font, fill=title_fill)
-    title_box = draw.textbbox((tx, y), heading, font=title_font)
-    y += title_size + max(8, title_size // 3)
-    shown = items[:max_items]
-    line_h = item_size + max(6, item_size // 3)
-    for item_name in shown:
-        raw = "• " + item_name
-        item_font = _render._font_for(raw, item_size)
-        line = _render._fit_text(draw, raw, item_font, inner_w)
-        draw.text((tx, y), line, font=item_font, fill=item_fill)
-        y += line_h
-    rest = len(items) - len(shown)
-    if rest > 0:
-        more = f"+{rest}件"
-        draw.text((tx, y), more,
-                  font=_render._font_for(more, item_size),
-                  fill=muted_fill)
-    return title_box
-
-
-def render_overlay(groups, width, height, config=None):
-    """エリアだけを透明な RGBA 画像に描く。
-
-    レイアウト（格子の組み方、パネルの形、見出しと物の一覧、
-    フォントと文字の切り詰め）は render.render_wallpaper と同じ
-    規則で、背景の代わりに透明な下地へ描く。エリアが無ければ
-    全て透明な画像を返す（静止画側の「エリアがありません」の
-    案内文は、動画の上では出さない）。
-    """
-    cfg, panels = _layout_panels(groups, width, height, config)
-    width = int(width)
-    height = int(height)
-
-    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    if not panels:
-        return overlay
-    draw = ImageDraw.Draw(overlay)
-
-    title_size = cfg["title_size"] or max(20, height // 34)
-    item_size = cfg["item_size"] or max(15, height // 52)
-
-    # 塗りと枠の見た目は render_wallpaper と同じ解決規則にする。
-    fill_alpha = int(cfg["fill_alpha"])
-    if cfg.get("area_opacity") is not None:
-        fill_alpha = _render._percent_alpha(cfg["area_opacity"], fill_alpha)
-    outline_alpha = int(cfg["outline_alpha"])
-    if cfg.get("border_opacity") is not None:
-        outline_alpha = _render._percent_alpha(cfg["border_opacity"],
-                                               outline_alpha)
-    if cfg.get("border_width") is not None:
-        outline_width = int(cfg["border_width"])
-    else:
-        outline_width = int(cfg["outline_width"])
-    border_rgb = None
-    if cfg.get("border_color") is not None:
-        border_rgb = _render._parse_color(cfg["border_color"], None)
-
-    for x0, y0, x1, y1, _name, color, items in panels:
-        fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
-        outline = None
-        if cfg["border_enabled"]:
-            outline_rgb = border_rgb if border_rgb is not None else color
-            outline = outline_rgb + (outline_alpha,)
-        if fill is not None or outline is not None:
-            draw.rounded_rectangle(
-                [x0, y0, x1, y1], radius=int(cfg["radius"]),
-                fill=fill,
-                outline=outline,
-                width=outline_width if outline is not None else 1,
-            )
-
-    for x0, y0, x1, _y1, name, _color, items in panels:
-        draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
-                        title_size, item_size)
-    return overlay
-
-
-def _load_frame(frame):
-    """Image そのものか、パスなら開いて読み込んだ Image を返す。"""
-    if isinstance(frame, Image.Image):
+    def frame(self, now):
+        """描く時刻になったコマを返す。まだなら None。"""
+        if self.due is not None and now < self.due:
+            return None
+        try:
+            frame = self._frames.get_nowait()
+        except queue.Empty:
+            return None
+        # 遅れた分は追いかけない。描けなかった間は、動画も止まっていた。
+        late = self.due is None or now - self.due > self._gap
+        self.due = (now if late else self.due) + self._gap
         return frame
-    with Image.open(frame) as opened:
-        return opened.convert("RGB")
+
+    def stop(self) -> None:
+        """取り出しを終える。何度呼んでもよい。"""
+        self._stopped.set()
+        process = self._process
+        if process is not None:
+            process.kill()
+        # 空きを待っているスレッドを進ませ、コマも手放す。
+        while not self._frames.empty():
+            try:
+                self._frames.get_nowait()
+            except queue.Empty:
+                break
+
+    def _run(self) -> None:
+        while True:
+            name = f": {self.path.name}"
+            try:
+                self._decode()
+                reason = "動画の取り出しが途中で終わりました"
+            except ToolError as exc:
+                # 動画がいくつあっても同じ文にして、1 度だけ伝わるようにする。
+                name, reason = "", str(exc)
+            except (VideoError, OSError) as exc:
+                reason = str(exc)
+            if self._stopped.is_set():
+                return
+            self.failed = True
+            self._on_error(f"動画を再生できません{name}\n{reason}")
+            if os.path.isfile(self.path):
+                return          # 待っても変わらない
+            while not os.path.isfile(self.path):
+                if self._stopped.wait(RETRY_INTERVAL):
+                    return
+            self.failed = False
+
+    def _decode(self) -> None:
+        if not os.path.isfile(self.path):
+            raise VideoError(f"動画ファイルがありません: {self.path}")
+        tool = probe()
+        if not tool.ok:
+            raise ToolError(tool.reason)
+        rate = min(_own_rate(tool.path, self.path), self._limit)
+        self._gap = 1 / rate
+        width, height = self.box
+        # 縮めるだけで、足りない分は描くときに拡大する。
+        shrink = (f"min(1,min(max({width}/iw,{height}/ih),"
+                  f"sqrt({LARGEST}/(iw*ih))))")
+        filters = [
+            f"fps={rate:g}",
+            # 画素が正方形でない動画を、見た目の縦横比に直す。
+            "scale=iw*sar:ih", "setsar=1",
+            f"scale=w='max(1,round(iw*{shrink}))'"
+            f":h='max(1,round(ih*{shrink}))'",
+            "vflip",            # BMP は下の行から書くので、上からにする
+        ]
+        command = [
+            tool.path, "-v", "error", "-nostdin", "-stream_loop", "-1",
+            "-i", str(self.path), "-an", "-sn", "-vf", ",".join(filters),
+            "-pix_fmt", "bgra", "-c:v", "bmp", "-f", "image2pipe", "-",
+        ]
+        with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, creationflags=NO_WINDOW) as process:
+            self._process = process
+            errors = []
+            # 読まずにおくと、書き込みがつかえて ffmpeg が止まる。
+            reader = threading.Thread(
+                target=lambda: errors.extend(process.stderr.readlines()[-1:]),
+                daemon=True)
+            reader.start()
+            try:
+                while not self._stopped.is_set():
+                    frame = read_frame(process.stdout)
+                    if frame is None:
+                        break
+                    self._offer(frame)
+            finally:
+                process.kill()
+            reader.join(2)
+        if errors and not self._stopped.is_set():
+            raise VideoError(errors[-1].decode("utf-8", "replace").strip())
+
+    def _offer(self, frame) -> None:
+        while not self._stopped.is_set():
+            try:
+                return self._frames.put(frame, timeout=0.5)
+            except queue.Full:
+                continue
 
 
-def composite_frames(frames, groups, config=None):
-    """各フレームの上にエリアの描画を重ねた画像列を返す。
+def read_frame(pipe):
+    """続けて流れてくる BMP から 1 コマを読む。終わりなら None。
 
-    frames は PIL の Image か画像ファイルのパスの並び。
-    大きさは先頭のフレームに揃える。入力の画像は変更しない。
-    返り値は RGB の Image のリスト（frames が空なら空リスト）。
+    どのコマにも大きさが書いてあるので、前もって調べずに受け取れる。
     """
-    loaded = [_load_frame(frame) for frame in (frames or ())]
-    if not loaded:
-        return []
-    width, height = loaded[0].size
-    overlay = render_overlay(groups, width, height, config)
-    result = []
-    for image in loaded:
-        base = image.convert("RGB")
-        if base.size != (width, height):
-            base = base.resize((width, height))
-        result.append(
-            Image.alpha_composite(base.convert("RGBA"), overlay)
-            .convert("RGB")
-        )
-    return result
-
-
-def render_video_frames(video_path, groups, out_dir,
-                        fps=DEFAULT_VIDEO_FPS, width=None, height=None,
-                        config=None) -> FramePlan:
-    """動画からエリアを重ねたフレーム列を作り、再生計画を返す。
-
-    取り出した生のフレームは out_dir/raw に置き、エリアを重ねた
-    フレームを out_dir に frame_0000.png, ... として書き出す。
-    返り値の FramePlan は、重ねたフレームのパス列と切り替え間隔を
-    持つ。常駐側はこの計画の順に壁紙を設定し続ける想定。
-    """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    raw_frames = extract_frames(
-        video_path, out / "raw", fps=fps, width=width, height=height,
-    )
-    composited = composite_frames(raw_frames, groups, config)
-    saved = []
-    for i, image in enumerate(composited):
-        path = out / (FRAME_PATTERN % i)
-        image.save(path)
-        saved.append(path)
-    return plan_frames(saved, fps=fps)
+    head = pipe.read(_BMP_HEAD.size)
+    if len(head) < _BMP_HEAD.size:
+        return None
+    mark, _size, _a, _b, start, _info, width, height = _BMP_HEAD.unpack(head)
+    if mark != b"BM" or width <= 0 or height <= 0:
+        raise VideoError("ffmpeg の出力を読めません")
+    pipe.read(start - len(head))
+    data = bytearray(width * height * 4)
+    view, done = memoryview(data), 0
+    while done < len(data):
+        count = pipe.readinto(view[done:])
+        if not count:
+            return None
+        done += count
+    return VideoFrame(width, height, data)
