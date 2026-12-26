@@ -77,6 +77,37 @@ class PaintTest(FolderTest):
         self.assertEqual(
             self.paint((200, 60), SPAN, RIGHT).getpixel((0, 30)), BLUE)
 
+    def test_very_thin_picture_never_becomes_a_giant_one(self):
+        """見える所だけを拡大する。全体を拡大すると、メモリーを使い切る。"""
+        thin = self.folder / "thin.png"
+        Image.new("RGB", (1, 5000), RED).save(thin)
+        made, resize = [], Image.Image.resize
+
+        def watched(image, *args, **options):
+            made.append(resize(image, *args, **options))
+            return made[-1]
+
+        with patch.object(Image.Image, "resize", watched):
+            for position in (FILL, SPAN):
+                painted = paint_wallpaper(
+                    Wallpaper(str(thin), position), MAIN, [MAIN, RIGHT])
+                self.assertEqual(painted.getpixel((50, 30)), RED)
+        self.assertEqual({image.size for image in made},
+                         {(MAIN.width, MAIN.height)})
+
+    def test_quick_reading_gives_the_same_picture(self):
+        path = self.folder / "big.jpg"
+        picture = Image.new("RGB", (1600, 1200), RED)
+        picture.paste(BLUE, (800, 0, 1600, 1200))
+        picture.save(path, quality=95)
+        whole, quick = (
+            paint_wallpaper(chosen_image(path), MAIN, [MAIN], quick=quick)
+            for quick in (False, True))
+        for x in (5, 40, 60, 95):
+            for one, other in zip(whole.getpixel((x, 30)),
+                                  quick.getpixel((x, 30))):
+                self.assertAlmostEqual(one, other, delta=4)
+
     def test_no_picture_is_the_desktop_colour(self):
         image = paint_wallpaper(Wallpaper(color=GRAY), MAIN, [MAIN])
         self.assertEqual(image.getcolors(), [(6000, GRAY)])

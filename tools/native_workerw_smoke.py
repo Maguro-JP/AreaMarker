@@ -28,7 +28,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageGrab
 #: 動く演出。
 MODES = ("bubble", "jelly")
 #: 動かないエリアに、設定のどこを変えて出すか。None の背景は利用者の壁紙。
-STILLS = ("areas", "no-text", "own-wallpaper")
+STILLS = ("areas", "no-names", "own-wallpaper")
 
 #: 元の壁紙と見分けやすい背景色の候補。元の壁紙から一番遠い色を使う。
 BACKGROUNDS = ((150, 90, 20), (20, 110, 90), (120, 30, 110))
@@ -74,7 +74,7 @@ ICON_BEHIND_MIN = 0.25
 ICON_THERE_MIN = 0.03
 #: エリアのすぐ外で、アイコンのはみ出しを探す幅（画素）。
 ICON_REACH = 10
-#: 文字を探すときに、エリアの内側へ避ける枠と丸い角の幅（画素）。
+#: 名前の文字を探すときに、エリアの内側へ避ける枠と丸い角の幅（画素）。
 TEXT_INSET = 20
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
 MIN_FPS = 20.0
@@ -570,7 +570,7 @@ def _observe_still(mode, desktop, session, before, out, rects):
     text = has_text(image, rect)
     print(f"{mode}: text {text}", flush=True)
     if text != (mode == "areas"):
-        problems.append("文字が出ています" if text else "文字がありません")
+        problems.append("名前が出ています" if text else "名前がありません")
     if mode == "areas":
         problems += _check_update(
             mode, desktop, wallpaper, out, visible, rects)
@@ -700,7 +700,7 @@ def scenario(mode, before, out, video=None):
     """mode で使う設定と、動いている間の判定をする関数を返す。"""
     config = {
         "animated_effect": mode if mode in MODES else "off",
-        "text_enabled": mode != "no-text",
+        "name_enabled": mode != "no-names",
         "background": None,
         "border_color": BORDER_COLOR,
         "border_width": BORDER_WIDTH,
@@ -838,7 +838,7 @@ def main(argv=None):
     for text in problems:
         print(f"NG {text}", flush=True)
     if not problems:
-        print("OK: 動き・覆う範囲・エリアの位置・文字・アイコンの前後・"
+        print("OK: 動き・覆う範囲・エリアの位置・名前・アイコンの前後・"
               "壁紙の設定・止めたあとの戻りを確認しました")
     return 1 if problems else 0
 

@@ -225,6 +225,28 @@ class MonitorContentTest(unittest.TestCase):
         self.assertTrue(config_mod.text_enabled({}))
         self.assertTrue(config_mod.text_enabled({"text_enabled": "x"}))
 
+    def test_old_text_switch_is_used_only_without_the_new_ones(self):
+        for data, name, items in (
+                ({}, True, True),
+                ({"text_enabled": False}, False, False),
+                ({"text_enabled": True}, True, True),
+                ({"text_enabled": False, "name_enabled": True}, True, False),
+                ({"text_enabled": False, "name_enabled": True,
+                  "items_enabled": True}, True, True),
+                ({"name_enabled": False}, False, True),
+                ({"items_enabled": False, "name_enabled": "x"}, True, False)):
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "areamarker.json"
+                path.write_text(json.dumps(data), encoding="utf-8")
+                cfg = config_mod.load_config(path)
+                self.assertEqual(
+                    (cfg["name_enabled"], cfg["items_enabled"]), (name, items))
+                # 読んだ物をもう一度読んでも、同じ意味になる。
+                self.assertEqual((config_mod.name_enabled(cfg),
+                                  config_mod.items_enabled(cfg),
+                                  config_mod.text_enabled(cfg)),
+                                 (name, items, name or items))
+
 
 if __name__ == "__main__":
     unittest.main()

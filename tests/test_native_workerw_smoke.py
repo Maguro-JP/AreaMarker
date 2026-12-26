@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
-from areamarker.config import monitor_content, text_enabled
+from areamarker.config import items_enabled, monitor_content, name_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from areamarker.monitors import Monitor
 from areamarker.render import render_wallpaper
@@ -283,9 +283,9 @@ class ScenarioTest(unittest.TestCase):
     def test_config_of_every_scenario(self):
         monitor = Monitor(0, 0, *SIZE, primary=True)
         with tempfile.TemporaryDirectory() as folder:
-            for mode, look, background, text in (
+            for mode, look, background, name in (
                     ("areas", "still", "image", True),
-                    ("no-text", "still", "image", False),
+                    ("no-names", "still", "image", False),
                     ("own-wallpaper", "still", "wallpaper", True),
                     ("bubble", "bubble", "image", True),
                     ("jelly", "jelly", "image", True),
@@ -296,7 +296,8 @@ class ScenarioTest(unittest.TestCase):
                     content = monitor_content(config, monitor)
                     self.assertEqual((content.look, content.background),
                                      (look, background))
-                    self.assertEqual(text_enabled(config), text)
+                    self.assertEqual(name_enabled(config), name)
+                    self.assertTrue(items_enabled(config))
 
     def test_changed_setting_is_reported(self):
         original = ("a.jpg", {"WallpaperStyle": "10"})

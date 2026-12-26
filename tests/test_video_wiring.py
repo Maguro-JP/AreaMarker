@@ -68,7 +68,7 @@ class StyleWiringTest(unittest.TestCase):
             "output": self.out,
             "colors": {},
             "area_opacity": 40,
-            "text_enabled": False,
+            "name_enabled": False,
             "fill_enabled": False,
             "border_color": "#010203",
             "areas": {"文書": {"enabled": False}},
@@ -77,7 +77,8 @@ class StyleWiringTest(unittest.TestCase):
         groups, _w, _h, style = self.render_calls[0]
         self.assertEqual(style["area_opacity"], 40)
         self.assertFalse(style["fill_enabled"])
-        self.assertFalse(style["text_enabled"])
+        self.assertFalse(style["name_enabled"])
+        self.assertTrue(style["items_enabled"])
         self.assertEqual(style["border_color"], "#010203")
         by_name = {g["name"]: g for g in groups}
         self.assertFalse(by_name["文書"]["enabled"])

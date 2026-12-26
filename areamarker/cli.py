@@ -46,13 +46,14 @@ from .config import (
     border_width,
     color_overrides,
     fill_enabled,
+    items_enabled,
     load_config,
     monitor_content,
     monitors_config,
+    name_enabled,
     output_path,
     photoframe_config,
     resolution,
-    text_enabled,
     watch_interval,
     widgets_config,
 )
@@ -236,7 +237,8 @@ def _style_config(cfg: dict) -> dict:
         "border_color": border_color(cfg),
         "border_width": border_width(cfg),
         "border_opacity": border_opacity(cfg),
-        "text_enabled": text_enabled(cfg),
+        "name_enabled": name_enabled(cfg),
+        "items_enabled": items_enabled(cfg),
     }
     background = background_path(cfg)
     if background is not None and background_video(cfg) is None:
@@ -606,6 +608,9 @@ class _TrayController:
         # 設定の変更を、前の表示が止まらずにまだ反映できていない。
         self._pending_restart = False
         self._settings_open = False
+        # 設定画面は、保存の反映を別のスレッドで動かす。その間もトレイの
+        # メニューは押せるので、始め直しが 2 つ重ならないようにする。
+        self._changing = threading.Lock()
 
     def handlers(self) -> dict:
         from .tray import (
@@ -628,6 +633,18 @@ class _TrayController:
 
     def activity(self) -> str:
         return _activity(self._cfg)
+
+    @contextmanager
+    def _alone(self):
+        """表示の始め直しを 1 つずつにする。重なったら待たずに断る。"""
+        if not self._changing.acquire(blocking=False):
+            raise RuntimeError(
+                "保存した設定を反映しています。"
+                "少し待ってから、もう一度お試しください。")
+        try:
+            yield
+        finally:
+            self._changing.release()
 
     def _stop(self, wait=0.5):
         """今の表示を止める。wait 秒で終わらなければ _WorkerBusyError。"""
@@ -766,7 +783,8 @@ class _TrayController:
 
     def rebuild(self):
         # 設定画面だけを別に開いて保存した内容も、ここで反映する。
-        self._apply(load_config(self._config_path))
+        with self._alone():
+            self._apply(load_config(self._config_path))
 
     def _apply(self, cfg) -> str:
         """設定を cfg に入れ替えて表示を始め直し、結果の文を返す。
@@ -802,7 +820,8 @@ class _TrayController:
                 "フォトフレームの対象画像がありません"
                 "（対象フォルダや画像の設定を確認してください）"
             )
-        return self._apply(cfg)
+        with self._alone():
+            return self._apply(cfg)
 
     def open_settings(self):
         from .settings import open_settings
@@ -829,11 +848,12 @@ class _TrayController:
             ) from exc
 
     def toggle_watch(self):
-        running = self.watching
-        self._stop()
-        self._pending_restart = False
-        if not running:
-            self._start()
+        with self._alone():
+            running = self.watching
+            self._stop()
+            self._pending_restart = False
+            if not running:
+                self._start()
 
     def start_saved(self):
         """トレイの起動時に、保存してある設定の表示を始める。"""

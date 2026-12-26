@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "調べる Release のタグ (例: v1.2.0)"
+        description: "調べる Release のタグ (例: v1.3.0)"
         required: true
         type: string
   pull_request:
@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 8
     env:
       PYTHONUTF8: '1'
-      TAG: ${{ inputs.tag || 'v1.2.0' }}
+      TAG: ${{ inputs.tag || 'v1.3.0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

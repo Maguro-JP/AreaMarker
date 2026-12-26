@@ -3,9 +3,11 @@
 import unittest
 from types import SimpleNamespace
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from areamarker.render import render_wallpaper
+from areamarker.render import (
+    DEFAULT_CONFIG, draw_panel_text, render_wallpaper,
+)
 
 
 def dummy_groups():
@@ -96,6 +98,43 @@ class RenderWallpaperTest(unittest.TestCase):
             800, 600, {"text_enabled": False})
         self.assertNotEqual(with_text.tobytes(), without.tobytes())
         self.assertEqual(without.tobytes(), renamed.tobytes())
+
+    def test_names_and_items_are_switched_independently(self):
+        def draw(name, item, **config):
+            return render_wallpaper(
+                [{"name": name, "color": "#336699", "items": [item]}],
+                800, 600, config).tobytes()
+
+        for config, name_seen, item_seen in (
+                ({}, True, True),
+                ({"name_enabled": False}, False, True),
+                ({"items_enabled": False}, True, False),
+                ({"name_enabled": False, "items_enabled": False}, False, False),
+                ({"text_enabled": False, "name_enabled": True}, True, False)):
+            with self.subTest(config=config):
+                usual = draw("Apps", "Editor", **config)
+                self.assertEqual(
+                    draw("Tools", "Editor", **config) != usual, name_seen)
+                self.assertEqual(
+                    draw("Apps", "Browser", **config) != usual, item_seen)
+
+    def test_items_move_up_when_the_name_is_hidden(self):
+        def text_box(**config):
+            image = Image.new("RGB", (400, 300))
+            cfg = {**DEFAULT_CONFIG, **config}
+            box = draw_panel_text(ImageDraw.Draw(image), (0, 0, 400), "Apps",
+                                  ["Editor"], cfg, 30, 20)
+            return box, image.getbbox()
+
+        (box, usual), (first, alone) = (
+            text_box(), text_box(name_enabled=False))
+        # 見出しがあった高さから、一覧が始まる。
+        self.assertLess(alone[1], usual[1] + 10)
+        self.assertLess(alone[3], usual[3] - 25)
+        self.assertLessEqual(abs(first[1] - alone[1]), 1)
+        self.assertGreater(box[3], box[1])
+        self.assertEqual(text_box(name_enabled=False, items_enabled=False),
+                         (None, None))
 
 
 if __name__ == "__main__":

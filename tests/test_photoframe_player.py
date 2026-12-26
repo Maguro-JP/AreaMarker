@@ -48,6 +48,15 @@ class FitImageTest(unittest.TestCase):
         out = photoframe_player.fit_image(img, (40, 40), "fill")
         self.assertEqual(out.size, (40, 40))
 
+    def test_very_thin_picture_never_becomes_a_giant_one(self):
+        with patch.object(Image.Image, "resize", autospec=True,
+                          side_effect=Image.Image.resize) as resize:
+            out = photoframe_player.fit_image(
+                Image.new("RGB", (1, 5000), (255, 0, 0)), (40, 40), "cover")
+        self.assertEqual(out.getpixel((20, 20)), (255, 0, 0))
+        self.assertEqual([call.args[1] for call in resize.call_args_list],
+                         [(40, 40)])
+
     def test_input_is_not_modified(self):
         img = Image.new("RGB", (100, 50), (255, 0, 0))
         photoframe_player.fit_image(img, (40, 40), "cover")
