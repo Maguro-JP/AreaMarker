@@ -50,8 +50,10 @@ def check(root, window, config, out):
     window.v["animated_effect"].set("bubble")
     window.v["name_enabled"].set(False)
     for number, key in enumerate(window.pages, 1):
-        window.page.set(key)
+        window.show_page(key)
         pump(root, SETTLE)
+        if not window.pages[key].frame.winfo_ismapped():
+            problems.append(f"{key} のページが出ていません")
         grab(root, out / f"settings-{number}-{key}.png")
     first = window._shown
     pump(root, 0.5)

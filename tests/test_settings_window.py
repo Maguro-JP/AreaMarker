@@ -380,7 +380,8 @@ class SampleTest(WindowTestCase):
         def inspect(window):
             before = window.preview
             sizes = {window.sample_size}
-            for size in ("960x700", "1700x950", "1100x700"):
+            # Windows は画面より大きくさせない。幅 1024 の画面でも 3 通りになる。
+            for size in ("1700x950", "940x600", "1000x700"):
                 window.root.geometry(size)
                 window.root.update()
                 window._layout()
