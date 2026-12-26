@@ -24,8 +24,10 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,6 +78,16 @@ def pass_by_text(name: str, code: int, out: str) -> bool:
     return code == 0
 
 
+def missing_parts(out: str) -> str:
+    """落ちた段の出力から、この環境に無い部品（Python のモジュール、システムのライブラリ）の名前を拾って、1 行に足す文にする。
+    試験が、差分のせいではなく、環境に依存が入っていないために落ちたとき、最後の 1 行（「1 error」）だけでは分からず、
+    原因を調べ直すことになった。"""
+    names = [m.split(".")[0] for m in re.findall(r"ModuleNotFoundError: No module named '([\w.]+)'", out)]
+    names += re.findall(r"ImportError: ([\w.+-]+\.so[\w.]*): cannot open shared object file", out)
+    names = list(dict.fromkeys(names))
+    return f"（この環境に無い部品: {'、'.join(names[:4])}{' ほか' if len(names) > 4 else ''}）" if names else ""
+
+
 def steps_for_tests() -> list:
     """テストのファイルを 1 本ずつ動かす段。CI がテストを動かす scripts/run-tests.py があれば、それが並べる集まりと同じにする。
     食い違うと、手元の precheck は通るのに、PR の CI がテストで落ちる（スキルの外に置いたテストを、手元では動かしていなかった）。
@@ -101,6 +113,17 @@ def steps_for_tests() -> list:
 
 
 def main() -> int:
+    """検査と試験を、1 つの一時の置き場の中で動かして、終わりに置き場ごと消す。
+    試験には、作った一時のディレクトリを消し忘れる物がある（配布の検査を回した日に、/tmp に 2 万個を超えて残っていた）。"""
+    scratch = tempfile.mkdtemp(prefix="precheck-")
+    os.environ.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+    try:
+        return run()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def run() -> int:
     base = default_base()
     if len(sys.argv) >= 3 and sys.argv[1] == "--base":
         base = sys.argv[2]
@@ -145,6 +168,10 @@ def main() -> int:
     # 変わった試験を疑う（何を確かめる試験かが書いてあるか、確かめる文があるか、本物の HOME や今の時刻に寄っていないか）。注意で、落とさない
     if Path(".claude/skills/no-fake/scripts/tests_doubt.py").exists():
         steps.append(("test-doubt", f"{sys.executable} .claude/skills/no-fake/scripts/tests_doubt.py . --diff {since}"))
+    # 帳簿の確認待ちのうち、直しがこの PR（今の HEAD）に入っている件。確認待ちのまま main に入れると、直っている件が直っていないように
+    # 見え続ける（担当のブランチのコミットを書いた件は、squash のあと settle でも確かめられない）。NG。main に入り済みの遅れは出さない
+    if Path(".claude/skills/bug-first/scripts/bugs.py").exists() and Path("docs/reports/bugs.md").exists():
+        steps.append(("ledger", f"{sys.executable} .claude/skills/bug-first/scripts/bugs.py --pending"))
     # 帳簿（docs/reports/bugs.md）で状態が確認待ちか修正済みに進んだ節に Issue の番号があるのに、コミットメッセージに Fixes #N が無いときの知らせ。
     # 注意で、落とさない。PR の本文に書く道もあり、PR を作る前のここからは本文が見えない
     if Path(".claude/skills/auto-dev/scripts/issues.py").exists() and Path("docs/reports/bugs.md").exists():
@@ -165,8 +192,10 @@ def main() -> int:
         code, out = sh(cmd)
         ok = pass_by_text(name, code, out)
         tail = [l for l in out.splitlines() if l.strip()][-1:] or [""]
-        results.append({"name": name, "exit": code, "ok": ok, "tail": tail[0][:200]})
-        print(f"  {'OK' if ok else 'NG'}  {name}: {tail[0][:160]}")
+        note = "" if ok else missing_parts(out)
+        line = tail[0][:90] + note if note else tail[0]  # 足す文があるときだけ、元の行を縮めて、1 行に収める
+        results.append({"name": name, "exit": code, "ok": ok, "tail": line[:200]})
+        print(f"  {'OK' if ok else 'NG'}  {name}: {line[:160]}")
     ok = all(r["ok"] for r in results)
     name = repo_name()
     root = Path(os.environ.get("PR_GATE_STATE") or Path.home() / ".claude" / "state" / "pr-gate")
