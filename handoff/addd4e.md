@@ -3,8 +3,8 @@ name: addd4e
 role: session
 repo: AreaMarker
 state: 作業中
-at: 2026-12-26 15:34（日本時間）
-ts: 1798266865
+at: 2026-12-26 17:14（日本時間）
+ts: 1798272866
 left: 2
 taken_by: 
 taken_at: 
@@ -20,8 +20,8 @@ taken_at:
 - 控え（checkpoint.py）は無い
 
 ## リポジトリ
-- ブランチ: claude/fervent-euler-x2d5nc
-- 先頭のコミット: eede719
+- ブランチ: claude/settings-ui-1798272856921
+- 先頭のコミット: 1b532b8
 - push していないコミット: 1
 - コミットしていない変更: 0 ファイル
 
@@ -29,7 +29,7 @@ taken_at:
 - 未実装の指示: 1 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
 - 直していないバグ: 0 件
-- この 7 日にフックに差し戻された数: 70（pr_gate.py 19、done_check.py 16、reread_check.py 10、background_first.py 7、agent_budget.py 5、ci_gate.py 4、squad_gate.py 3、together_gate.py 3）
+- この 7 日にフックに差し戻された数: 77（pr_gate.py 19、done_check.py 17、background_first.py 11、reread_check.py 11、agent_budget.py 5、ci_gate.py 4、squad_gate.py 3、together_gate.py 3）
 
 ## main に入っていない作業のブランチ
 - 無し
