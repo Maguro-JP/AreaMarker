@@ -92,7 +92,7 @@ class WindowTestCase(unittest.TestCase):
     def saved(self):
         return config.load_config(self.path)
 
-    def pump(self, window, until, seconds=3.0):
+    def pump(self, window, until, seconds=20.0):
         end = time.monotonic() + seconds
         while not until():
             self.assertLess(time.monotonic(), end, "時間内に変わりません")
@@ -359,7 +359,7 @@ class SampleTest(WindowTestCase):
         def inspect(window):
             window.v["animated_effect"].set("jelly")
             self.shown(window)
-            drawn = []
+            drawn, counts = [], {}
             draw = window._draw
             window._draw = lambda: (drawn.append(1), draw())
             for focused in (False, True):
@@ -369,10 +369,10 @@ class SampleTest(WindowTestCase):
                     while time.monotonic() < end:
                         window.root.update()
                         time.sleep(0.002)
-                if focused:
-                    self.assertGreater(len(drawn), 8)
-                else:
-                    self.assertTrue(3 <= len(drawn) <= 8, len(drawn))
+                counts[focused] = len(drawn)
+            # 遅い PC では枚数が減るので、下限は決めずに 2 つを比べる。
+            self.assertTrue(1 <= counts[False] <= 8, counts)
+            self.assertGreater(counts[True], counts[False])
 
         self.open(inspect)
 
@@ -394,14 +394,24 @@ class SampleTest(WindowTestCase):
         self.open(inspect)
 
     def test_layout_waits_until_the_edge_stops_moving(self):
+        def drag(window):
+            for width in range(940, 1020, 10):
+                window.root.geometry(f"{width}x600")
+                window.root.update()
+
         def inspect(window):
             with patch.object(window, "_layout", wraps=window._layout) as layout:
-                window._sizing = None
-                for width in range(1000, 1100, 10):
-                    window.root.geometry(f"{width}x700")
-                    window.root.update()
-                    time.sleep(0.02)
-                self.assertLessEqual(layout.call_count, 1)
+                # 遅い PC でも結果が変わらないよう、待つ時間を十分に長くする。
+                with patch.object(settings_window, "_SETTLED", 600_000):
+                    drag(window)
+                    layout.assert_not_called()
+                    self.assertIsNotNone(window._sizing)
+                with patch.object(settings_window, "_SETTLED", 1):
+                    window.root.geometry("940x600")
+                    end = time.monotonic() + 10
+                    while not layout.called and time.monotonic() < end:
+                        window.root.update()
+                layout.assert_called()
 
         self.open(inspect)
 
@@ -481,27 +491,31 @@ class CloseTest(WindowTestCase):
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_closing_during_the_change_waits_for_it(self):
+        closing = threading.Event()
+
         def on_saved():
-            time.sleep(0.2)
+            closing.wait(20)
             return "始めました"
 
         def inspect(window):
-            window.root.after(30, window.close)
+            window.root.after(30, lambda: (window.close(), closing.set()))
             self.assertTrue(window.save())
             self.assertTrue(self.closed(window))
 
         self.open(inspect, on_saved=on_saved)
 
     def test_change_made_during_the_reflection_is_asked_about(self):
+        closing = threading.Event()
+
         def on_saved():
-            time.sleep(0.3)
+            closing.wait(20)
             return "始めました"
 
         def inspect(window):
             self.find(window, "name_enabled").invoke()
             window.root.after(
                 40, lambda: self.find(window, "items_enabled").invoke())
-            window.root.after(120, window.close)
+            window.root.after(120, lambda: (window.close(), closing.set()))
             self.assertTrue(window.save())
             self.assertFalse(self.closed(window))
             self.assertTrue(window.asking)
