@@ -143,7 +143,7 @@ class SavedKeysTest(FlowTestCase):
             area_opacity=40, fill_enabled=False, border_enabled=False,
             border_color="#123456", border_width="7", border_opacity=30,
             background="back.png", animation_enabled=False, animation_frames="5",
-            text_enabled=False,
+            name_enabled=False, items_enabled=False,
             monitors={"x": {"mode": "video", "background": "a.mp4"}},
         )
         values["colors"]["アプリ"] = "#010203"
@@ -263,6 +263,17 @@ class BusyWorkerTest(FlowTestCase):
         self.tray = self.controller()
         self.save_in_tray(self.tray, animated_effect="bubble")
         self.assertTrue(self.sessions[0].pumping.wait(2))
+
+    def test_menu_is_refused_while_saved_settings_are_applied(self):
+        with self.tray._alone():
+            for action in (self.tray.rebuild, self.tray.toggle_watch,
+                           self.tray.apply_saved):
+                with self.subTest(action.__name__), \
+                     self.assertRaisesRegex(RuntimeError, "反映しています"):
+                    action()
+        self.finish_worker()
+        self.tray.rebuild()
+        self.assertEqual(len(self.sessions), 2)
 
     def finish_worker(self):
         self.release.set()

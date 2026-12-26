@@ -14,8 +14,10 @@
   拡張子（.mp4 等）のパスなら動画の背景として扱う。無ければ、デスクトップの
   表示では利用者の Windows の壁紙、build / apply の画像では濃い単色になる
 - video_fps: 動画の背景を 1 秒に描く枚数の上限（正の数。無ければ動画のまま）
-- text_enabled: エリアの名前と中身の一覧を描くかどうか（真偽値、既定オン）。
-  ウィジェットの文字には影響しない
+- name_enabled: エリアの名前を描くかどうか（真偽値、既定オン）
+- items_enabled: エリアの中身の一覧を描くかどうか（真偽値、既定オン）。
+  どちらもウィジェットの文字には影響しない
+- text_enabled: 1.2.0 までのキー。上の 2 つが無いときに、両方の値として使う
 - monitors: モニターごとの内容。モニターの id（monitors.Monitor.id）->
   {"mode": MONITOR_MODES のどれか, "background": 画像か動画のパスか null}。
   無いモニターと "inherit" は、全体の設定に従う。詳細は monitor_content
@@ -99,6 +101,8 @@ def default_config() -> dict:
         "animated_effect": "off",
         "background": None,
         "video_fps": None,
+        "name_enabled": True,
+        "items_enabled": True,
         "text_enabled": True,
         "monitors": {},
         "area_opacity": DEFAULT_AREA_OPACITY,
@@ -223,6 +227,8 @@ def load_config(path=None) -> dict:
     video_fps_value = _positive_number(data.get("video_fps"))
     if video_fps_value is not None:
         cfg["video_fps"] = video_fps_value
+    cfg["name_enabled"] = name_enabled(data)
+    cfg["items_enabled"] = items_enabled(data)
     cfg["text_enabled"] = text_enabled(data)
     cfg["monitors"] = monitors_config(data)
     opacity = _percent(data.get("area_opacity"))
@@ -336,10 +342,28 @@ def video_fps(cfg: dict) -> float | None:
     return _positive_number(cfg.get("video_fps"))
 
 
+def _text_switch(cfg: dict, key: str) -> bool:
+    """key の値。無ければ 1.2.0 までの text_enabled、それも無ければオン。"""
+    for name in (key, "text_enabled"):
+        value = _bool_value(cfg.get(name))
+        if value is not None:
+            return value
+    return True
+
+
+def name_enabled(cfg: dict) -> bool:
+    """エリアの名前を描くかどうか（既定オン）。"""
+    return _text_switch(cfg, "name_enabled")
+
+
+def items_enabled(cfg: dict) -> bool:
+    """エリアの中身の一覧を描くかどうか（既定オン）。"""
+    return _text_switch(cfg, "items_enabled")
+
+
 def text_enabled(cfg: dict) -> bool:
-    """エリアの名前と中身の一覧を描くかどうか（既定オン）。"""
-    value = _bool_value(cfg.get("text_enabled"))
-    return True if value is None else value
+    """名前と一覧の、どちらかでも描くか。"""
+    return name_enabled(cfg) or items_enabled(cfg)
 
 
 def monitors_config(cfg: dict) -> dict:

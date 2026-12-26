@@ -218,18 +218,23 @@ def _per_image_for(section: dict, path_str: str) -> dict:
     return {}
 
 
-def _folder_images(root: Path) -> list[Path]:
+def _folder_images(root: Path, stopped=lambda: False) -> list[Path]:
     """root 以下（サブフォルダを含む）の画像を相対パス順に返す。
 
     並びは root からの相対パスを小文字化した順で、直下だけの場合は
     従来の名前順と一致する。隠しファイルと隠しフォルダの中身は
     従来どおり除く。シンボリックリンクのフォルダはたどらない
     （循環で終わらなくなるのを防ぐため。os.walk の既定の挙動）。
+    stopped() が真になったら、そこまでに見つけた分で終える。
     """
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
+        if stopped():
+            break
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for name in filenames:
+            if stopped():
+                break
             if name.startswith("."):
                 continue
             entry = Path(dirpath) / name
@@ -239,13 +244,14 @@ def _folder_images(root: Path) -> list[Path]:
     return found
 
 
-def collect_images(section: dict) -> list[str]:
+def collect_images(section: dict, stopped=lambda: False) -> list[str]:
     """対象画像を集める。
 
     source_folder 以下を再帰的に集めた画像（相対パス順。直下だけの
     場合は従来の名前順と一致）と、images に列挙された画像
     （列挙順）を合わせ、重複を取り除く。存在しない物と画像でない
     物は除く。per_image で enabled=false の画像も除く。
+    stopped() が真になったら、フォルダを調べるのをやめる。
     """
     section = normalize_photoframe(section)
     collected: list[str] = []
@@ -262,7 +268,7 @@ def collect_images(section: dict) -> list[str]:
     if folder:
         root = Path(folder).expanduser()
         if root.is_dir():
-            for entry in _folder_images(root):
+            for entry in _folder_images(root, stopped):
                 add(str(entry))
     for listed in section.get("images") or []:
         path = Path(listed).expanduser()
@@ -309,17 +315,18 @@ def _make_slide(section: dict, path_str: str, rng) -> Slide:
     )
 
 
-def build_playlist(section: dict, rng=None) -> list[Slide]:
+def build_playlist(section: dict, rng=None,
+                   stopped=lambda: False) -> list[Slide]:
     """1 周分の再生並びを作る。
 
     sequential は収集順、random と omakase は rng で混ぜる。
     rng は shuffle と choice を持つ物（random.Random など）。
-    省略時は新しい random.Random を使う。
+    省略時は新しい random.Random を使う。stopped は collect_images を参照。
     """
     section = normalize_photoframe(section)
     if rng is None:
         rng = random.Random()
-    paths = collect_images(section)
+    paths = collect_images(section, stopped)
     if section["order"] in (ORDER_RANDOM, ORDER_OMAKASE):
         rng.shuffle(paths)
     return [_make_slide(section, path_str, rng) for path_str in paths]

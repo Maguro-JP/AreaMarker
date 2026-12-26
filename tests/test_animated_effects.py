@@ -220,6 +220,31 @@ class AreaLayerTest(unittest.TestCase):
                          [panel.rect for panel in panels_of(hidden)])
         self.assertFalse(any(panel.title for panel in panels_of(hidden)))
 
+    def test_names_can_be_turned_off_in_every_look(self):
+        """名前だけが消え、格子のエリアの一覧は見出しの場所から始まる。"""
+        for effect in ("off", "bubble", "jelly"):
+            layout = screens((0, 0, 1920, 1080), animated_effect=effect)
+            shown = area_layer(GROUPS, layout)
+            hidden = area_layer(GROUPS, layout, {"name_enabled": False})
+            with self.subTest(effect=effect):
+                self.assertEqual(len(shown.tiles), 3)
+                (_l, top, _r, bottom), = bounds(hidden.tiles)
+                grid = bounds(shown.tiles)[0]
+                self.assertLess(top, grid[1] + 10)
+                self.assertLess(bottom, grid[3] - 25)
+                titles = {p.name: p.title for p in panels_of(hidden)}
+                self.assertEqual((titles["Apps"], titles["Photos"]), ((), ()))
+                # 光は、代わりに一番上へ来た一覧の行をよける。
+                self.assertAlmostEqual(titles["Tools"][1], top, delta=2)
+
+    def test_items_can_be_turned_off_alone(self):
+        shown = area_layer(GROUPS, FULL_HD)
+        names = area_layer(GROUPS, FULL_HD, {"items_enabled": False})
+        self.assertEqual([p.title for p in panels_of(names)],
+                         [p.title for p in panels_of(shown)])
+        self.assertEqual(names.tiles[1:], shown.tiles[1:])   # 場所を持つエリア
+        self.assertLess(names.tiles[0].height, shown.tiles[0].height)
+
     def test_areas_take_the_look_of_their_monitor(self):
         layout = screens((0, 0, 800, 600), (800, 0, 800, 600), (1600, 0, 800, 600),
                          monitors={"B": {"mode": "off"}, "C": {"mode": "areas"}})

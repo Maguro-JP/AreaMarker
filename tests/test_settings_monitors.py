@@ -95,7 +95,7 @@ class SavedFileTest(unittest.TestCase):
         rows = settings.monitor_rows([LEFT, RIGHT], values["monitors"])
         rows[0].update(mode="jelly")
         rows[1].update(mode="video", background="a.mp4")
-        values.update(monitor_rows=rows, text_enabled=False)
+        values.update(monitor_rows=rows, name_enabled=False, items_enabled=False)
         settings.save_form(values, self.path)
         cfg = config.load_config(self.path)
         self.assertFalse(config.text_enabled(cfg))
@@ -109,9 +109,55 @@ class SavedFileTest(unittest.TestCase):
         values["monitor_rows"] = settings.monitor_rows([LEFT, RIGHT], {})
         cfg = settings.save_form(values, self.path)
         self.assertEqual(cfg["monitors"], {})
-        self.assertTrue(cfg["text_enabled"])
+        self.assertTrue(cfg["name_enabled"])
+        self.assertTrue(cfg["items_enabled"])
         self.assertEqual(config.monitor_content(cfg, RIGHT),
                          config.MonitorContent("bubble"))
+
+
+class WindowValuesTest(unittest.TestCase):
+    """設定画面のページが使う、値の変換。"""
+
+    def values(self, **changes):
+        return {**settings.form_values(settings.default_settings()), **changes}
+
+    def test_names_and_lists_are_saved_apart(self):
+        for name, items in ((False, True), (True, False)):
+            with self.subTest(name=name, items=items):
+                cfg = settings.settings_from_form(self.values(
+                    name_enabled=name, items_enabled=items))
+                self.assertIs(config.name_enabled(cfg), name)
+                self.assertIs(config.items_enabled(cfg), items)
+
+    def test_file_of_the_former_version_hides_both(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "areamarker.json"
+            path.write_text('{"text_enabled": false}', encoding="utf-8")
+            loaded = settings.load_settings(path)
+            self.assertFalse(loaded["name_enabled"])
+            self.assertFalse(loaded["items_enabled"])
+            settings.save_form(settings.form_values(loaded), path)
+            self.assertFalse(config.name_enabled(config.load_config(path)))
+
+    def test_frame_limit(self):
+        self.assertIsNone(settings.parse_video_fps(" "))
+        self.assertEqual(settings.parse_video_fps("24"), 24)
+        for text in ("0", "-1", "nan", "はやく"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                settings.parse_video_fps(text)
+
+    def test_theme_is_found_from_the_colors(self):
+        values = self.values()
+        self.assertEqual(settings.matching_theme(values), "標準")
+        values["colors"]["アプリ"] = "#010203"
+        self.assertEqual(settings.matching_theme(values), "")
+
+    def test_sample_accepts_input_that_is_still_being_typed(self):
+        cfg = settings.sample_config(self.values(
+            width="12x", watch_interval="", border_width=5,
+            name_enabled=False))
+        self.assertEqual(config.border_width(cfg), 5)
+        self.assertFalse(config.name_enabled(cfg))
 
 
 class StartupViewTest(unittest.TestCase):

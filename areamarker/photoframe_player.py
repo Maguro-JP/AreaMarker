@@ -17,7 +17,7 @@ import random
 import threading
 import time
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import transition_map
 from .photoframe import PhotoFrame, collect_images
@@ -43,36 +43,35 @@ def fit_image(img, size, fit, background=DEFAULT_BACKGROUND):
     source = img.convert("RGB")
     if fit == "stretch":
         return source.resize((width, height))
-    scale_w = width / source.width
-    scale_h = height / source.height
-    if fit == "contain":
-        scale = min(scale_w, scale_h)
-    else:  # cover（および未知の fit）
-        scale = max(scale_w, scale_h)
+    if fit != "contain":  # cover（および未知の fit）
+        # 見える所だけを拡大縮小する。細長い画像でも、巨大な絵を作らない。
+        return ImageOps.fit(source, (width, height), Image.Resampling.BICUBIC)
+    scale = min(width / source.width, height / source.height)
     resized = source.resize(
         (max(1, round(source.width * scale)),
          max(1, round(source.height * scale)))
     )
-    if fit == "contain":
-        canvas = Image.new("RGB", (width, height), background)
-        canvas.paste(
-            resized,
-            ((width - resized.width) // 2, (height - resized.height) // 2),
-        )
-        return canvas
-    left = (resized.width - width) // 2
-    top = (resized.height - height) // 2
-    return resized.crop((left, top, left + width, top + height))
+    canvas = Image.new("RGB", (width, height), background)
+    canvas.paste(
+        resized,
+        ((width - resized.width) // 2, (height - resized.height) // 2),
+    )
+    return canvas
 
 
-def load_slide_image(slide, size):
-    """Slide の画像を読み、fit に合わせて size に整えた画像を返す。"""
+def load_slide_image(slide, size, quick=False):
+    """Slide の画像を読み、fit に合わせて size に整えた画像を返す。
+
+    quick なら、大きな JPEG を縮めながら読んで負担を減らす。
+    """
     try:
         img = Image.open(slide.path)
     except (OSError, Image.DecompressionBombError) as exc:
         raise SlideImageError(str(exc)) from exc
     with img:
         try:
+            if quick:
+                img.draft(None, tuple(size))
             img.load()
         except (OSError, Image.DecompressionBombError) as exc:
             raise SlideImageError(str(exc)) from exc

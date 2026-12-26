@@ -35,7 +35,9 @@ Style options understood by :func:`render_wallpaper`'s ``config``
   keeps the legacy ``fill_alpha``.
 * ``fill_enabled`` / ``border_enabled``: switch the panel fill and
   the panel border on or off independently.
-* ``text_enabled``: draw the area names and the item lists.
+* ``name_enabled`` / ``items_enabled``: draw the area names and the item
+  lists, independently.  ``text_enabled`` is the older switch for both,
+  used when the newer key is absent.
 * ``border_color``: one colour for every border; ``None`` uses each
   area's own colour.
 * ``border_width``: border thickness; ``None`` keeps
@@ -56,6 +58,8 @@ import os
 from collections.abc import Mapping
 
 from PIL import Image, ImageColor, ImageDraw, ImageFont
+
+from .config import items_enabled, name_enabled
 
 __all__ = ["render_wallpaper", "DEFAULT_CONFIG"]
 
@@ -87,7 +91,8 @@ DEFAULT_CONFIG = {
     "border_color": None,         # one border colour (None -> area colour)
     "border_width": None,         # border thickness (None -> outline_width)
     "border_opacity": None,       # border opacity percent (None -> outline_alpha)
-    "text_enabled": True,         # draw area names and item lists
+    "name_enabled": True,         # draw area names
+    "items_enabled": True,        # draw item lists
     "max_items": 12,              # item names drawn per area
     "title_size": None,           # None -> derived from height
     "item_size": None,            # None -> derived from height
@@ -375,6 +380,8 @@ def _layout_panels(groups, width, height, config=None):
     cfg = dict(DEFAULT_CONFIG)
     if config:
         cfg.update(config)
+        cfg["name_enabled"] = name_enabled(config)
+        cfg["items_enabled"] = items_enabled(config)
     width = int(width)
     height = int(height)
 
@@ -434,7 +441,8 @@ def _named_rects(panels):
 def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
     """エリア 1 つの見出しと物の一覧を描く。place は (左, 上, 右)。
 
-    返すのは見出しの範囲 (左, 上, 右, 下)。
+    設定の name_enabled と items_enabled がオフの物は描かず、その分を詰める。
+    返すのは、描いた最初の行の範囲 (左, 上, 右, 下)。何も描かなければ None。
     壁紙のファイルとデスクトップの表示が、同じ並べ方を使うための部品。
     """
     x0, y0, x1 = place
@@ -449,11 +457,15 @@ def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
     tx = x0 + padding
     inner_w = (x1 - x0) - 2 * padding
     y = y0 + padding
-    title_font = _font_for(name, title_size, bold=True)
-    heading = _fit_text(draw, name, title_font, inner_w)
-    draw.text((tx, y), heading, font=title_font, fill=title_fill)
-    title_box = draw.textbbox((tx, y), heading, font=title_font)
-    y += title_size + max(8, title_size // 3)
+    first_box = None
+    if cfg["name_enabled"]:
+        title_font = _font_for(name, title_size, bold=True)
+        heading = _fit_text(draw, name, title_font, inner_w)
+        draw.text((tx, y), heading, font=title_font, fill=title_fill)
+        first_box = draw.textbbox((tx, y), heading, font=title_font)
+        y += title_size + max(8, title_size // 3)
+    if not cfg["items_enabled"]:
+        return first_box
     shown = items[:max_items]
     line_h = item_size + max(6, item_size // 3)
     for item_name in shown:
@@ -461,6 +473,8 @@ def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
         item_font = _font_for(raw, item_size)
         line = _fit_text(draw, raw, item_font, inner_w)
         draw.text((tx, y), line, font=item_font, fill=item_fill)
+        if first_box is None:
+            first_box = draw.textbbox((tx, y), line, font=item_font)
         y += line_h
     rest = len(items) - len(shown)
     if rest > 0:
@@ -468,7 +482,7 @@ def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
         draw.text((tx, y), more,
                   font=_font_for(more, item_size),
                   fill=muted_fill)
-    return title_box
+    return first_box
 
 
 def render_wallpaper(groups, width, height, config=None):
@@ -536,10 +550,9 @@ def render_wallpaper(groups, width, height, config=None):
         .convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    if cfg["text_enabled"]:
-        for x0, y0, x1, _y1, name, _color, items in placed:
-            draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
-                            title_size, item_size)
+    for x0, y0, x1, _y1, name, _color, items in placed:
+        draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
+                        title_size, item_size)
 
     widget_layer = cfg.get("widget_layer")
     if callable(widget_layer):

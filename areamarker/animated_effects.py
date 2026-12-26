@@ -196,13 +196,16 @@ def _panel_of(rect, name, color, items, screen) -> AreaPanel:
         scale=max(0.5, min(width, height) / _USUAL_HEIGHT))
 
 
-def _title_only(draw, panel, cfg, size, band) -> tuple:
+def _title_only(draw, panel, cfg, size, band):
     """場所を持つエリアの見出しを、高さ band の余白に描き、範囲を返す。
 
     丸い角を避けるため中央に置く。余白より大きい文字はアイコンの後ろに
     隠れるので、余白に入る大きさまで小さくする。画面の上端に触れるエリアは
     上の余白が欠けていてアイコンと重なるため、下の余白に描く。
+    名前を出さない設定なら、何も描かずに None を返す。
     """
+    if not cfg["name_enabled"]:
+        return None
     size = min(size, band)
     left, top, right, bottom = panel.rect
     width, height = round(right) - round(left), round(bottom) - round(top)
@@ -230,7 +233,7 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
     場所を持つ物はその場所へ、残りは主モニターの格子へ置く。物の名前の
     一覧は格子のエリアにだけ付ける。場所を持つエリアでは、アイコンそのものが
     見えていて、一覧を描くと重なるため。文字の大きさは画面の高さで決める。
-    設定の text_enabled がオフなら、文字は作らない。
+    設定の name_enabled がオフなら名前を、items_enabled がオフなら一覧を作らない。
     """
     from PIL import Image, ImageDraw
 
@@ -239,7 +242,7 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
 
     def add(home, panel, write):
         nonlocal tiles
-        if cfg["text_enabled"]:
+        if cfg["name_enabled"] or cfg["items_enabled"]:
             height = layout.monitors[home].height
             title_size = cfg["title_size"] or max(20, height // 34)
             # 文字は、格子の端数を落とした画素の上に描く。にじませないため。
@@ -248,9 +251,10 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
                 "RGBA", (max(1, x1 - x0), max(1, y1 - y0)), (0, 0, 0, 0))
             box = write(ImageDraw.Draw(image), panel, title_size,
                         cfg["item_size"] or max(15, height // 52))
-            panel = replace(panel, title=(
-                x0 + box[0], y0 + box[1], x0 + box[2], y0 + box[3]))
-            tiles += cut_tile(image, x0, y0)
+            if box is not None:
+                panel = replace(panel, title=(
+                    x0 + box[0], y0 + box[1], x0 + box[2], y0 + box[3]))
+                tiles += cut_tile(image, x0, y0)
         look = layout.contents[home].look
         panels[look] = (*panels.get(look, ()), panel)
 

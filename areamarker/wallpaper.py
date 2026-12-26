@@ -223,18 +223,33 @@ def _read_common() -> Wallpaper:
                      _rgb(user32.GetSysColor(_COLOR_DESKTOP)))
 
 
-def _scaled(image, size, pick) -> Image.Image:
-    """縦横比を保って size に合わせる。pick が max なら覆い、min なら収める。"""
-    scale = pick(size[0] / image.width, size[1] / image.height)
+def _contained(image, size) -> Image.Image:
+    """縦横比を保って size に収める。"""
+    scale = min(size[0] / image.width, size[1] / image.height)
     return image.resize((max(1, round(image.width * scale)),
                          max(1, round(image.height * scale))),
                         Image.Resampling.LANCZOS)
 
 
-def paint_wallpaper(wallpaper, monitor, monitors) -> Image.Image:
+def _covered(image, whole, view) -> Image.Image:
+    """whole の大きさを覆う絵のうち、view（左, 上, 幅, 高さ）の所だけを作る。
+
+    全体を拡大してから切ると、とても細長い画像で巨大な絵ができてしまう。
+    """
+    scale = max(whole[0] / image.width, whole[1] / image.height)
+    left = (image.width - whole[0] / scale) / 2 + view[0] / scale
+    top = (image.height - whole[1] / scale) / 2 + view[1] / scale
+    return image.resize(view[2:], Image.Resampling.LANCZOS, (
+        max(0, left), max(0, top),
+        min(image.width, left + view[2] / scale),
+        min(image.height, top + view[3] / scale)))
+
+
+def paint_wallpaper(wallpaper, monitor, monitors, quick=False) -> Image.Image:
     """monitor に映る絵を、その大きさの RGB 画像で作る。
 
-    Windows の合わせ方をまねる。画像を開けなければ OSError。
+    Windows の合わせ方をまねる。画像を開けなければ OSError。quick なら、
+    大きな JPEG を縮めながら読み、見本に要らない細かさの分の負担を省く。
     """
     size = monitor.width, monitor.height
     canvas = Image.new("RGB", size, wallpaper.color)
@@ -242,6 +257,9 @@ def paint_wallpaper(wallpaper, monitor, monitors) -> Image.Image:
         return canvas
     try:
         with Image.open(wallpaper.path) as opened:
+            if quick and wallpaper.position in (FILL, FIT, STRETCH):
+                # 横向きに直す前なので、縦と横のどちらにも足りる大きさにする。
+                opened.draft(None, (max(size), max(size)))
             image = ImageOps.exif_transpose(opened).convert("RGBA")
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise OSError(f"画像を開けません: {wallpaper.path}: {exc}") from exc
@@ -252,9 +270,8 @@ def paint_wallpaper(wallpaper, monitor, monitors) -> Image.Image:
         y = min(m.y for m in monitors)
         whole = (max(m.right for m in monitors) - x,
                  max(m.bottom for m in monitors) - y)
-        image = _scaled(image, whole, max)
-        left = (whole[0] - image.width) // 2 - (monitor.x - x)
-        top = (whole[1] - image.height) // 2 - (monitor.y - y)
+        image = _covered(
+            image, whole, (monitor.x - x, monitor.y - y, *size))
     elif position == TILE:
         # 全モニターを通して、主モニターの左上（画面の座標の原点）から並べる。
         for top in range(-(monitor.y % image.height), size[1], image.height):
@@ -264,8 +281,10 @@ def paint_wallpaper(wallpaper, monitor, monitors) -> Image.Image:
     else:
         if position == STRETCH:
             image = image.resize(size, Image.Resampling.LANCZOS)
-        elif position in (FIT, FILL):
-            image = _scaled(image, size, max if position == FILL else min)
+        elif position == FILL:
+            image = _covered(image, size, (0, 0, *size))
+        elif position == FIT:
+            image = _contained(image, size)
         left = (size[0] - image.width) // 2
         top = (size[1] - image.height) // 2
     canvas.paste(image, (left, top), image)

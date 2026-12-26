@@ -3,7 +3,7 @@
 ; 使い方:
 ;   PyInstaller のビルド成果物 (dist\AreaMarker\ 一式) がある状態で、
 ;   リポジトリのルートから次のようにコンパイルする。
-;     ISCC.exe /DMyAppVersion=1.2.0 installer\areamarker.iss
+;     ISCC.exe /DMyAppVersion=1.3.0 installer\areamarker.iss
 ;   成果物は dist-installer\AreaMarker-Setup-<版>.exe になる。
 ;
 ; 版番号はワークフロー (release-windows.yml) がパッケージの
@@ -21,7 +21,7 @@
 
 #define MyAppName "AreaMarker"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #define MyAppPublisher "Maguro-JP"
 #define MyAppExeName "AreaMarker.exe"

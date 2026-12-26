@@ -27,6 +27,13 @@ class DpiTest(unittest.TestCase):
         self.assertEqual(fake.SetThreadDpiAwarenessContext.call_args_list,
                          [call(-4), call(-3), call(77)])
 
+    def test_ordinary_window_follows_the_main_screen(self):
+        fake = self.user32(contexts=(77, -2))
+        with dpi.main_screen_pixels():
+            pass
+        self.assertEqual(fake.SetThreadDpiAwarenessContext.call_args_list,
+                         [call(-2), call(77)])
+
     def test_nothing_to_put_back_when_unsupported(self):
         fake = self.user32(contexts=[None, None])
         with dpi.physical_pixels():
