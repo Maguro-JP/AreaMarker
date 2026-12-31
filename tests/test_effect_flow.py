@@ -149,6 +149,9 @@ class SavedKeysTest(FlowTestCase):
         values["colors"]["アプリ"] = "#010203"
         values["area_enabled"]["画像"] = False
         values["photoframe"]["enabled"] = True
+        values["grouping"] = {**values["grouping"], "diagonal": True}
+        values["groups"] = [{"name": "Work", "color": "#010203",
+                             "enabled": False, "items": ["a"]}]
         values["widgets"] = settings.widgets_form_values(settings.add_widget([], "clock"))
         saved = settings.save_form(values, self.path)
         loaded = config.load_config(self.path)

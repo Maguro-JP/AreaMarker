@@ -24,6 +24,8 @@ on:
       - 'areamarker/dpi.py'
       - 'areamarker/effect_*.py'
       - 'areamarker/positions.py'
+      - 'areamarker/grouping.py'
+      - 'areamarker/frames.py'
       - 'areamarker/render.py'
       - 'areamarker/widgets.py'
       - 'areamarker/builtin_widgets.py'

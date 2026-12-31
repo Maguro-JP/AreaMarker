@@ -9,9 +9,11 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
+from areamarker.animated_effects import EffectScene, ScreenLayout, area_layer
 from areamarker.config import items_enabled, monitor_content, name_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from areamarker.monitors import Monitor
+from areamarker.preview import Canvas
 from areamarker.render import render_wallpaper
 from tools import native_workerw_smoke as smoke
 
@@ -260,21 +262,49 @@ class IconPlaceTest(unittest.TestCase):
 class StillAreaTest(unittest.TestCase):
     RECT = (100, 60, 400, 260)
 
-    def image(self, text):
-        return render_wallpaper(
-            [{**smoke.area_group(self.RECT)[0], "pad": 24}], *SIZE,
-            {"border_color": smoke.BORDER_COLOR, "text_enabled": text,
-             "border_width": smoke.BORDER_WIDTH})
+    def image(self, **config):
+        """デスクトップに出る物と同じ部品で描いた、動かないエリア。"""
+        config = {"border_color": smoke.BORDER_COLOR, "border_opacity": 100,
+                  "border_width": smoke.BORDER_WIDTH, **config}
+        layout = ScreenLayout.from_monitors([SCREEN], config)
+        scene, canvas = EffectScene(layout, config, seed=1), Canvas(SIZE, 1.0)
+        scene.set_areas(area_layer(smoke.area_group(self.RECT), layout, config))
+        canvas.begin(_plain((150, 90, 20)))
+        scene.draw(canvas)
+        return canvas.image
 
     def test_text_is_told_from_an_empty_area(self):
-        self.assertTrue(smoke.has_text(self.image(True), self.RECT))
-        self.assertFalse(smoke.has_text(self.image(False), self.RECT))
+        self.assertTrue(smoke.has_text(self.image(), self.RECT))
+        self.assertFalse(smoke.has_text(self.image(name_enabled=False), self.RECT))
 
     def test_surroundings_leave_out_the_area(self):
         rest = smoke.outside(_everywhere(), [self.RECT], 4)
         self.assertEqual(rest.getpixel((97, 100)), 0)
         self.assertEqual(rest.getpixel((95, 100)), 255)
         self.assertEqual(rest.getpixel((404, 263)), 255)
+
+
+class BentAreaTest(unittest.TestCase):
+    """L 字の枠を、四角の枠や、枠の無い画面と見分けること。"""
+
+    RECT = (60, 40, 420, 260)
+
+    def problems(self, groups):
+        def drawn(groups):
+            return render_wallpaper(
+                groups, *SIZE, {"border_color": smoke.BORDER_COLOR,
+                                "border_width": smoke.BORDER_WIDTH,
+                                "border_opacity": 100})
+
+        return smoke.bent_problems(drawn(smoke.area_group((0, 0, 1, 1))),
+                                   drawn(groups), self.RECT, _everywhere())
+
+    def test_bent_frame_is_told_from_a_box(self):
+        self.assertEqual(self.problems(smoke.bent_group(self.RECT)), [])
+        self.assertEqual(len(self.problems(smoke.area_group(self.RECT))), 2)
+        nothing = self.problems(smoke.area_group((0, 0, 1, 1)))
+        self.assertEqual(len(nothing), 1)
+        self.assertIn("沿っていません", nothing[0])
 
 
 class ScenarioTest(unittest.TestCase):

@@ -13,6 +13,7 @@ from areamarker.animated_effects import (
 from areamarker.monitors import Monitor
 from areamarker.effect_look import AreaStyle
 from areamarker.effect_sim import MODES
+from areamarker.frames import box_corners
 from areamarker.positions import areas_from_positions
 
 EFFECT = {"animated_effect": "bubble"}
@@ -166,11 +167,13 @@ class AreaLayerTest(unittest.TestCase):
         self.assertEqual(panel.bounds, (1280, 0, 3200, 1080))
 
     def test_text_is_as_fine_as_the_screen(self):
-        rect = (300, 200, 1100, 600)
+        rect, edges = (300, 200, 1100, 600), tuple(
+            (*corner, 24, 9) for corner in box_corners((300, 200, 1100, 600)))
         for height, pad, least in ((1080, 24, 14), (2160, 48, 28)):
             layout = ScreenLayout.from_monitors([(0, 0, height * 16 // 9, height)])
             (_l, top, _r, bottom), = bounds(area_layer(
-                [{"name": "Apps", "items": ["x"], "rect": rect, "pad": pad}],
+                [{"name": "Apps", "items": ["x"], "rect": rect, "edges": edges,
+                  "name_place": (300, 200, 1100, 200 + pad)}],
                 layout).tiles)
             self.assertGreater(bottom - top, least)
 
@@ -524,6 +527,24 @@ class LookTest(unittest.TestCase):
         self.assertEqual(only[4], 3)
         self.assertEqual(self.draw(
             "off", fill_enabled=False, border_enabled=False).named("round"), [])
+
+    def test_bent_frame_is_drawn_as_it_is(self):
+        """L 字の枠は、へこんだ所を塗らない。"""
+        edges = ((40, 40, 24, 9), (120, 40, 24, 9), (120, 100, 9, 9),
+                 (240, 100, 24, 9), (240, 160, 24, 9), (40, 160, 24, 9))
+        bent = [dict(ONE[0], edges=edges)]
+        surface = self.draw("off", bent)
+        self.assertEqual(surface.named("round"), [])
+        shapes = [surface.named("shape")[0], surface.named("line")[0]]
+        for mode in MODES:
+            shapes.append(self.draw(mode, bent).named("shape")[0])
+        for _kind, points, *_rest in shapes:
+            mask = Image.new("1", (320, 200))
+            ImageDraw.Draw(mask).polygon(
+                [tuple(point) for point in points], fill=1)
+            for inside in ((80, 70), (80, 130), (180, 130)):
+                self.assertTrue(mask.getpixel(inside))
+            self.assertFalse(mask.getpixel((180, 70)))
 
     def test_area_colour_reaches_the_look(self):
         for mode in MODES:

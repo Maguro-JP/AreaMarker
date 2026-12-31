@@ -10,9 +10,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 from . import render as _render
 from .d2d import Ellipse, Matrix, Point
+from .frames import rounded
+
+#: 動かない枠の輪郭。毎コマ同じ形なので、作った物を使い回す。
+_outline = lru_cache(maxsize=512)(rounded)
 
 _WHITE = (1.0, 1.0, 1.0)
 _UNIT_CIRCLE = Ellipse(Point(0, 0), 1, 1)
@@ -70,7 +75,7 @@ class AreaStyle:
 
 
 class StillLook:
-    """動かないエリアを、壁紙のファイルと同じ見た目の角丸の矩形で描く。"""
+    """動かないエリアを、壁紙のファイルと同じ見た目の、角の丸い枠で描く。"""
 
     def __init__(self, surface, style):
         self._surface = surface
@@ -85,22 +90,35 @@ class StillLook:
 
     def draw(self, panel, opacity=1.0) -> None:
         """panel 1 つを描く。opacity は、現れたり消えたりする途中の濃さ。"""
-        style, (left, top, right, bottom) = self._style, panel.rect
-        usual = _render.DEFAULT_CONFIG
-        radius = min(usual["radius"] * max(1.0, panel.scale),
-                     (right - left) / 2, (bottom - top) / 2)
+        style, usual = self._style, _render.DEFAULT_CONFIG
+        radius = usual["radius"] * max(1.0, panel.scale)
         if style.fill > 0:
             alpha = min(1.0, usual["fill_alpha"] / 255 * style.fill)
-            self._surface.rounded_rect(
-                panel.rect, radius, self._brush(panel.color, alpha * opacity))
+            self._shape(panel, radius, 0.0,
+                        self._brush(panel.color, alpha * opacity))
         if style.border > 0:
-            # 線は中心から両側へ太るので、矩形の外へ出ないよう内側へ寄せる。
-            inset = style.border_width / 2
-            self._surface.rounded_rect(
+            # 線は中心から両側へ太るので、枠の外へ出ないよう内側へ寄せる。
+            self._shape(panel, radius, style.border_width / 2,
+                        self._brush(style.border_color or panel.color,
+                                    style.border * opacity), style.border_width)
+
+    def _shape(self, panel, radius, inset, brush, width=None) -> None:
+        """枠を inset だけ内側へ寄せて描く。width があれば線、無ければ塗り。"""
+        surface, (left, top, right, bottom) = self._surface, panel.rect
+        if len(panel.frame) == 4:
+            radius = min(radius, (right - left) / 2, (bottom - top) / 2)
+            surface.rounded_rect(
                 (left + inset, top + inset, right - inset, bottom - inset),
-                max(0.0, radius - inset),
-                self._brush(style.border_color or panel.color,
-                            style.border * opacity), style.border_width)
+                max(0.0, radius - inset), brush, width)
+            return
+        path = surface.closed_curve(_outline(panel.edges, radius, inset))
+        try:
+            if width is None:
+                surface.fill_shape(path, brush)
+            else:
+                surface.draw_shape(path, brush, width)
+        finally:
+            surface.release_shape(path)
 
 
 class EffectLook:
@@ -194,11 +212,8 @@ class EffectLook:
         samples = shape.outline
         bend = sim.bend(body, samples)
 
-        # 角の丸みの近くまで深く寄せると、角がとがる。
-        deepest = 0.8 * min(shape.radii)
-
         def curve(inset, strokes, filled=None):
-            inset = min(inset, deepest)
+            inset = min(inset, shape.deepest)
             path = surface.closed_curve(sim.points(body, samples, bend, inset))
             try:
                 if filled is not None:
@@ -222,7 +237,7 @@ class EffectLook:
         if style.fill > 0:
             # 太さの違う線を重ね、縁へ向かって濃くなる影にする。
             soft = min((5 if self._mode == "bubble" else 7) * scale,
-                       0.16 * min(shape.half))
+                       0.08 * shape.short)
             curve(width + soft, [
                 (edge, part * soft) for part in (2.0, 1.4, 0.8)])
         if style.border > 0 and ring is not None:
@@ -233,7 +248,7 @@ class EffectLook:
     def _draw_light(self, sim, body, border) -> None:
         """左上の光の筋と点、右下の照り返し。輪郭と一緒に揺れる。"""
         shape, scale = body.shape, body.panel.scale
-        size = min(1.0, min(shape.half) / (45 * scale)) * scale
+        size = min(1.0, shape.short / (90 * scale)) * scale
         bubble = self._mode == "bubble"
         depth = border + (3.5 if bubble else 4.5) * size
         self._crescent(sim, body, shape.shine, depth,

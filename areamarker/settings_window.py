@@ -28,7 +28,7 @@ from . import settings as _settings
 from . import ui_kit as ui
 from .config import MonitorContent, load_config, monitor_content, video_fps
 from .monitors import list_monitors
-from .preview import Preview
+from .preview import SAMPLE_GROUPS, Preview
 from .settings_pages import PAGES, Note
 
 _log = logging.getLogger(__name__)
@@ -357,7 +357,7 @@ class SettingsWindow:
             self.aim = page.aim
         elif self.aim == "photo":
             self.aim = "common"
-        self.arrangement = "icons"
+        self.arrangement = page.arrangement
         self.refresh()
 
     # ---------------------------------------------------------------- 見本
@@ -419,6 +419,13 @@ class SettingsWindow:
         elif self.arrangement == "list":
             self.caption.show("アイコンの場所を読めないときと、書き出す画像の"
                               "並びです。ふだんの表示に、一覧は出ません。")
+        elif self.arrangement == "group":
+            shown = sum(group["enabled"] for group in self.sample_cfg["groups"])
+            self.caption.show(
+                "保存する前の見え方です。グループの中身は、"
+                "見本用のアイコンに置き換えています。"
+                + (f"出るのは、上から {SAMPLE_GROUPS} つのグループです。"
+                   if shown > SAMPLE_GROUPS else ""))
         else:
             self.caption.show("保存する前の見え方です。アイコンは見本用の物です。")
 

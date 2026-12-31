@@ -74,8 +74,9 @@ ICON_BEHIND_MIN = 0.25
 ICON_THERE_MIN = 0.03
 #: エリアのすぐ外で、アイコンのはみ出しを探す幅（画素）。
 ICON_REACH = 10
-#: 名前の文字を探すときに、エリアの内側へ避ける枠と丸い角の幅（画素）。
-TEXT_INSET = 20
+#: 名前の文字を探すときに、エリアの内側へ避ける幅（画素）。横は丸い角、
+#: 縦は枠の線の分。名前は、線のすぐ内側の余白にある。
+TEXT_INSET = 24, BORDER_WIDTH + 2
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
 MIN_FPS = 20.0
 #: 試しに流す動画の 1 秒の枚数と、それに対して描けていてほしい枚数の下限。
@@ -254,8 +255,9 @@ def icon_problems(image, icons, areas):
 def has_text(image, rect):
     """動かないエリアの中に、塗りと違う色の物（文字）があるか。"""
     x0, y0, x1, y1 = rect
-    inside = image.crop((x0 + TEXT_INSET, y0 + TEXT_INSET,
-                         x1 - TEXT_INSET, y1 - TEXT_INSET)).convert("RGB")
+    across, down = TEXT_INSET
+    inside = image.crop((x0 + across, y0 + down,
+                         x1 - across, y1 - down)).convert("RGB")
     fill = max(inside.getcolors(inside.width * inside.height))[1]
     drawn = changed_mask(Image.new("RGB", inside.size, fill), inside, CHANGED)
     return drawn.getbbox() is not None
@@ -287,6 +289,37 @@ def area_group(rect):
     """アイコンの位置から作られるエリアと同じ形の、試験用の 1 件。"""
     return [{"name": "試験エリア", "color": "#00ff00",
              "items": ["見積もり.xlsx", "メモ帳"], "rect": rect}]
+
+
+def bent_group(rect):
+    """area_group の枠を、右上の 4 分の 1 がへこんだ L 字にした物。
+
+    揺れて外へ出る幅は、BORDER_IN の幅の帯に収まる大きさにする。
+    """
+    x0, y0, x1, y1 = rect
+    across, down = (x0 + x1) // 2, (y0 + y1) // 2
+    return [{**area_group(rect)[0], "name_place": (x0, y0, across, y0 + 24),
+             "edges": tuple((x, y, 24, BORDER_IN - 2) for x, y in (
+                 (x0, y0), (across, y0), (across, down), (x1, down),
+                 (x1, y1), (x0, y1)))}]
+
+
+def bent_problems(before, after, rect, visible, scale=1.0):
+    """bent_group(rect) の枠が、へこみに沿って描かれているかを調べる。"""
+    x0, y0, x1, y1 = rect
+    dent = (x0 + x1) // 2, y0, x1, (y0 + y1) // 2
+    _top, bottom, left, _right = border_shares(after, dent, visible, scale)
+    problems = []
+    if any((side or 0.0) < EDGE_MIN for side in (bottom, left)):
+        problems.append(
+            f"L 字の枠が、へこみに沿っていません（下 {bottom}、左 {left}）")
+    reach = round(BORDER_OUT * scale)
+    inside = dent[0] + reach, dent[1], dent[2], dent[3] - reach
+    drawn = share(changed_mask(before, after, CHANGED).crop(inside),
+                  visible.crop(inside))
+    if drawn is None or drawn > LEFTOVER_MAX:
+        problems.append(f"L 字の枠の、へこんだ所が塗られています（{drawn}）")
+    return problems
 
 
 def sample_rects(monitor):
@@ -542,6 +575,7 @@ def _observe_effect(mode, desktop, session, before, out, rects):
     time.sleep(0.5)
     if wallpaper.frame_count <= count:
         problems.append("エリアを差し替えたあと、動きが止まりました")
+    problems += _check_bent(mode, desktop, wallpaper, out, visible, rects)
     return problems + _check_icons(mode, desktop, wallpaper, out)
 
 
@@ -574,6 +608,7 @@ def _observe_still(mode, desktop, session, before, out, rects):
     if mode == "areas":
         problems += _check_update(
             mode, desktop, wallpaper, out, visible, rects)
+        problems += _check_bent(mode, desktop, wallpaper, out, visible, rects)
         problems += _check_icons(mode, desktop, wallpaper, out)
     return problems
 
@@ -621,6 +656,18 @@ def _check_update(mode, desktop, wallpaper, out, visible, rects):
     left_over = border_shares(image, first, visible, fineness(desktop.primary))
     if any((value or 0.0) > 1 - EDGE_MIN for value in left_over):
         problems.append("差し替える前のエリアが残っています")
+    return problems
+
+
+def _check_bent(mode, desktop, wallpaper, out, visible, rects):
+    """L 字の枠を出す。始めるときのエリアは、もう 1 つの場所にある。"""
+    before = desktop.grab()
+    wallpaper.update_groups(bent_group(_to_screen(desktop, rects[0])))
+    time.sleep(1.5)
+    image = _grab(desktop, out, f"{mode}-7-bent")
+    problems = bent_problems(
+        before, image, rects[0], visible, fineness(desktop.primary))
+    print(f"{mode}: bent {problems or 'ok'}", flush=True)
     return problems
 
 

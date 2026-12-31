@@ -22,12 +22,19 @@ from __future__ import annotations
 import logging
 import math
 import os
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from . import dpi as _dpi
 from .areas import DEFAULT_AREAS, area_for_kind
-from .monitors import home_of
+from .effect_sim import MAX_BULGE, USUAL_HEIGHT
+from .frames import lay_frames
+from .grouping import (
+    DEFAULT_GROUPING, clusters, find_groups, may_cover, normalize_grouping,
+    normalize_groups,
+)
+from .monitors import Monitor, home_of
 from .scan import KIND_OTHER
 
 __all__ = [
@@ -37,16 +44,18 @@ __all__ = [
     "place_on_still",
 ]
 
-#: 標準の間隔（DEFAULT_ICON_SIZE）で並ぶアイコン同士を「近い」とみなす、
-#: 左上から左上までの距離（ピクセル）。実際の間隔に比例して伸び縮みする。
-DEFAULT_LINK_DISTANCE = 180
-
 #: エリア矩形に付ける既定の余白（ピクセル、拡大率 100% のとき）。
-DEFAULT_PADDING = 24
+DEFAULT_PADDING = DEFAULT_GROUPING["padding"]
 
 #: 矩形を読めないアイコン 1 個が占める大きさ (幅, 高さ)。文字を含む、
 #: 標準的な升目の寸法（拡大率 100% のとき）。
 DEFAULT_ICON_SIZE = (76, 100)
+
+#: 段と段の間に、いつも空いているとみなす高さ（升目の高さを 1 とする）。
+_ROW_GAP = 0.13
+
+#: モニターを渡されなかったときの、端の無い画面。
+_ANYWHERE = Monitor(-10 ** 6, -10 ** 6, 2 * 10 ** 6, 2 * 10 ** 6)
 
 
 @dataclass(frozen=True)
@@ -129,29 +138,54 @@ def _majority_kind(members, areas):
 def _box_of(member, cell) -> tuple:
     """アイコンの絵と文字を囲む矩形。
 
-    選んだアイコンは長い名前を全部出すので、下は次の行までとする。
-    選ぶたびにエリアの大きさが変わらないようにするため。
+    選んだアイコンは長い名前を全部出すので、下は次の段の手前までとする。
+    選ぶたびにエリアの形が変わらないようにするため。
     """
     if member.rect is None:
         return (member.x, member.y, member.x + cell[0], member.y + cell[1])
     left, top, right, bottom = member.rect
-    return left, top, right, min(bottom, max(top, member.y) + cell[1])
+    return left, top, right, min(bottom, top + round((1 - _ROW_GAP) * cell[1]))
 
 
-def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
-    """アイコンを近さでまとめ、矩形つきのエリア一覧を返す。
+def _name_width(name) -> float:
+    """文字の高さを 1 としたときの、名前のおおよその幅。"""
+    return sum(1.0 if unicodedata.east_asian_width(letter) in "WFA" else 0.55
+               for letter in name)
+
+
+def _bulge(monitor) -> int:
+    """泡・ゼリーが外へ動くことのある幅。画面の細かさで変わる。"""
+    if monitor is _ANYWHERE:
+        return math.ceil(MAX_BULGE)
+    fine = min(monitor.width, monitor.height) / USUAL_HEIGHT
+    return math.ceil(MAX_BULGE * max(1.0, fine))
+
+
+def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
+                         rule=None, registered=(), names=True, hidden=()):
+    """アイコンを隣どうしでまとめ、枠の形が付いたエリア一覧を返す。
 
     :param items_with_xy: 座標を持つ物の集まり（:func:`_coerce_positioned`
         が受け付ける形）。
     :param monitors: モニターの一覧（monitors.Monitor）。渡すとモニター
-        ごとにまとめ、矩形もそのモニターの中に収める。どのモニターにも
+        ごとにまとめ、枠もそのモニターの中に収める。どのモニターにも
         載っていないアイコンは見えていないので除く。
     :param areas: エリア定義（名前と色の決定に使う）。
-    :returns: ``{"name", "color", "kind", "items", "rect", "pad"}`` の
-        マッピングのリスト。``items`` は物の名前のリスト、``rect`` は
-        ``(x0, y0, x1, y1)``、``pad`` はアイコンの上に空けた余白。
-        並びは矩形の上端・左端の順（読み順）。
+    :param rule: まとめ方（grouping.normalize_grouping が受け付ける形）。
+    :param registered: 登録したグループ（grouping.normalize_groups が
+        受け付ける形）。入っているアイコンは、同じグループの物とだけまとめる。
+    :param names: エリアの名前を出すか。出すなら、書く余白を空ける。
+    :param hidden: 見せないエリアの名前。そのアイコンも、見せないグループの
+        アイコンも、枠の付かないアイコンと同じに扱う。
+    :returns: ``{"name", "color", "kind", "items", "rect", "edges",
+        "name_place"}`` のマッピングのリスト。``items`` は物の名前のリスト、
+        ``rect`` は枠を囲む ``(x0, y0, x1, y1)``。``edges`` と
+        ``name_place`` は frames.Frame を参照。登録したグループには
+        ``"registered": True`` も付く。並びは矩形の上端・左端の順
+        （読み順）。
     """
+    rule = normalize_grouping(rule)
+    registered = normalize_groups(registered)
     members, boxes, homes, cells = [], [], [], []
     for entry in items_with_xy or ():
         member = _coerce_positioned(entry)
@@ -166,62 +200,77 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
         home = home_of(box, monitors) if monitors else 0
         if home is None:
             continue
+        if monitors:
+            # 端に掛かるアイコンは、見えている所だけを囲む。幅か高さの半分も
+            # 見えない物は、画面の外の物と同じに扱う。
+            view = monitors[home]
+            seen = (max(box[0], view.x), max(box[1], view.y),
+                    min(box[2], view.right), min(box[3], view.bottom))
+            if any(2 * (seen[at + 2] - seen[at]) < box[at + 2] - box[at]
+                   for at in (0, 1)):
+                continue
+            box = seen
         members.append(member)
         boxes.append(box)
         homes.append(home)
         cells.append(cell)
 
-    # 同じモニターの、近い物同士をつなげる（union-find）。
-    parent = list(range(len(members)))
+    def key_of(member, index):
+        """まとめてよい相手を示す値（grouping.clusters の keys）。"""
+        if index is not None:
+            return ("group", index) if registered[index]["enabled"] else None
+        if rule["unit"] == "kind":
+            return "kind", area_for_kind(member.kind, areas).kind
+        return ("near",) if rule["unit"] == "near" else None
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    usual = math.sqrt(DEFAULT_ICON_SIZE[0] * DEFAULT_ICON_SIZE[1])
-    for i, (one, box) in enumerate(zip(members, boxes)):
-        reach = DEFAULT_LINK_DISTANCE * math.sqrt(
-            cells[i][0] * cells[i][1]) / usual
-        for j in range(i + 1, len(members)):
-            other = members[j]
-            if homes[i] == homes[j] and math.hypot(
-                    one.x - other.x, one.y - other.y) <= reach:
-                parent[find(j)] = find(i)
-
-    clusters: dict[int, list[int]] = {}
-    for i in range(len(members)):
-        clusters.setdefault(find(i), []).append(i)
+    keys = [key_of(member, index) for member, index in zip(members, find_groups(
+        [member.name for member in members], registered))]
+    #: モニターごとの、アイコンと枠の間に空けたい余白（実画素）。
+    pads = [round(rule["padding"] * monitor.scale)
+            for monitor in monitors or (_ANYWHERE,)]
+    found = []
+    for indexes, corners in clusters(
+            [(member.x, member.y) for member in members],
+            boxes, cells, homes, keys, [pads[home] for home in homes], rule):
+        kind = _majority_kind([members[i] for i in indexes], areas)
+        key = keys[indexes[0]]
+        if key[0] == "group":
+            group = registered[key[1]]
+            look = {"name": group["name"], "color": group["color"],
+                    "registered": True}
+        else:
+            area = area_for_kind(kind, areas)
+            if area.name in hidden:
+                continue
+            look = {"name": area.name, "color": area.color}
+        found.append((indexes, corners, {
+            **look, "kind": kind, "items": [members[i].name for i in indexes]}))
+    # 自分の枠の縁で、ほかの枠から離れているアイコン。残りは、枠に入って
+    # いない物と、ほかの枠を中に囲むことのある枠の物。
+    safe = {index for indexes, *_rest in found for index in indexes
+            if not may_cover(keys[index], rule)}
 
     groups = []
-    for indexes in clusters.values():
-        cluster = [members[i] for i in indexes]
-        kind = _majority_kind(cluster, areas)
-        area = area_for_kind(kind, areas)
-        x0, y0 = (min(boxes[i][edge] for i in indexes) for edge in (0, 1))
-        x1, y1 = (max(boxes[i][edge] for i in indexes) for edge in (2, 3))
-        pad = DEFAULT_PADDING
-        rect = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
-        if monitors:
-            screen = monitors[homes[indexes[0]]]
-            pad = round(DEFAULT_PADDING * screen.scale)
-            rect = (max(screen.x, x0 - pad), max(screen.y, y0 - pad),
-                    min(screen.right, x1 + pad), min(screen.bottom, y1 + pad))
-        groups.append({
-            "name": area.name,
-            "color": area.color,
-            "kind": kind,
-            "items": [member.name for member in cluster],
-            "rect": rect,
-            "pad": pad,
-        })
+    for home in sorted(set(homes)):
+        here = [(corners, look) for indexes, corners, look in found
+                if homes[indexes[0]] == home]
+        monitor = monitors[home] if monitors else _ANYWHERE
+        frames = lay_frames(
+            [corners for corners, _look in here],
+            [box for index, box in enumerate(boxes)
+             if homes[index] == home and index not in safe],
+            monitor.usable, pads[home], monitor.scale,
+            [_name_width(look["name"]) if names else 0 for _corners, look in here],
+            _bulge(monitor))
+        groups += [{**look, "rect": frame.rect, "edges": frame.edges,
+                    "name_place": frame.name_place}
+                   for (_corners, look), frame in zip(here, frames)]
     groups.sort(key=lambda g: (g["rect"][1], g["rect"][0]))
     return groups
 
 
 def place_on_still(groups, monitors, image_size) -> list:
-    """エリアの矩形を、壁紙のファイルにする画像の中の座標に直す。
+    """エリアの場所を、壁紙のファイルにする画像の中の座標に直す。
 
     Windows は 1 枚の画像を各モニターに 1 回ずつ映すので、画像全体が
     主モニターに当たる。ほかのモニターのエリアは、描くと主モニターの
@@ -230,15 +279,16 @@ def place_on_still(groups, monitors, image_size) -> list:
     screen = next(monitor for monitor in monitors if monitor.primary)
     across = image_size[0] / screen.width
     down = image_size[1] / screen.height
-    placed = []
-    for group in groups:
-        x0, y0, x1, y1 = group["rect"]
-        if home_of(group["rect"], [screen]) is not None:
-            placed.append({**group, "rect": (
-                round((x0 - screen.x) * across), round((y0 - screen.y) * down),
-                round((x1 - screen.x) * across), round((y1 - screen.y) * down),
-            )})
-    return placed
+
+    def moved(place):
+        return tuple(round((value - start) * times) for value, start, times in zip(
+            place, (screen.x, screen.y) * 2, (across, down) * 2))
+
+    return [{**group, "rect": moved(group["rect"]),
+             "edges": tuple((*moved(edge[:2]), *edge[2:])
+                            for edge in group["edges"]),
+             "name_place": group["name_place"] and moved(group["name_place"])}
+            for group in groups if home_of(group["rect"], [screen]) is not None]
 
 
 # ---------------------------------------------------------------------------

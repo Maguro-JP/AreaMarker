@@ -1,9 +1,10 @@
 """Tests for areamarker.render."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from areamarker.render import (
     DEFAULT_CONFIG, draw_panel_text, render_wallpaper,
@@ -117,6 +118,72 @@ class RenderWallpaperTest(unittest.TestCase):
                     draw("Tools", "Editor", **config) != usual, name_seen)
                 self.assertEqual(
                     draw("Apps", "Browser", **config) != usual, item_seen)
+
+    def test_frame_around_the_icons_keeps_its_shape_and_its_name(self):
+        area = {"name": "Apps", "color": "#ff0000", "items": ["Editor"],
+                "rect": (100, 100, 500, 400), "name_place": (300, 200, 500, 224),
+                "edges": ((100, 100, 24, 9), (300, 100, 24, 9), (300, 200, 9, 9),
+                          (500, 200, 24, 9), (500, 400, 24, 9), (100, 400, 24, 9))}
+
+        def draw(**change):
+            return render_wallpaper([{**area, **change}], 800, 600,
+                                    {"items_enabled": False})
+
+        def differs(one, other, box):
+            return one.crop(box).tobytes() != other.crop(box).tobytes()
+
+        empty = render_wallpaper([{"name": "x", "items": []}], 800, 600,
+                                 {"empty_message": "", "empty_submessage": ""})
+        image, unnamed = draw(), draw(name_place=None)
+        for box, seen in (((150, 150, 160, 160), True), ((400, 300, 410, 310), True),
+                          ((400, 120, 480, 180), False)):
+            self.assertEqual(differs(image, empty, box), seen, box)
+        # 名前は、アイコンに重ならない所にだけ書く。
+        self.assertTrue(differs(image, unnamed, (300, 200, 500, 224)))
+        self.assertFalse(differs(image, unnamed, (100, 225, 500, 400)))
+        self.assertFalse(differs(image, unnamed, (100, 100, 300, 224)))
+
+    def test_name_stands_between_the_line_and_the_icons(self):
+        """線の太さに関わらず、名前がアイコンに重ならず、線にも掛からないこと。"""
+        rect = x0, y0, x1, y1 = 100, 100, 500, 400
+        edges = tuple((*corner, 24, 9) for corner in (
+            (x0, y0), (x1, y0), (x1, y1), (x0, y1)))
+        for name, below, width in itertools.product(
+                ("国", "lg"), (False, True), (0, 1, 3, 6, 9, 16)):
+            top, bottom = (y1 - 24, y1) if below else (y0, y0 + 24)
+            look = {"items_enabled": False, "border_enabled": width > 0,
+                    "border_width": max(1, width)}
+            named, bare = (render_wallpaper([{
+                "name": name, "color": "#ff0000", "items": ["x"],
+                "rect": rect, "edges": edges, "name_place": place,
+            }], 800, 600, look) for place in ((x0, top, x1, bottom), None))
+            _l, high, _r, low = ImageChops.difference(named, bare).getbbox()
+            to_line, to_icon = (bottom - low, high - top) if below \
+                else (high - top, bottom - low)
+            with self.subTest(name=name, below=below, width=width):
+                self.assertGreaterEqual(to_icon, 0)
+                self.assertGreaterEqual(low - high, 10)
+                if width < 10:
+                    self.assertGreaterEqual(to_line, width)
+                    self.assertLessEqual(abs(to_line - width - to_icon), 2)
+
+    def test_items_start_below_the_name(self):
+        """名前の余白が広くても、一覧が名前に重ならないこと。"""
+        for band in (24, 48, 80):
+            area = {"name": "Apps", "color": "#ff0000", "items": ["Editor", "Map"],
+                    "rect": (100, 100, 700, 500),
+                    "name_place": (100, 100, 700, 100 + band),
+                    "edges": tuple((x, y, 24, 9) for x, y in (
+                        (100, 100), (700, 100), (700, 500), (100, 500)))}
+            images = [render_wallpaper([{**area, **change}], 800, 600, look)
+                      for change, look in (({}, {}), ({}, {"items_enabled": False}),
+                                           ({"name_place": None},
+                                            {"items_enabled": False}))]
+            both, named, bare = images
+            name = ImageChops.difference(named, bare).getbbox()
+            items = ImageChops.difference(both, named).getbbox()
+            with self.subTest(band=band):
+                self.assertGreaterEqual(items[1], name[3])
 
     def test_items_move_up_when_the_name_is_hidden(self):
         def text_box(**config):
