@@ -8,7 +8,8 @@ grouping … まとめ方
 - horizontal / vertical / diagonal: 横・縦・斜めの隣とつなげるか
 - gap: つなげるときに、間に空いていてよい升目の数（0 は、すぐ隣だけ）
 - singles: 1 個だけのアイコンも囲むか
-- clear: ほかのエリアのアイコンが枠に入らないように、枠を分けるか
+- shape: 枠の形。"fit"（アイコンに沿わせる）/ "box"（いつも四角）
+- clear: "box" のとき、ほかのエリアのアイコンが枠に入らないように分けるか
 - together: 登録したグループを、離れていても 1 つの枠で囲むか
 - padding: アイコンと枠の間の余白（拡大率 100% のときの画素）
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 import re
 
 UNITS = ("near", "kind", "groups")
+SHAPES = ("fit", "box")
 MAX_GAP = 3
 MAX_PADDING = 64
 DEFAULT_GROUP_COLOR = "#FF7A1A"
@@ -35,6 +37,7 @@ DEFAULT_GROUPING = {
     "diagonal": False,
     "gap": 0,
     "singles": True,
+    "shape": "fit",
     "clear": True,
     "together": False,
     "padding": 24,
@@ -46,8 +49,9 @@ def normalize_grouping(raw) -> dict:
     made = dict(DEFAULT_GROUPING)
     if not isinstance(raw, dict):
         return made
-    if raw.get("unit") in UNITS:
-        made["unit"] = raw["unit"]
+    for key, known in (("unit", UNITS), ("shape", SHAPES)):
+        if raw.get(key) in known:
+            made[key] = raw[key]
     for key, usual in DEFAULT_GROUPING.items():
         if isinstance(usual, bool) and isinstance(raw.get(key), bool):
             made[key] = raw[key]
@@ -96,6 +100,36 @@ def group_index(groups) -> dict[str, int]:
     """{アイコンの名前（item_key の形）: グループの番号}。"""
     return {item_key(item): index for index, group in enumerate(groups)
             for item in group["items"]}
+
+
+def _plain(key):
+    """item_key の形の名前から、拡張子を除いた物。拡張子が無ければ None。"""
+    stem, _dot, end = key.rpartition(".")
+    return stem if stem and re.fullmatch(
+        r"(?=.*[a-z])[a-z0-9]{1,8}", end) else None
+
+
+def same_icon(one, other) -> bool:
+    """2 つの名前が、同じアイコンを指すか。拡張子の有無の違いは無視する。"""
+    one, other = item_key(one), item_key(other)
+    return one == other or _plain(one) == other or one == _plain(other)
+
+
+def find_groups(names, groups) -> list:
+    """アイコンの名前ごとに、入っているグループの番号（無ければ None）を返す。
+
+    Windows の設定で拡張子の表示を切り替えると、アイコンの名前も変わる。
+    登録した名前のアイコンが見当たらないときは、拡張子の有無だけが違う物を、
+    そのアイコンとみなす。
+    """
+    listed = group_index(groups)
+    keys = [item_key(name) for name in names]
+    there, missing = set(keys), {}
+    for key, index in listed.items():
+        if key not in there:
+            missing.setdefault(_plain(key) or key, index)
+    return [listed[key] if key in listed
+            else missing.get(key, missing.get(_plain(key))) for key in keys]
 
 
 def _linked(one, other, cell, rule) -> bool:
