@@ -5,9 +5,9 @@ import math
 import random
 import unittest
 
-from areamarker.effect_sim import MODES, AreaPanel, EffectSim
+from areamarker.effect_sim import MODES, AreaPanel, AreaShape, EffectSim
 from areamarker.frames import (
-    bounds_of, box_corners, corners_of, lay_frames, rounded, spaced,
+    bounds_of, box_corners, corners_of, edge_side, lay_frames, rounded, spaced,
 )
 from areamarker.grouping import find_groups, normalize_groups, same_icon
 from areamarker.monitors import Monitor
@@ -22,7 +22,7 @@ def desk(spots, unit=1.0, rng=None, kinds=None, origin=(1, 6)):
     wide, tall = (round(edge * unit) for edge in CELL)
     made = []
     for index, (column, row) in enumerate(spots):
-        x, y = origin[0] + column * wide, origin[1] + row * tall
+        x, y = round(origin[0] + column * wide), round(origin[1] + row * tall)
         height = rng.choice(HEIGHTS) if rng else HEIGHTS[0]
         made.append({
             "name": f"n{index}", "x": x + round(15 * unit), "y": y + 2,
@@ -198,6 +198,54 @@ class FrameTest(unittest.TestCase):
             icons, [screen()], rule={"unit": "kind", "shape": "box"})
         self.assertEqual(sorted(len(one["edges"]) for one in made), [4, 4, 4])
 
+    def test_icons_put_anywhere_give_sound_outlines(self):
+        """手で置いた並びでも、辺がつぶれず、裏返らないこと。"""
+        for number in range(400):
+            rng = random.Random(number)
+            unit = rng.choice((1.0, 1.5))
+            icons = desk([(rng.uniform(-1, 13), rng.uniform(-1, 7.6))
+                          for _ in range(rng.randint(1, 24))], unit, rng)
+            view = screen(unit)
+            made = areas_from_positions(icons, [view], rule={
+                "unit": rng.choice(("near", "kind")), "gap": rng.randint(0, 3),
+                "diagonal": rng.random() < 0.4,
+                "padding": rng.choice((0, 8, 24, 64))})
+            for area in made:
+                corners = [edge[:2] for edge in area["edges"]]
+                ends = corners[1:] + corners[:1]
+                sides = [edge_side(*pair) for pair in zip(corners, ends)]
+                turns = [(after - before) % 4 for before, after in zip(
+                    sides, sides[1:] + sides[:1])]
+                with self.subTest(number=number, items=area["items"]):
+                    self.assertTrue(all(map(math.dist, corners, ends)))
+                    self.assertLessEqual(set(turns), {1, 3})
+                    self.assertEqual(turns.count(1) - turns.count(3), 4)
+                    for mode in MODES:
+                        AreaShape(AreaPanel(
+                            name="", rect=area["rect"], color=(1, 2, 3),
+                            bounds=(0, 0, view.width, view.height), items=("x",),
+                            edges=area["edges"], scale=unit), mode)
+
+    def test_slit_left_by_a_wide_margin_is_filled(self):
+        """余白で細い隙間になる切れ込みは、中が空いていれば埋めること。"""
+        spots = [(3, 1), (3, 2), (4, 2), (5, 2), (5, 1)]
+        for padding, corners in ((24, 8), (64, 4)):
+            made, = areas_from_positions(
+                desk(spots), [screen()], rule={"padding": padding})
+            self.assertEqual(len(made["edges"]), corners)
+        made = areas_from_positions(
+            desk([*spots, (4, 1)], kinds=("app",) * 5 + ("image",)), [screen()],
+            rule={"padding": 64, "unit": "kind"})
+        self.assertEqual(sorted(len(area["edges"]) for area in made), [4, 8])
+
+    def test_small_shifts_do_not_make_steps(self):
+        """升目の幅の 1/4 より細かい段が、左右のどちらにも残らないこと。"""
+        made, = areas_from_positions(
+            desk([(3, 1), (3 + 19 / 78, 2), (3 + 21 / 78, 3)]), [screen()],
+            rule={"padding": 0})
+        xs = sorted({x for x, *_rest in made["edges"]})
+        self.assertEqual(xs, [235, 256, 313, 334])
+
     def test_labels_of_two_lines_do_not_make_steps(self):
         icons = desk([(3, 1), (4, 1), (5, 1)])
         left, top, right, bottom = icons[1]["rect"]
@@ -253,6 +301,35 @@ class FrameTest(unittest.TestCase):
                     self.assertEqual(shared(area["rect"], inner),
                                      size(area["rect"]), (area["rect"], around))
         self.assertGreater(seen, 100)
+
+    def test_one_tight_side_does_not_narrow_the_others(self):
+        """上が詰まっていて段差が無くなっても、ほかの辺の余白は残ること。"""
+        shape = corners_of([(200, 200, 300, 400), (300, 230, 400, 400)])
+        frame, = lay_frames([shape], [(200, 100, 300, 190)], (0, 0, 900, 900), 64)
+        self.assertEqual(frame.edges, (
+            (136, 192, 8, 0), (464, 192, 64, 0), (464, 464, 64, 0),
+            (136, 464, 64, 0)))
+
+    def test_name_avoids_icons_crossed_by_the_edge(self):
+        """手で置いたアイコンの途中を縁が通る辺には、名前を書かないこと。"""
+        def slid(icon, down):
+            left, top, right, bottom = icon["rect"]
+            return {**icon, "name": f"{icon['name']}-{down}", "y": icon["y"] + down,
+                    "rect": (left, top + down, right, bottom + down)}
+
+        mine = desk([(0, 1), (3, 3)])
+        above, below = desk([(1, 0), (2, 4)])
+        above, below = slid(above, 48), slid(below, -53)
+        registered = [{"name": "仕事", "items": ["n0", "n1"]}]
+        for others, place in (((), (0, 80, 337, 104)),
+                              ((above,), (0, 370, 337, 394)),
+                              ((below,), (0, 80, 337, 104)),
+                              ((above, below), None)):
+            whole, = (area for area in areas_from_positions(
+                [*mine, *others], [screen()], rule={"together": True},
+                registered=registered) if area.get("registered"))
+            with self.subTest(others=len(others)):
+                self.assertEqual(whole["name_place"], place)
 
     def test_frame_inside_another_stays_clear_of_its_border(self):
         shapes = [box_corners((200, 200, 500, 500)),

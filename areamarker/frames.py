@@ -262,7 +262,20 @@ def _name_gap(gap, unit) -> tuple:
     return round(_SPACE * unit), round(_BESIDE_NAME * unit)
 
 
-def _place_names(loops, facing, widths, pad, unit) -> None:
+def _crossed(edge, uprights, touch) -> bool:
+    """横の辺が、別の枠やアイコンの途中を通っているか。
+
+    uprights は、画面の上の縦の辺の全部。
+    """
+    return any(
+        other.low + touch < edge.at < other.high - touch
+        and (edge.low - touch <= other.at < edge.high - touch
+             if other.side == LEFT else
+             edge.low + touch < other.at <= edge.high + touch)
+        for other in uprights if other.frame != edge.frame)
+
+
+def _place_names(loops, facing, widths, uprights, pad, unit) -> None:
     """枠ごとに、名前を書く辺を 1 本選ぶ。書ける余白が無ければ選ばない。
 
     widths は、文字の高さを 1 としたときの名前の幅。0 なら名前を出さない。
@@ -272,6 +285,7 @@ def _place_names(loops, facing, widths, pad, unit) -> None:
         against.setdefault(id(one), []).append((gap, other))
         against.setdefault(id(other), []).append((gap, one))
     usual, clear = round(_USUAL_NAME * unit), round(_CLEAR * unit)
+    touch = round(_TOUCH * unit)
     for loop, width in sorted(zip(loops, widths), key=lambda pair: (
             min(edge.at for edge in pair[0] if edge.side == TOP),
             min(edge.at for edge in pair[0] if edge.side == LEFT))):
@@ -285,7 +299,7 @@ def _place_names(loops, facing, widths, pad, unit) -> None:
                 height = min(height, gap - (
                     clear if other.frame is None else
                     between + (min(usual, other.grow) if other.named else least)))
-            if height < _LEAST_NAME * unit:
+            if height < _LEAST_NAME * unit or _crossed(edge, uprights, touch):
                 continue
             size = min(height, usual)
             at = loop.index(edge)
@@ -312,17 +326,34 @@ def _grown_corners(loop) -> list:
     return [_corner(before, edge) for before, edge in zip(loop[-1:] + loop, loop)]
 
 
-def _untwisted(loop) -> list:
-    """広げたあとの角。段差より大きく広げて裏返る辺があれば、幅をそろえる。"""
-    corners = _grown_corners(loop)
-    for (x0, y0), (x1, y1), edge in zip(corners, corners[1:] + corners[:1], loop):
-        ahead = {TOP: x1 - x0, RIGHT: y1 - y0, BOTTOM: x0 - x1, LEFT: y0 - y1}
-        if ahead[edge.side] <= 0:
-            least = min(edge.grow for edge in loop)
-            for edge in loop:
-                edge.grow = least
-            return _grown_corners(loop)
-    return corners
+def _untwist(loop) -> None:
+    """段差より大きく広げて裏返る所は、段差が無くなる幅まで、広い方を狭める。"""
+    at = 0
+    while at < len(loop):
+        before, edge, after = loop[at - 1], loop[at], loop[(at + 1) % len(loop)]
+        over = (before.grown - after.grown) * (
+            1 if edge.side in (TOP, RIGHT) else -1)
+        at += 1
+        if over > 0 and before.side == after.side:
+            max(before, after, key=lambda one: one.grow).grow -= over
+            at = 0              # 狭めた辺の、反対の端も見直す
+
+
+def _joined(loop, corners) -> tuple:
+    """Frame の edges。段差が無くなって 1 直線になった辺は、1 本にする。"""
+    made = []
+    for edge, start, end in zip(loop, corners, corners[1:] + corners[:1]):
+        if start == end:
+            continue
+        if made and made[-1][0] == edge.side:
+            side, start, *around = made.pop()
+            made.append((side, start, *map(min, around, (edge.grow, edge.room))))
+        else:
+            made.append((edge.side, start, edge.grow, edge.room))
+    if made[0][0] == made[-1][0]:       # 最初の辺が、最後の辺の続き
+        side, start, *around = made.pop()
+        made[0] = (side, start, *map(min, around, made[0][2:]))
+    return tuple((*start, *around) for _side, start, *around in made)
 
 
 def _nested(boxes, shapes) -> list:
@@ -383,7 +414,8 @@ def lay_frames(shapes, loose, screen, pad, unit=1.0, widths=None, bulge=0) -> li
     for gap, one, other in facing:
         if one.side == RIGHT:
             _settle(one, other, gap - between(one, other), "grow")
-    _place_names(loops, facing, widths or [0] * len(loops), pad, unit)
+    _place_names(loops, facing, widths or [0] * len(loops),
+                 [edge for edge in edges if edge.side in (LEFT, RIGHT)], pad, unit)
     for gap, one, other in facing:
         if one.side != BOTTOM:
             continue
@@ -412,8 +444,8 @@ def lay_frames(shapes, loose, screen, pad, unit=1.0, widths=None, bulge=0) -> li
                 around[edge.side] - edge.at) - space)
             edge.grow = min(edge.grow, edge.room)
 
-    grown = [_untwisted(loop) for loop in loops]
     for loop in loops:
+        _untwist(loop)
         for edge in loop:
             edge.room = min(bulge, max(0, edge.room - edge.grow))
     for gap, one, other in facing:
@@ -427,16 +459,14 @@ def lay_frames(shapes, loose, screen, pad, unit=1.0, widths=None, bulge=0) -> li
                     max(0, wide, tall), "room")
 
     made = []
-    for loop, corners in zip(loops, grown):
-        place = None
+    for loop in loops:
+        corners, place = _grown_corners(loop), None
         for edge, start, end in zip(loop, corners, corners[1:] + corners[:1]):
             # 隣の枠を離したために低くなった余白には、名前を書かない。
             if edge.named and edge.grow >= _LEAST_NAME * unit:
                 place = (min(start[0], end[0]), min(edge.at, edge.grown),
                          max(start[0], end[0]), max(edge.at, edge.grown))
-        made.append(Frame(tuple(
-            (*corner, edge.grow, edge.room)
-            for corner, edge in zip(corners, loop)), place))
+        made.append(Frame(_joined(loop, corners), place))
     return made
 
 

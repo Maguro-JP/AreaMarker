@@ -179,7 +179,7 @@ class RealRectTest(unittest.TestCase):
 
     def test_only_the_part_on_the_monitor_is_enclosed(self):
         """端に掛かるアイコンでも、枠と名前が見える所に収まること。"""
-        for x, y in ((-30, 300), (1890, 300), (300, 1040), (-30, -40)):
+        for x, y in ((-20, 300), (1890, 300), (300, 1030), (-20, -40)):
             bent = [icon("a", x, y), icon("b", x, y + 110), icon("c", x + 90, y + 110)]
             for icons in (bent[:1], bent):
                 group, *rest = areas_from_positions(icons, [self.MAIN])
@@ -190,6 +190,15 @@ class RealRectTest(unittest.TestCase):
                         self.assertTrue(0 <= left <= 1920 and 0 <= top <= 1080)
                     left, _top, right, _bottom = group["name_place"]
                     self.assertTrue(0 <= left < right <= 1920)
+
+    def test_icon_seen_less_than_half_is_left_out(self):
+        """端に少しだけ見えるアイコンに、つぶれた枠を付けないこと。"""
+        for x, y in ((1932, 300), (1910, 300), (-55, 300), (300, 1079),
+                     (300, -60), (1932, 1079)):
+            with self.subTest(x=x, y=y):
+                made, = areas_from_positions(
+                    [icon("a", x, y), icon("b", 900, 500)], [self.MAIN])
+                self.assertEqual(made["items"], ["b"])
 
     def test_icon_outside_every_monitor_is_left_out(self):
         self.assertEqual(

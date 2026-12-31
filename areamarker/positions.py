@@ -201,10 +201,15 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
         if home is None:
             continue
         if monitors:
-            # 端に掛かるアイコンは、見えている所だけを囲む。
+            # 端に掛かるアイコンは、見えている所だけを囲む。幅か高さの半分も
+            # 見えない物は、画面の外の物と同じに扱う。
             view = monitors[home]
-            box = (max(box[0], view.x), max(box[1], view.y),
-                   min(box[2], view.right), min(box[3], view.bottom))
+            seen = (max(box[0], view.x), max(box[1], view.y),
+                    min(box[2], view.right), min(box[3], view.bottom))
+            if any(2 * (seen[at + 2] - seen[at]) < box[at + 2] - box[at]
+                   for at in (0, 1)):
+                continue
+            box = seen
         members.append(member)
         boxes.append(box)
         homes.append(home)
@@ -220,10 +225,13 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
 
     keys = [key_of(member, index) for member, index in zip(members, find_groups(
         [member.name for member in members], registered))]
+    #: モニターごとの、アイコンと枠の間に空けたい余白（実画素）。
+    pads = [round(rule["padding"] * monitor.scale)
+            for monitor in monitors or (_ANYWHERE,)]
     found = []
     for indexes, corners in clusters(
             [(member.x, member.y) for member in members],
-            boxes, cells, homes, keys, rule):
+            boxes, cells, homes, keys, [pads[home] for home in homes], rule):
         kind = _majority_kind([members[i] for i in indexes], areas)
         key = keys[indexes[0]]
         if key[0] == "group":
@@ -251,8 +259,7 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
             [corners for corners, _look in here],
             [box for index, box in enumerate(boxes)
              if homes[index] == home and index not in safe],
-            monitor.usable, round(rule["padding"] * monitor.scale),
-            monitor.scale,
+            monitor.usable, pads[home], monitor.scale,
             [_name_width(look["name"]) if names else 0 for _corners, look in here],
             _bulge(monitor))
         groups += [{**look, "rect": frame.rect, "edges": frame.edges,

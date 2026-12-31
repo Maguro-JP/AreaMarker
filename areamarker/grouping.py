@@ -41,6 +41,8 @@ _TOUCH = 0.1
 #: これより狭い切れ込みは、余白を付けると線の隙間にしか見えないので埋める
 #: （升目の幅と高さを 1 とする）。
 _NOTCH = 0.6
+#: 両側に余白を付けたあとの隙間が、これより狭くなる切れ込みも埋める（同じく）。
+_SLIT = 0.15
 
 DEFAULT_GROUPING = {
     "unit": "near",
@@ -196,9 +198,9 @@ def _holds(rect, box) -> bool:
 class _Desk:
     """1 回のまとめに使う、アイコンの並び。範囲から矩形を探せる。"""
 
-    def __init__(self, places, boxes, cells, homes, keys):
+    def __init__(self, places, boxes, cells, homes, keys, pads):
         self.places, self.boxes, self.cells = places, boxes, cells
-        self.homes, self.keys = homes, keys
+        self.homes, self.keys, self.pads = homes, keys, pads
         #: 矩形の重なりを、触れているだけとみなす幅。
         self.touch = _TOUCH * min((cell[0] for cell in cells), default=0)
         self._order = sorted(range(len(boxes)), key=lambda i: boxes[i][0])
@@ -373,22 +375,24 @@ def _links(desk, rule, walls) -> dict:
     return links
 
 
-def _even(values, near, pick) -> dict:
-    """near より近い値どうしを pick（min か max）でそろえる、置き換えの表。"""
-    table, run = {}, []
-    for value in sorted(values):
-        if run and value - run[0] > near:
-            table.update(dict.fromkeys(run, pick(run)))
-            run = []
-        run.append(value)
-    table.update(dict.fromkeys(run, pick(run)))
+def _even(values, near, largest) -> dict:
+    """near より近い値どうしをそろえる、置き換えの表。
+
+    largest なら大きい方に、そうでなければ小さい方にそろえる。そろえたあとの
+    値どうしは、near より離れている。
+    """
+    table, line = {}, None
+    for value in sorted(values, reverse=largest):
+        if line is None or abs(value - line) > near:
+            line = value
+        table[value] = line
     return table
 
 
 def _evened(rects, cell) -> list:
     """文字の行数や置き方の少しの違いで縁が段にならないよう、線をそろえる。"""
-    tables = [_even({rect[at] for rect in rects}, 0.25 * cell[at % 2],
-                    max if at > 1 else min) for at in range(4)]
+    tables = [_even({rect[at] for rect in rects}, 0.25 * cell[at % 2], at > 1)
+              for at in range(4)]
     return [tuple(table[edge] for table, edge in zip(tables, rect))
             for rect in rects]
 
@@ -429,7 +433,8 @@ def _fitted(part, desk, links) -> list[_Piece]:
     plain = [boxes[i] for i in part] + [
         rect for i in part for j, route in links[i].items()
         if i < j and j in inside for rect in route]
-    cell = desk.cells[part[0]]
+    cell, pad = desk.cells[part[0]], desk.pads[part[0]]
+    widths = [max(_NOTCH * edge, _SLIT * edge + 2 * pad) for edge in cell]
     around = [_middle(boxes[k]) for k in desk.under(bounds_of(plain), home)
               if k not in inside]
 
@@ -443,8 +448,7 @@ def _fitted(part, desk, links) -> list[_Piece]:
         whole, closed = rects, corners
         while closed is not None:
             rects, corners = whole, closed
-            thin = [rect for rect in notches(
-                corners, _NOTCH * cell[0], _NOTCH * cell[1]) if clear(rect)]
+            thin = [rect for rect in notches(corners, *widths) if clear(rect)]
             whole = rects + thin
             closed = corners_of(whole, around) if thin else None
         return [_Piece(part, rects, plain, corners)]
@@ -479,16 +483,17 @@ def may_cover(key, rule) -> bool:
     return _one_frame(key, rule) or rule["shape"] == "box" and not rule["clear"]
 
 
-def clusters(places, boxes, cells, homes, keys, rule) -> list[tuple]:
+def clusters(places, boxes, cells, homes, keys, pads, rule) -> list[tuple]:
     """アイコンをエリアごとに分け、(番号の並び, 覆う形) の並びを返す。
 
     places は左上の座標、boxes は絵と文字の矩形、cells は升目の大きさ、
     homes は載っているモニター。keys はまとめてよい相手を示す値で、同じ値の
     物どうしだけをつなげる。None は、どのエリアにも入れない物。登録した
-    グループの key は ("group", 番号) とする。覆う形は、右回りの角の並び
-    （frames.corners_of を参照）で、余白はまだ付いていない。
+    グループの key は ("group", 番号) とする。pads は、あとで付ける余白。
+    覆う形は、右回りの角の並び（frames.corners_of を参照）で、余白はまだ
+    付いていない。
     """
-    desk = _Desk(places, boxes, cells, homes, keys)
+    desk = _Desk(places, boxes, cells, homes, keys, pads)
 
     def one_frame(indexes):
         return _one_frame(keys[indexes[0]], rule)
