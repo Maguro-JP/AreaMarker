@@ -40,6 +40,26 @@ def grab(widget, path=None):
     return image.convert("RGB")
 
 
+def _register_group(root, window, out):
+    """グループを作り、デスクトップのアイコンを全て入れて、その内容を返す。"""
+    window.show_page("group")
+    page = window.pages["group"]
+    page.add()
+    for index in range(len(page.free)):
+        page.others.choose(index)
+    names = list(page.free)
+    print(f"desktop icons {names}", flush=True)
+    if names:
+        page.put()
+    page.one["name"].set("Smoke")
+    pump(root, SETTLE)
+    page.frame.see(page.put_button)
+    pump(root, SETTLE)
+    grab(root, out / "settings-group-registered.png")
+    return {"name": "Smoke", "color": page.one["color"].get(),
+            "enabled": True, "items": names}
+
+
 def check(root, window, config, out):
     """見つけた問題の一覧を返す。"""
     problems = []
@@ -61,12 +81,18 @@ def check(root, window, config, out):
             window._shown.convert("RGB"), first.convert("RGB")
             ).getbbox() is None:
         problems.append("見本の泡が動いていません")
+    group = _register_group(root, window, out)
     if not window.save():
         problems.append("保存できません")
     pump(root, SETTLE)
     saved = load_config(config)
     if saved["name_enabled"] or saved["animated_effect"] != "bubble":
         problems.append("選んだ内容が保存されていません")
+    if saved["groups"] != [group]:
+        problems.append(f"グループが保存されていません: {saved['groups']}")
+    if saved["grouping"]["horizontal"] is not True \
+            or saved["grouping"]["diagonal"] is not False:
+        problems.append("つなげる向きの既定が違います")
     grab(root, out / "settings-saved.png")
     return problems
 

@@ -595,6 +595,13 @@ class PagesTest(WindowTestCase):
                      *(f"area.{a.name}" for a in settings.DEFAULT_AREAS),
                      "fill_enabled", "area_opacity", "border_enabled",
                      "border_color", "border_width", "border_opacity"),
+            "group": ("group.unit", "group.horizontal", "group.vertical",
+                      "group.diagonal", "group.gap", "groups", "group.add",
+                      "group.remove", "group.together", "group.name",
+                      "group.color", "group.enabled", "group.members",
+                      "group.take", "group.others", "group.put",
+                      "group.reload", "group.singles", "group.clear",
+                      "group.padding"),
             "photo": ("photo.enabled", "photo.folder", "photo.folder.clear",
                       "photo.images", "photo.add", "photo.remove",
                       "photo.order", "photo.interval", "photo.transition",
@@ -778,6 +785,84 @@ class PagesTest(WindowTestCase):
                          if chart.type(item) == "image"]
                 self.assertEqual(len(shown), 3)
                 self.assertLessEqual(set(shown), set(alive))
+
+        self.open(inspect)
+
+    def test_icons_can_be_registered_to_a_named_group(self):
+        def inspect(window):
+            names = ["Alpha", "Beta", "Gamma"]
+            with patch.object(settings, "desktop_icon_names", lambda: names):
+                window.show_page("group")
+                page = window.pages["group"]
+                self.assertFalse(window.dirty)
+                self.find(window, "group.add").invoke()
+                self.find(window, "group.others").choose(0)
+                self.find(window, "group.others").choose(2)
+                self.find(window, "group.put").invoke()
+                self.assertEqual(page.others.items, ["Beta"])
+                self.find(window, "group.name").choose("Work")
+                page.one["color"].set("#123456")
+                self.find(window, "group.diagonal").invoke()
+                window.root.update()
+                self.assertTrue(window.save())
+                self.assertEqual(self.saved()["groups"], [
+                    {"name": "Work", "color": "#123456", "enabled": True,
+                     "items": ["Alpha", "Gamma"]}])
+                self.assertTrue(self.saved()["grouping"]["diagonal"])
+                # 入れた物は外せて、グループごと消しても元に戻せる。
+                self.find(window, "group.members").choose(0)
+                self.find(window, "group.take").invoke()
+                self.assertEqual(page.groups[0]["items"], ["Gamma"])
+                self.find(window, "group.remove").invoke()
+                self.assertEqual(page.groups, [])
+                window.root.update()
+                window.status.button.invoke()
+                self.assertEqual(page.groups[0]["items"], ["Gamma"])
+
+        self.open(inspect)
+
+    def test_a_group_needs_a_name_of_its_own(self):
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names", list):
+                window.show_page("group")
+                page = window.pages["group"]
+                page.add()
+                page.add()
+                self.assertEqual([group["name"] for group in page.groups],
+                                 ["グループ 1", "グループ 2"])
+                for wrong in ("", "グループ 1"):
+                    page.one["name"].set(wrong)
+                    self.assertFalse(window.save())
+                    self.assertTrue(page.name.error)
+                    page.list.choose(0)
+                    self.assertEqual(page.at, 1)    # 直すまで移らない
+                page.one["name"].set("Work")
+                self.assertTrue(window.save())
+                self.assertEqual([group["name"] for group in self.saved()["groups"]],
+                                 ["グループ 1", "Work"])
+
+        self.open(inspect)
+
+    def test_sample_follows_the_way_of_grouping(self):
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names", list):
+                window.show_page("group")
+
+            def frames():
+                window.root.update()
+                return {"".join(group["items"]): group["name"] for group in
+                        window.preview._desk._colored(window.sample_cfg)}
+
+            page = window.pages["group"]
+            self.assertIn("ab", frames())
+            page.v["diagonal"].set(True)
+            self.assertIn("abcd", frames())
+            page.v["diagonal"].set(False)
+            page.v["unit"].set("groups")
+            self.assertEqual(frames(), {})
+            page.add()
+            page.v["together"].set(True)
+            self.assertEqual(frames(), {"efg": "グループ 1"})
 
         self.open(inspect)
 

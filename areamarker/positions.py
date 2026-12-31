@@ -20,13 +20,16 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from . import dpi as _dpi
 from .areas import DEFAULT_AREAS, area_for_kind
+from .grouping import (
+    DEFAULT_GROUPING, clusters, group_index, item_key, normalize_grouping,
+    normalize_groups, spread_apart,
+)
 from .monitors import home_of
 from .scan import KIND_OTHER
 
@@ -37,12 +40,8 @@ __all__ = [
     "place_on_still",
 ]
 
-#: 標準の間隔（DEFAULT_ICON_SIZE）で並ぶアイコン同士を「近い」とみなす、
-#: 左上から左上までの距離（ピクセル）。実際の間隔に比例して伸び縮みする。
-DEFAULT_LINK_DISTANCE = 180
-
 #: エリア矩形に付ける既定の余白（ピクセル、拡大率 100% のとき）。
-DEFAULT_PADDING = 24
+DEFAULT_PADDING = DEFAULT_GROUPING["padding"]
 
 #: 矩形を読めないアイコン 1 個が占める大きさ (幅, 高さ)。文字を含む、
 #: 標準的な升目の寸法（拡大率 100% のとき）。
@@ -138,8 +137,9 @@ def _box_of(member, cell) -> tuple:
     return left, top, right, min(bottom, max(top, member.y) + cell[1])
 
 
-def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
-    """アイコンを近さでまとめ、矩形つきのエリア一覧を返す。
+def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
+                         rule=None, registered=()):
+    """アイコンを隣どうしでまとめ、矩形つきのエリア一覧を返す。
 
     :param items_with_xy: 座標を持つ物の集まり（:func:`_coerce_positioned`
         が受け付ける形）。
@@ -147,12 +147,19 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
         ごとにまとめ、矩形もそのモニターの中に収める。どのモニターにも
         載っていないアイコンは見えていないので除く。
     :param areas: エリア定義（名前と色の決定に使う）。
+    :param rule: まとめ方（grouping.normalize_grouping が受け付ける形）。
+    :param registered: 登録したグループ（grouping.normalize_groups が
+        受け付ける形）。入っているアイコンは、同じグループの物とだけまとめる。
     :returns: ``{"name", "color", "kind", "items", "rect", "pad"}`` の
         マッピングのリスト。``items`` は物の名前のリスト、``rect`` は
-        ``(x0, y0, x1, y1)``、``pad`` はアイコンの上に空けた余白。
+        ``(x0, y0, x1, y1)``、``pad`` は名前を書ける余白の高さ。登録した
+        グループには ``"registered": True`` と ``"enabled"`` も付く。
         並びは矩形の上端・左端の順（読み順）。
     """
-    members, boxes, homes, cells = [], [], [], []
+    rule = normalize_grouping(rule)
+    registered = normalize_groups(registered)
+    listed = group_index(registered)
+    members, boxes, homes, cells, keys = [], [], [], [], []
     for entry in items_with_xy or ():
         member = _coerce_positioned(entry)
         scale = 1.0
@@ -170,51 +177,53 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS):
         boxes.append(box)
         homes.append(home)
         cells.append(cell)
+        index = listed.get(item_key(member.name))
+        keys.append(("group", index) if index is not None
+                    else None if rule["unit"] == "groups"
+                    else ("kind", area_for_kind(member.kind, areas).kind)
+                    if rule["unit"] == "kind" else ("near",))
 
-    # 同じモニターの、近い物同士をつなげる（union-find）。
-    parent = list(range(len(members)))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    usual = math.sqrt(DEFAULT_ICON_SIZE[0] * DEFAULT_ICON_SIZE[1])
-    for i, (one, box) in enumerate(zip(members, boxes)):
-        reach = DEFAULT_LINK_DISTANCE * math.sqrt(
-            cells[i][0] * cells[i][1]) / usual
-        for j in range(i + 1, len(members)):
-            other = members[j]
-            if homes[i] == homes[j] and math.hypot(
-                    one.x - other.x, one.y - other.y) <= reach:
-                parent[find(j)] = find(i)
-
-    clusters: dict[int, list[int]] = {}
-    for i in range(len(members)):
-        clusters.setdefault(find(i), []).append(i)
+    found = clusters([(member.x, member.y) for member in members],
+                     boxes, cells, homes, keys, rule)
+    # 見せないグループは、ほかの枠の余白を削らないように、ここで除く。
+    found = [indexes for indexes in found
+             if keys[indexes[0]][0] != "group"
+             or registered[keys[indexes[0]][1]]["enabled"]]
+    bares = [tuple(edge(boxes[i][at] for i in indexes)
+                   for at, edge in enumerate((min, min, max, max)))
+             for indexes in found]
+    where = [homes[indexes[0]] for indexes in found]
+    pads = [round(rule["padding"] * (monitors[home].scale if monitors else 1))
+            for home in where]
+    rects = spread_apart(bares, [
+        (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+        for (x0, y0, x1, y1), pad in zip(bares, pads)], where)
 
     groups = []
-    for indexes in clusters.values():
+    for indexes, bare, home, rect in zip(found, bares, where, rects):
         cluster = [members[i] for i in indexes]
         kind = _majority_kind(cluster, areas)
-        area = area_for_kind(kind, areas)
-        x0, y0 = (min(boxes[i][edge] for i in indexes) for edge in (0, 1))
-        x1, y1 = (max(boxes[i][edge] for i in indexes) for edge in (2, 3))
-        pad = DEFAULT_PADDING
-        rect = (x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+        key = keys[indexes[0]]
+        above, below = bare[1] - rect[1], rect[3] - bare[3]
         if monitors:
-            screen = monitors[homes[indexes[0]]]
-            pad = round(DEFAULT_PADDING * screen.scale)
-            rect = (max(screen.x, x0 - pad), max(screen.y, y0 - pad),
-                    min(screen.right, x1 + pad), min(screen.bottom, y1 + pad))
+            screen = monitors[home]
+            rect = (max(screen.x, rect[0]), max(screen.y, rect[1]),
+                    min(screen.right, rect[2]), min(screen.bottom, rect[3]))
+        if key[0] == "group":
+            group = registered[key[1]]
+            look = {"name": group["name"], "color": group["color"],
+                    "registered": True, "enabled": True}
+        else:
+            area = area_for_kind(kind, areas)
+            look = {"name": area.name, "color": area.color}
         groups.append({
-            "name": area.name,
-            "color": area.color,
+            **look,
             "kind": kind,
             "items": [member.name for member in cluster],
             "rect": rect,
-            "pad": pad,
+            "pad": max(above, below),
+            # 上の余白を削ったときは、広い方の下に名前を書く。
+            "name_below": below > above,
         })
     groups.sort(key=lambda g: (g["rect"][1], g["rect"][0]))
     return groups

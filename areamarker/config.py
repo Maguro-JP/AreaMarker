@@ -31,6 +31,9 @@
   outline_alpha 200/255 相当）
 - areas: エリア名 -> {"enabled": 真偽値, "color": "#RRGGBB"} の上書き。
   enabled が false のエリアは描かない
+- grouping: アイコンのまとめ方の節（unit / horizontal / vertical / diagonal /
+  gap / singles / clear / together / padding。詳細は grouping モジュール）
+- groups: 登録したグループの並び（name / color / enabled / items）
 - photoframe: フォトフレーム設定の節（enabled / source_folder / images /
   order / interval / transition / transition_seconds / fit / per_image。
   詳細は photoframe モジュール）
@@ -46,6 +49,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from .grouping import normalize_grouping, normalize_groups
 from .photoframe import default_photoframe, normalize_photoframe
 
 CONFIG_FILENAME = "areamarker.json"
@@ -112,6 +116,8 @@ def default_config() -> dict:
         "border_width": DEFAULT_BORDER_WIDTH,
         "border_opacity": DEFAULT_BORDER_OPACITY,
         "areas": {},
+        "grouping": normalize_grouping(None),
+        "groups": [],
         "photoframe": default_photoframe(),
         "widgets": _default_widgets(),
     }
@@ -250,6 +256,8 @@ def load_config(path=None) -> dict:
     if border_opacity is not None:
         cfg["border_opacity"] = border_opacity
     cfg["areas"] = _area_overrides(data)
+    cfg["grouping"] = normalize_grouping(data.get("grouping"))
+    cfg["groups"] = normalize_groups(data.get("groups"))
     cfg["photoframe"] = normalize_photoframe(data.get("photoframe"))
     cfg["widgets"] = _normalize_widgets(data.get("widgets"))
     return cfg

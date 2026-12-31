@@ -179,6 +179,8 @@ ICONS: dict[str, tuple] = {
               ("d", 15.5, 8.5)),
     "photoframe": (("r", 2, 4, 22, 20), ("r", 6, 8, 18, 16)),
     "video": (("r", 3, 5, 21, 19), ("p", 10, 9, 15, 12, 10, 15)),
+    "group": (("r", 2, 3, 22, 21), ("r", 5, 7, 11, 13), ("r", 13, 7, 19, 13),
+              ("l", 6, 17, 18, 17)),
     "widget": (("r", 3, 3, 10, 13), ("r", 14, 3, 21, 9),
                ("r", 14, 13, 21, 21), ("r", 3, 17, 10, 21)),
     "monitor": (("r", 2, 4, 22, 16), ("l", 12, 16, 12, 20),
@@ -2163,13 +2165,14 @@ class ListBox(_Framed):
     """1 つを選ぶ一覧。中身の部品は listbox で触れる。
 
     幅に入らない行は、中ほどを「…」で省いて見せる。items は省く前の文。
-    on_select は、使う人が選び直したときに引数なしで呼ぶ。
+    on_select は、使う人が選び直したときに引数なしで呼ぶ。many なら、押した行を
+    いくつでも選べ、選んだ行は chosen で分かる。
     """
 
     def __init__(self, parent, items=(), *, rows: int = 5, empty_text: str = "",
-                 on_select=None, ui_id: str | None = None):
+                 on_select=None, many: bool = False, ui_id: str | None = None):
         super().__init__(parent, FIELD, BORDER)
-        self.on_select = on_select
+        self.on_select, self.many = on_select, many
         self._items: list[str] = []
         self._room = 0
         self.listbox = tk.Listbox(
@@ -2178,6 +2181,10 @@ class ListBox(_Framed):
             fg=TEXT, selectbackground=SELECTED, selectforeground=TEXT,
             disabledforeground=DISABLED, exportselection=False,
             selectborderwidth=0)
+        if many:
+            # 選ぶ行と、キーで動く行が別になるので、今いる行に下線を付ける。
+            self.listbox.configure(selectmode="multiple",
+                                   activestyle="underline")
         self._hold(self.listbox)
         self._empty = Text(self, empty_text, "helper")
         self.listbox.bind("<<ListboxSelect>>", self._selected)
@@ -2194,6 +2201,11 @@ class ListBox(_Framed):
     def index(self) -> int | None:
         chosen = self.listbox.curselection()
         return int(chosen[0]) if chosen else None
+
+    @property
+    def chosen(self) -> list[int]:
+        """選んである行の全部。"""
+        return [int(index) for index in self.listbox.curselection()]
 
     def set_items(self, items, index: int | None = None) -> None:
         """中身を入れ替え、index の行を選ぶ。on_select は呼ばない。"""
@@ -2224,9 +2236,11 @@ class ListBox(_Framed):
         room = event.width - self.theme.px(4)
         if event.width > 1 and room != self._room:
             self._room = room
-            index, top = self.index, self.listbox.yview()[0]
+            chosen, top = self.chosen, self.listbox.yview()[0]
             self._fill()
-            self.select(index)
+            self.select(None)
+            for index in chosen:
+                self.listbox.selection_set(index)
             self.listbox.yview_moveto(top)
 
     def select(self, index: int | None) -> None:
@@ -2241,7 +2255,10 @@ class ListBox(_Framed):
         if not 0 <= index < self.listbox.size():
             raise ValueError(f"その行はありません: {index}")
         if str(self.listbox.cget("state")) != "disabled":
-            self.select(index)
+            if self.many:
+                self.listbox.selection_set(index)
+            else:
+                self.select(index)
             self._selected()
 
     def set_enabled(self, enabled: bool) -> None:
@@ -2253,7 +2270,8 @@ class ListBox(_Framed):
 
     def _start_somewhere(self, _event):
         # キーボードで入ったとき、どの行にいるかが見えるようにする。
-        if self.theme.keyboard and self.index is None and self.listbox.size():
+        if (self.theme.keyboard and not self.many and self.index is None
+                and self.listbox.size()):
             self.choose(0)
 
 

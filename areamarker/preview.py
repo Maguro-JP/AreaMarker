@@ -30,8 +30,9 @@ from . import wallpaper as _wallpaper
 from .animated_effects import (
     AreaLayer, EffectScene, LayerPainter, Picture, ScreenLayout, area_layer,
 )
-from .areas import area_for_kind
+from .areas import DEFAULT_AREAS, area_for_kind
 from .d2d import IDENTITY
+from .grouping import normalize_grouping, normalize_groups
 from .monitors import Monitor, list_monitors
 from .positions import DEFAULT_ICON_SIZE, areas_from_positions
 from .scan import (
@@ -64,9 +65,23 @@ _MORE_ICONS = (
     ("g", KIND_ARCHIVE, 482, 60),
     ("h", KIND_OTHER, 560, 254), ("i", KIND_OTHER, 636, 254),
 )
+#: まとめ方の違いが見える並び。横・縦・斜めの隣と、1 マス空いた物がある。
+_GROUP_ICONS = (
+    ("a", KIND_APP, 40, 34), ("b", KIND_APP, 136, 34),
+    ("c", KIND_APP, 232, 154), ("d", KIND_DOCUMENT, 328, 154),
+    ("e", KIND_IMAGE, 472, 34), ("f", KIND_IMAGE, 472, 154),
+    ("g", KIND_FOLDER, 664, 154), ("h", KIND_FOLDER, 664, 274),
+    ("i", KIND_OTHER, 40, 274),
+)
+#: その並びの升目。本物のデスクトップのように、アイコンの間を空ける。
+_GROUP_CELL = (96, 120)
+#: 見本で、登録したグループに入っていることにするアイコン。本物の名前は
+#: 見本に無いので、上から順のグループに、この組を割り当てる。
+_GROUP_MEMBERS = (("e", "f", "g"), ("a", "b"), ("c", "d"))
 #: 見本の並び。icons と more はアイコンを囲むふだんのエリアで、載る種類が違う。
+#: group は、まとめ方と登録したグループの違いが見える並び。
 #: list は、アイコンの場所を使わず種類別に並べ、中身の一覧も描く。
-ARRANGEMENTS = ("icons", "more", "list")
+ARRANGEMENTS = ("icons", "more", "group", "list")
 #: list に並べるエリア: (種類, 中の物の名前)。
 _LISTED = ((KIND_APP, ("ゲーム", "表計算", "地図", "音楽")),
            (KIND_DOCUMENT, ("日記", "見積もり", "予定表")),
@@ -633,19 +648,15 @@ class _Desk:
         self.canvas = Canvas(
             self.size, zoom, min(_FINE, max(2, round(_FINE / scale))))
         self.arrangement = "icons"
-        self._groups = {
-            name: areas_from_positions(
-                [{"name": icon, "kind": kind, "x": x, "y": y}
-                 for icon, kind, x, y in shown], [self.monitor])
-            for name, shown in (("icons", icons), ("more", _MORE_ICONS))}
-        self._groups["list"] = [
+        self._listed = [
             {"name": area.name, "color": area.color, "items": list(items)}
             for area, items in ((area_for_kind(kind), items)
                                 for kind, items in _LISTED)]
         self._fronts = {}
         self._front_of = lambda shown: _front(
             self.size, self.view, zoom, shown, taskbar)
-        self._icons = {"icons": icons, "more": _MORE_ICONS, "list": ()}
+        self._icons = {"icons": icons, "more": _MORE_ICONS,
+                       "group": _GROUP_ICONS, "list": ()}
 
     def scene(self, cfg, content, sims=None, seed=None) -> EffectScene:
         """設定 cfg で、内容 content を出す場面。sims は続きから揺らす体。"""
@@ -663,14 +674,35 @@ class _Desk:
             for look, panels in layer.panels.items()}, layer.tiles))
         return scene
 
+    def _grouped(self, cfg) -> list:
+        """今の並びのアイコンを、設定のまとめ方でエリアにする。"""
+        if self.arrangement == "list":
+            return self._listed
+        rule = normalize_grouping(cfg.get("grouping"))
+        registered = []
+        if self.arrangement == "group" or rule["unit"] == "groups":
+            shown = [group for group in normalize_groups(cfg.get("groups"))
+                     if group["enabled"]]
+            registered = [{**group, "items": members}
+                          for group, members in zip(shown, _GROUP_MEMBERS)]
+        wide, tall = DEFAULT_ICON_SIZE
+        return areas_from_positions(
+            [{"name": icon, "kind": kind, "x": x, "y": y,
+              "rect": (x, y, x + wide, y + tall),
+              "cell": _GROUP_CELL if self.arrangement == "group"
+              else DEFAULT_ICON_SIZE}
+             for icon, kind, x, y in self._icons[self.arrangement]],
+            [self.monitor], rule=rule, registered=registered)
+
     def _colored(self, cfg) -> list:
         """エリアごとの色とオンオフを、設定から付ける。"""
         colors = _config.color_overrides(cfg)
         areas = _config.area_overrides(cfg)
-        return [{**group, "enabled": _config.area_enabled(cfg, group["name"]),
+        return [group if group.get("registered") else
+                {**group, "enabled": _config.area_enabled(cfg, group["name"]),
                  "color": areas.get(group["name"], {}).get("color")
                  or colors.get(group["name"], group["color"])}
-                for group in self._groups[self.arrangement]]
+                for group in self._grouped(cfg)]
 
     def draw(self, scene, wallpaper) -> Image.Image:
         """壁紙・エリア・アイコンの順に重ねた 1 コマ。"""
@@ -975,7 +1007,7 @@ def thumbnail(look, size=(160, 90), scale=1.0) -> Image.Image:
         raise ValueError(f"知らない見た目です: {look!r}")
     desk = _Desk(size, scale, _CARD_VIEW, _CARD_ICONS, False)
     cfg = {"name_enabled": False, "area_opacity": 30, "animated_effect": "off",
-           "colors": {group["name"]: "#ff7a1a" for group in desk._groups["icons"]}}
+           "colors": {area.name: "#ff7a1a" for area in DEFAULT_AREAS}}
     content = _config.MonitorContent(
         None if look == "off" else
         look if look in _config.ANIMATED_EFFECTS else "still")

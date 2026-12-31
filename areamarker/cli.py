@@ -57,6 +57,9 @@ from .config import (
     watch_interval,
     widgets_config,
 )
+from .grouping import (
+    group_index, item_key, normalize_grouping, normalize_groups,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -157,13 +160,17 @@ def _positioned_groups(items, overrides, cfg=None, image_size=None, icons=None):
             kind_by_name.setdefault(Path(str(path)).stem, kind)
     groups = areas_from_positions(
         [{**place, "kind": kind_by_name.get(place["name"], "other")}
-         for place in positions if place["name"]], monitors)
+         for place in positions if place["name"]], monitors,
+        rule=(cfg or {}).get("grouping"),
+        registered=(cfg or {}).get("groups"))
     if image_size is not None:
         groups = place_on_still(groups, monitors, image_size)
         if positions and not groups:
             # 画像に載るアイコンが無い（全部が別のモニターにある）。
             return None
     for group in groups:
+        if group.get("registered"):
+            continue                    # 色とオンオフは、グループの側で決まる
         if group.get("name") in overrides:
             group["color"] = overrides[group["name"]]
         if cfg is not None:
@@ -172,6 +179,24 @@ def _positioned_groups(items, overrides, cfg=None, image_size=None, icons=None):
                 group["color"] = entry["color"]
             group["enabled"] = area_enabled(cfg, group.get("name"))
     return groups
+
+
+def _registered_groups(items, cfg) -> tuple:
+    """登録したグループの一覧と、どのグループにも入っていない物を返す。"""
+    registered = normalize_groups(cfg.get("groups"))
+    listed = group_index(registered)
+    groups = [{**group, "items": []} for group in registered]
+    rest = []
+    for item in items:
+        path = Path(str(_item_field(item, "path") or ""))
+        names = (_item_field(item, "name"), path.name, path.stem)
+        index = next((listed[item_key(name)] for name in names
+                      if name and item_key(name) in listed), None)
+        if index is None:
+            rest.append(item)
+        else:
+            groups[index]["items"].append(item)
+    return groups, rest
 
 
 def _current_groups(cfg: dict, image_size=None, icons=None) -> list:
@@ -191,9 +216,11 @@ def _current_groups(cfg: dict, image_size=None, icons=None) -> list:
     groups = _positioned_groups(items, overrides, cfg, image_size, icons)
     if groups is not None:
         return groups
+    groups, items = _registered_groups(items, cfg)
+    if normalize_grouping(cfg.get("grouping"))["unit"] == "groups":
+        return groups
     grouped = group_items(items)
     area_cfg = area_overrides(cfg)
-    groups = []
     known = set()
     for area in DEFAULT_AREAS:
         known.add(area.name)

@@ -357,7 +357,7 @@ class SettingsWindow:
             self.aim = page.aim
         elif self.aim == "photo":
             self.aim = "common"
-        self.arrangement = "icons"
+        self.arrangement = page.arrangement
         self.refresh()
 
     # ---------------------------------------------------------------- 見本
@@ -419,6 +419,9 @@ class SettingsWindow:
         elif self.arrangement == "list":
             self.caption.show("アイコンの場所を読めないときと、書き出す画像の"
                               "並びです。ふだんの表示に、一覧は出ません。")
+        elif self.arrangement == "group":
+            self.caption.show("保存する前の見え方です。グループの中身は、"
+                              "見本用のアイコンに置き換えています。")
         else:
             self.caption.show("保存する前の見え方です。アイコンは見本用の物です。")
 

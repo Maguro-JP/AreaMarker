@@ -47,8 +47,8 @@ class AreasFromPositionsTest(unittest.TestCase):
         # A と C は直接は遠いが、B を介してつながる。
         groups = areas_from_positions([
             app("a.lnk", 100, 100),
-            app("b.lnk", 250, 100),
-            app("c.lnk", 400, 100),
+            app("b.lnk", 176, 100),
+            app("c.lnk", 252, 100),
         ])
         self.assertEqual(len(groups), 1)
         self.assertEqual(len(groups[0]["items"]), 3)
@@ -61,10 +61,10 @@ class AreasFromPositionsTest(unittest.TestCase):
     def test_rect_covers_all_members(self):
         groups = areas_from_positions([
             app("a.lnk", 200, 200),
-            app("b.lnk", 260, 320),
+            app("b.lnk", 210, 320),
         ])
         self.assertEqual(groups[0]["rect"],
-                         (176, 176, 260 + 76 + 24, 320 + 100 + 24))
+                         (176, 176, 210 + 76 + 24, 320 + 100 + 24))
 
     def test_name_by_majority_kind(self):
         groups = areas_from_positions([
@@ -105,7 +105,7 @@ class AreasFromPositionsTest(unittest.TestCase):
         item_a = Item(name="a.lnk", kind="app", path="/x/a.lnk")
         item_b = Item(name="b.txt", kind="document", path="/x/b.txt")
         groups = areas_from_positions([(item_a, 100, 100),
-                                       (item_b, 150, 150)])
+                                       (item_b, 176, 100)])
         self.assertEqual(len(groups), 1)
         self.assertEqual(sorted(groups[0]["items"]), ["a.lnk", "b.txt"])
 

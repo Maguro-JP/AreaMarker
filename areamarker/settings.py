@@ -5,6 +5,8 @@
 - エリアごとの色（アプリ／フォルダ／文書／画像／圧縮／その他。
   色の選択ダイアログで変更）
 - エリアごとのオンオフ（areas の enabled）
+- アイコンのまとめ方（grouping 節。横・縦・斜めのどれをつなげるかなど）と、
+  登録したグループ（groups 節。名前・色・オンオフ・入れるアイコン）
 - エリアの塗りの不透明度（area_opacity、0〜100 のスライダー）と
   塗りのオンオフ（fill_enabled）
 - 枠のオンオフ（border_enabled）、枠の色（border_color、
@@ -63,6 +65,7 @@ from .config import (
     monitors_config,
     name_enabled,
 )
+from .grouping import item_key, normalize_grouping, normalize_groups
 
 # 監視とアニメーションの既定値。
 DEFAULT_WATCH_INTERVAL = 2.0
@@ -1120,6 +1123,8 @@ def default_settings() -> dict:
         "monitors": {},
         "name_enabled": DEFAULT_NAME_ENABLED,
         "items_enabled": DEFAULT_ITEMS_ENABLED,
+        "grouping": normalize_grouping(None),
+        "groups": normalize_groups(None),
         "photoframe": default_photoframe(),
         "widgets": [],
         "watch_interval": DEFAULT_WATCH_INTERVAL,
@@ -1139,7 +1144,7 @@ def load_settings(path=None) -> dict:
     """areamarker.json から設定画面用の設定一式を読み込む。
 
     width / height / output / colors / monitors / name_enabled /
-    items_enabled は config.load_config の検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
+    items_enabled / grouping / groups は config.load_config の検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
     ファイルが無ければ既定値、JSON が壊れていれば ValueError
     （config 側と同じ扱い）。
     """
@@ -1151,6 +1156,8 @@ def load_settings(path=None) -> dict:
     settings["monitors"] = cfg["monitors"]
     settings["name_enabled"] = name_enabled(cfg)
     settings["items_enabled"] = items_enabled(cfg)
+    settings["grouping"] = cfg["grouping"]
+    settings["groups"] = cfg["groups"]
     for name, color in cfg["colors"].items():
         try:
             settings["colors"][name] = color_to_hex(color)
@@ -1377,6 +1384,8 @@ def settings_to_config(settings: dict) -> dict:
         "items_enabled": bool(
             settings.get("items_enabled", DEFAULT_ITEMS_ENABLED)
         ),
+        "grouping": normalize_grouping(settings.get("grouping")),
+        "groups": normalize_groups(settings.get("groups")),
         "photoframe": photoframe_to_config(settings.get("photoframe")),
         "widgets": widgets_to_config(settings.get("widgets")),
         "watch_interval": float(
@@ -1522,6 +1531,8 @@ def form_values(settings: dict) -> dict:
         "items_enabled": bool(
             settings.get("items_enabled", DEFAULT_ITEMS_ENABLED)
         ),
+        "grouping": normalize_grouping(settings.get("grouping")),
+        "groups": normalize_groups(settings.get("groups")),
         "photoframe": photoframe_form_values(settings.get("photoframe")),
         "widgets": widgets_form_values(settings.get("widgets")),
         "watch_interval": "%g"
@@ -1589,6 +1600,8 @@ def settings_from_form(values: dict) -> dict:
         "items_enabled": bool(
             values.get("items_enabled", DEFAULT_ITEMS_ENABLED)
         ),
+        "grouping": normalize_grouping(values.get("grouping")),
+        "groups": normalize_groups(values.get("groups")),
         "photoframe": photoframe,
         "widgets": widgets_from_form(values.get("widgets")),
         "watch_interval": parse_interval(values.get("watch_interval", "")),
@@ -1596,6 +1609,22 @@ def settings_from_form(values: dict) -> dict:
         "animated_effect": _animated_effect(values.get("animated_effect")),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
+
+
+def desktop_icon_names() -> list[str]:
+    """グループに入れられる、今のデスクトップのアイコンの名前。
+
+    画面に出ている名前を使う。読めない環境では、デスクトップのフォルダの中の
+    ファイルの名前にする。
+    """
+    from .positions import read_icon_positions
+    from .scan import scan_desktop
+
+    icons = read_icon_positions()
+    names = [item.name for item in scan_desktop()] if icons is None else [
+        icon["name"] for icon in icons]
+    unique = {item_key(name): name for name in names if name}
+    return sorted(unique.values(), key=item_key)
 
 
 #: 見本で使う入力のうち、途中の内容だと解釈できないことがある物。
@@ -1612,6 +1641,7 @@ def sample_config(values: dict) -> dict:
     kept = ("colors", "area_enabled", "area_opacity", "fill_enabled",
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "monitors", "name_enabled", "items_enabled",
+            "grouping", "groups",
             "animated_effect", "output")
     used = {**base, **{key: values[key] for key in kept if key in values}}
     for key, parse in _SAMPLE_PARSERS.items():

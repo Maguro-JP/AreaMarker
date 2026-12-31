@@ -143,6 +143,8 @@ class AreaLayer:
 _USUAL_HEIGHT = 1080
 #: アイコンの上の余白のうち、見出しに使う割合。残りは縁に掛からない分。
 _TITLE_BAND = 20 / DEFAULT_PADDING
+#: 見出しを書くのに要る、いちばん低い高さ（画素）。これより狭ければ書かない。
+_LEAST_TITLE = 8
 #: 見出しの左右に空ける幅（細かさ 1 のときの画素）。丸い角に掛からない分。
 _TITLE_SIDE = 18
 #: 長い名前は、省略する前に、余白に入る大きさのこの割合まで縮める。
@@ -154,8 +156,8 @@ _BLANK_GROUP = {"name": "", "items": ()}
 
 
 def _pinned(groups, layout):
-    """場所を持つエリアを (モニターの番号, 面の上の矩形, 名前, 色, 物, 余白)
-    で返す。見えないエリアは除く。"""
+    """場所を持つエリアを (モニターの番号, 面の上の矩形, 名前, 色, 物, 余白,
+    名前を下に書くか) で返す。見えないエリアは除く。"""
     for index, group in enumerate(groups or ()):
         name, color, items, rect, enabled = _render._normalise_group(
             group, index)
@@ -171,7 +173,8 @@ def _pinned(groups, layout):
             min(x1, screen.right) - layout.left,
             min(y1, screen.bottom) - layout.top,
         ), name, color, items, _render._get(
-            group, "pad", default=DEFAULT_PADDING)
+            group, "pad", default=DEFAULT_PADDING), bool(
+            _render._get(group, "name_below", default=False))
 
 
 def _grid(groups, layout, config):
@@ -196,15 +199,16 @@ def _panel_of(rect, name, color, items, screen) -> AreaPanel:
         scale=max(0.5, min(width, height) / _USUAL_HEIGHT))
 
 
-def _title_only(draw, panel, cfg, size, band):
+def _title_only(draw, panel, cfg, size, band, below=False):
     """場所を持つエリアの見出しを、高さ band の余白に描き、範囲を返す。
 
     丸い角を避けるため中央に置く。余白より大きい文字はアイコンの後ろに
     隠れるので、余白に入る大きさまで小さくする。画面の上端に触れるエリアは
-    上の余白が欠けていてアイコンと重なるため、下の余白に描く。
+    上の余白が欠けていてアイコンと重なるため、下の余白に描く。below なら、
+    いつも下に描く。余白が狭くて読める大きさにならないときは描かない。
     名前を出さない設定なら、何も描かずに None を返す。
     """
-    if not cfg["name_enabled"]:
+    if not cfg["name_enabled"] or band < _LEAST_TITLE:
         return None
     size = min(size, band)
     left, top, right, bottom = panel.rect
@@ -212,7 +216,8 @@ def _title_only(draw, panel, cfg, size, band):
     room = width - 2 * round(_TITLE_SIDE * panel.scale)
     font = _render._font_for(panel.name, size, bold=True)
     ascent, descent = font.getmetrics()
-    at_bottom = top <= panel.bounds[1] and bottom < panel.bounds[3]
+    at_bottom = below or (
+        top <= panel.bounds[1] and bottom < panel.bounds[3])
     # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
     baseline = height - 1 - descent if at_bottom else 1 + ascent
     smallest = max(1, math.ceil(size * _TITLE_SHRINK))
@@ -267,10 +272,12 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
             lambda draw, panel, title_size, item_size: _render.draw_panel_text(
                 draw, (0, 0, round(panel.rect[2]) - round(panel.rect[0])),
                 panel.name, list(panel.items), cfg, title_size, item_size))
-    for home, rect, name, color, items, pad in _pinned(groups, layout):
+    for home, rect, name, color, items, pad, below in _pinned(
+            groups, layout):
         add(home, _panel_of(rect, name, color, items, layout.screen(home)),
-            lambda draw, panel, title_size, _item_size, pad=pad: _title_only(
-                draw, panel, cfg, title_size, max(1, round(pad * _TITLE_BAND))))
+            lambda draw, panel, title_size, _item_size, pad=pad, below=below:
+            _title_only(draw, panel, cfg, title_size,
+                        max(1, round(pad * _TITLE_BAND)), below))
     return AreaLayer(panels, tiles)
 
 

@@ -25,6 +25,10 @@ from . import settings as _settings
 from . import ui_kit as ui
 from .areas import DEFAULT_AREAS
 from .config import VIDEO_EXTENSIONS, monitor_content
+from .grouping import (
+    DEFAULT_GROUP_COLOR, MAX_GAP, MAX_PADDING, group_index, item_key,
+    normalize_grouping, normalize_groups,
+)
 from .monitors import virtual_screen_rect
 from .preview import thumbnail
 
@@ -207,6 +211,8 @@ class Page:
     key = title = helper = icon = ""
     #: このページで見本に映す物。空なら、前のページのまま。
     aim = ""
+    #: このページを開いたときの、見本のアイコンの並び（preview.ARRANGEMENTS）。
+    arrangement = "icons"
 
     def __init__(self, window):
         self.window = window
@@ -597,6 +603,246 @@ class AreaPage(Page):
         self.fill_opacity.set_enabled(values["fill_enabled"])
         for control in self.border:
             control.set_enabled(values["border_enabled"])
+
+
+class GroupPage(Page):
+    key, title, icon = "group", "グループ", "group"
+    helper = "どのアイコンを 1 つの枠にまとめるかを決めます。"
+    arrangement = "group"
+
+    #: 新しいグループに順に付ける色。
+    COLORS = (DEFAULT_GROUP_COLOR, "#E53935", "#FFC24B", "#F2EEE6", "#9AA0AA")
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.v = {key: window.var(value, "group") for key, value in
+                  normalize_grouping(window.initial["grouping"]).items()}
+        self.groups = normalize_groups(window.initial["groups"])
+        self.at = None              # 中身を見せているグループ
+        self.one = {"name": tk.StringVar(window.root),
+                    "color": tk.StringVar(window.root, DEFAULT_GROUP_COLOR),
+                    "enabled": tk.BooleanVar(window.root, True)}
+        self.loading = False
+        for var in self.one.values():
+            window.watch(var, self._one_changed)
+        self.icons = []             # 今のデスクトップのアイコンの名前
+        self.free = []              # そのうち、足す一覧に出している物
+
+    def values(self):
+        return {"grouping": {key: var.get() for key, var in self.v.items()},
+                "groups": [{**group, "items": list(group["items"])}
+                           for group in self.groups]}
+
+    def fill(self, body):
+        px = self.window.theme.px
+        card = self.card("まとめ方")
+        ui.Segmented(card, {"near": "近い物どうし", "kind": "同じ種類どうし",
+                            "groups": "登録した物だけ"}, self.v["unit"],
+                     ui_id="group.unit").pack(anchor="w")
+        self.unit_note = Note(card)
+        self.unit_note.pack(fill="x", pady=(px(8), 0))
+
+        card = self.card("つなげる向き",
+                         "オンにした向きで隣り合うアイコンを、1 つの枠にします。")
+        self.ways = [ui.Toggle(card, text, self.v[key], ui_id=f"group.{key}")
+                     for key, text in (("horizontal", "横の隣"),
+                                       ("vertical", "縦の隣"),
+                                       ("diagonal", "斜めの隣"))]
+        for index, switch in enumerate(self.ways):
+            if index:
+                ui.Divider(card).pack(fill="x", pady=px(2))
+            switch.pack(fill="x")
+        self.labelled(card, "間に空いていてもよいマス", lambda parent: ui.Segmented(
+            parent, [(count, f"{count} マス" if count else "なし")
+                     for count in range(MAX_GAP + 1)], self.v["gap"],
+            ui_id="group.gap")).pack(fill="x", pady=(px(14), 0))
+
+        card = self.card("登録したグループ",
+                         "名前を付けて、好きなアイコンを入れます。入れた"
+                         "アイコンは、種類に関わらずそのグループになります。")
+        self.list = ui.ListBox(
+            card, rows=4, on_select=self._selected, ui_id="groups",
+            empty_text="まだありません。「グループを作る」で足せます。")
+        self.list.pack(fill="x")
+        row = tk.Frame(card, bg=ui.SURFACE)
+        row.pack(fill="x", pady=(px(8), 0))
+        ui.Button(row, "グループを作る", self.add, icon="plus",
+                  ui_id="group.add").pack(side="left")
+        self.remove_button = ui.Button(row, "選んだグループを消す", self.remove,
+                                       ui_id="group.remove")
+        self.remove_button.pack(side="left", padx=(px(8), 0))
+        self.divide(card)
+        ui.Toggle(card, "離れていても 1 つの枠で囲む", self.v["together"],
+                  helper="オフなら、同じグループでも離れた物は別の枠になります。",
+                  ui_id="group.together").pack(fill="x")
+
+        card = self.card("選んだグループの中身")
+        self.empty = Note(card, "上の一覧でグループを選ぶと、名前や色、"
+                                "入れるアイコンを決められます。")
+        self.panel = tk.Frame(card, bg=ui.SURFACE)
+        self.name = ui.TextField(self.panel, "名前", self.one["name"],
+                                 validate=self._check_name, ui_id="group.name")
+        self.name.pack(fill="x", pady=(0, px(14)))
+        ui.ColorSwatch(self.panel, "色", self.one["color"],
+                       ui_id="group.color").pack(fill="x")
+        ui.Toggle(self.panel, "このグループを表示する", self.one["enabled"],
+                  ui_id="group.enabled").pack(fill="x", pady=px(8))
+        self.members = self._icon_list(
+            "入っているアイコン", "まだ入っていません。下の一覧から入れます。",
+            "group.members")
+        self.take_button = ui.Button(self.panel, "選んだアイコンを外す", self.take,
+                                     ui_id="group.take")
+        self.take_button.pack(anchor="w", pady=(px(8), px(14)))
+        self.others = self._icon_list(
+            "入れられるアイコン", "ほかのグループに入っていないアイコンはありません。",
+            "group.others")
+        row = tk.Frame(self.panel, bg=ui.SURFACE)
+        row.pack(fill="x", pady=(px(8), 0))
+        self.put_button = ui.Button(row, "選んだアイコンを入れる", self.put,
+                                    icon="plus", ui_id="group.put")
+        self.put_button.pack(side="left")
+        ui.Button(row, "読み直す", self.reload, kind="text", icon="undo",
+                  ui_id="group.reload").pack(side="left", padx=(px(8), 0))
+
+        card = self.card("枠")
+        self.singles = ui.Toggle(card, "1 個だけのアイコンも囲む",
+                                 self.v["singles"], ui_id="group.singles")
+        self.singles.pack(fill="x")
+        ui.Toggle(card, "ほかのアイコンが入らないように枠を分ける",
+                  self.v["clear"],
+                  helper="オフにすると、L 字に並んだ物も 1 つの枠になり、"
+                         "間のアイコンが枠に入ることがあります。",
+                  ui_id="group.clear").pack(fill="x", pady=(px(8), 0))
+        ui.Slider(card, "アイコンと枠の間", self.v["padding"], to=MAX_PADDING,
+                  unit="画素", ui_id="group.padding").pack(
+                      fill="x", pady=(px(8), 0))
+        self.icons = _settings.desktop_icon_names()
+        self._list(None)
+
+    def _icon_list(self, title, empty, ui_id):
+        px = self.window.theme.px
+        ui.Text(self.panel, title).pack(fill="x", pady=(0, px(6)))
+        made = ui.ListBox(self.panel, rows=5, many=True, empty_text=empty,
+                          on_select=self._buttons, ui_id=ui_id)
+        made.pack(fill="x")
+        return made
+
+    def refresh(self, values):
+        unit = values["grouping"]["unit"]
+        self.unit_note.show({
+            "near": "隣り合うアイコンを、種類を混ぜて 1 つの枠にします。"
+                    "名前と色は、いちばん多い種類の物になります。",
+            "kind": "隣り合っていても、種類が違えば別の枠にします。",
+            "groups": "下で登録したグループだけを囲みます。"
+                      "ほかのアイコンには枠が付きません。"}[unit])
+
+    # グループの一覧
+
+    @staticmethod
+    def label(group):
+        return (f"{'オン' if group['enabled'] else 'オフ'}　{group['name']}"
+                f"（{len(group['items'])} 個）")
+
+    def _list(self, index):
+        self.list.set_items(map(self.label, self.groups), index)
+        self._open(index)
+
+    def _selected(self):
+        if self.at is not None and not self.name.check():
+            self.list.select(self.at)   # 直すまで、名前の途中の行に留まる
+            return
+        self._open(self.list.index)
+
+    def _open(self, index):
+        """index のグループの中身を見せる。None なら何も選んでいない。"""
+        self.at = index
+        chosen = index is not None
+        if chosen:
+            self.loading = True
+            for key, var in self.one.items():
+                var.set(self.groups[index][key])
+            self.loading = False
+            self.name.check()
+            self._show_icons()
+        self.remove_button.set_enabled(chosen)
+        _show_when(self.empty, not chosen, fill="x")
+        _show_when(self.panel, chosen, fill="x")
+
+    def _show_icons(self):
+        there = {item_key(name) for name in self.icons}
+        self.members.set_items(
+            name if item_key(name) in there or not self.icons
+            else f"{name}（今のデスクトップに無い）"
+            for name in self.groups[self.at]["items"])
+        taken = group_index(self.groups)
+        self.free = [name for name in self.icons if item_key(name) not in taken]
+        self.others.set_items(self.free)
+        self._buttons()
+
+    def _buttons(self):
+        self.take_button.set_enabled(bool(self.members.chosen))
+        self.put_button.set_enabled(bool(self.others.chosen))
+
+    def _check_name(self, text):
+        name = text.strip()
+        if not name:
+            raise ValueError("名前を入れてください。")
+        if any(index != self.at and group["name"].strip() == name
+               for index, group in enumerate(self.groups)):
+            raise ValueError("同じ名前のグループがあります。")
+
+    def _one_changed(self):
+        if self.loading or self.at is None:
+            return
+        group = self.groups[self.at]
+        group.update({key: var.get() for key, var in self.one.items()})
+        self.list.set_items(map(self.label, self.groups), self.at)
+        self.window.changed("group")
+
+    def _replace(self, groups, index):
+        self.groups = groups
+        self._list(index)
+        self.window.changed("group")
+
+    def add(self):
+        if self.at is not None and not self.name.check():
+            self.name.invoke()
+            return
+        names = {group["name"] for group in self.groups}
+        number = next(count for count in range(1, len(names) + 2)
+                      if f"グループ {count}" not in names)
+        self._replace([*self.groups, {
+            "name": f"グループ {number}", "enabled": True, "items": [],
+            "color": self.COLORS[len(self.groups) % len(self.COLORS)]}],
+            len(self.groups))
+
+    def remove(self):
+        before, at = self.groups, self.at
+        name = before[at]["name"]
+        self._replace([*before[:at], *before[at + 1:]], None)
+        self.window.offer_undo(f"「{name}」を消しました。",
+                               lambda: self._replace(before, at))
+
+    def _set_items(self, items):
+        group = {**self.groups[self.at], "items": items}
+        self._replace([*self.groups[:self.at], group,
+                       *self.groups[self.at + 1:]], self.at)
+
+    def put(self):
+        self._set_items([*self.groups[self.at]["items"],
+                         *(self.free[index] for index in self.others.chosen)])
+
+    def take(self):
+        gone = set(self.members.chosen)
+        self._set_items([name for index, name in enumerate(
+            self.groups[self.at]["items"]) if index not in gone])
+
+    def reload(self):
+        self.icons = _settings.desktop_icon_names()
+        self._show_icons()
+
+    def problems(self):
+        return [] if self.at is None or self.name.check() else [self.name]
 
 
 class PhotoPage(Page):
@@ -1160,4 +1406,5 @@ class OtherPage(Page):
 
 
 #: ページの並び。先頭が、最初に開くページになる。
-PAGES = (LookPage, MonitorPage, AreaPage, PhotoPage, WidgetPage, OtherPage)
+PAGES = (LookPage, MonitorPage, AreaPage, GroupPage, PhotoPage, WidgetPage,
+         OtherPage)
