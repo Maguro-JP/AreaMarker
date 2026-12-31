@@ -3,9 +3,9 @@ name: addd4e
 role: session
 repo: AreaMarker
 state: 作業中
-at: 2026-12-31 23:00（日本時間）
-ts: 1798725610
-left: 1
+at: 2027-01-01 02:14（日本時間）
+ts: 1798737276
+left: 2
 taken_by: 
 taken_at: 
 ---
@@ -21,14 +21,15 @@ taken_at:
 
 ## リポジトリ
 - ブランチ: claude/icon-groups-1798725043
-- 先頭のコミット: 84ea563
-- push していないコミット: 1
+- 先頭のコミット: db77d6a
+- push していないコミット: 4
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
-- 未実装の指示: 0 件
+- 未実装の指示: 1 件
+  - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
 - 直していないバグ: 0 件
-- この 7 日にフックに差し戻された数: 21（background_first.py 5、done_check.py 5、pr_gate.py 4、reread_check.py 3、ci_gate.py 1、ci_merge_gate.py 1、fake_gate.py 1、squad_gate.py 1）
+- この 7 日にフックに差し戻された数: 24（done_check.py 6、background_first.py 5、pr_gate.py 4、reread_check.py 4、ci_gate.py 1、ci_merge_gate.py 1、fake_gate.py 1、fanout_gate.py 1）
 
 ## main に入っていない作業のブランチ
 - 無し
