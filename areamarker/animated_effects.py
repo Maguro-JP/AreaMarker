@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from . import render as _render
 from .config import animation_enabled, animation_frames, monitor_content
 from .effect_look import AreaStyle, EffectLook, StillLook
-from .effect_sim import MODES, AreaPanel, EffectSim
+from .effect_sim import MODES, USUAL_HEIGHT, AreaPanel, EffectSim
 from .monitors import home_of, normalize_monitors, virtual_screen_rect
 from .positions import DEFAULT_PADDING
 
@@ -139,25 +139,17 @@ class AreaLayer:
     tiles: tuple = ()
 
 
-#: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
-_USUAL_HEIGHT = 1080
-#: アイコンの上の余白のうち、見出しに使う割合。残りは縁に掛からない分。
-_TITLE_BAND = 20 / DEFAULT_PADDING
-#: 見出しを書くのに要る、いちばん低い高さ（画素）。これより狭ければ書かない。
-_LEAST_TITLE = 8
-#: 見出しの左右に空ける幅（細かさ 1 のときの画素）。丸い角に掛からない分。
-_TITLE_SIDE = 18
-#: 長い名前は、省略する前に、余白に入る大きさのこの割合まで縮める。
-_TITLE_SHRINK = 0.6
-
-
 # 描かないエリアの代わりに置く物。並び順で決まる既定の色をずらさない。
 _BLANK_GROUP = {"name": "", "items": ()}
 
 
 def _pinned(groups, layout):
-    """場所を持つエリアを (モニターの番号, 面の上の矩形, 名前, 色, 物, 余白,
-    名前を下に書くか) で返す。見えないエリアは除く。"""
+    """場所を持つエリアを (モニターの番号, AreaPanel, 名前を書く範囲) で返す。
+
+    座標は面の上の物。見えないエリアは除く。枠の形と名前を書く範囲が無ければ
+    （positions が作った物でなければ）、矩形をそのまま枠とし、名前は上の余白に
+    書く。
+    """
     for index, group in enumerate(groups or ()):
         name, color, items, rect, enabled = _render._normalise_group(
             group, index)
@@ -167,14 +159,17 @@ def _pinned(groups, layout):
         if home is None or layout.contents[home].look is None:
             continue
         screen = layout.monitors[home]
-        x0, y0, x1, y1 = rect
-        yield home, (
-            max(x0, screen.x) - layout.left, max(y0, screen.y) - layout.top,
-            min(x1, screen.right) - layout.left,
-            min(y1, screen.bottom) - layout.top,
-        ), name, color, items, _render._get(
-            group, "pad", default=DEFAULT_PADDING), bool(
-            _render._get(group, "name_below", default=False))
+        x0, y0 = max(rect[0], screen.x), max(rect[1], screen.y)
+        x1, y1 = min(rect[2], screen.right), min(rect[3], screen.bottom)
+        edges = _render._get(group, "edges", default=())
+        place = _render._get(group, "name_place") if edges \
+            else (x0, y0, x1, y0 + DEFAULT_PADDING)
+        dx, dy = -layout.left, -layout.top
+        panel = replace(
+            _panel_of((x0 + dx, y0 + dy, x1 + dx, y1 + dy), name, color, items,
+                      layout.screen(home)),
+            edges=tuple((x + dx, y + dy, *rest) for x, y, *rest in edges))
+        yield home, panel, place and _moved(place, dx, dy)
 
 
 def _grid(groups, layout, config):
@@ -196,40 +191,7 @@ def _panel_of(rect, name, color, items, screen) -> AreaPanel:
         name=name, rect=tuple(map(float, rect)),
         bounds=(left, top, left + width, top + height),
         color=tuple(color[:3]), items=tuple(items),
-        scale=max(0.5, min(width, height) / _USUAL_HEIGHT))
-
-
-def _title_only(draw, panel, cfg, size, band, below=False):
-    """場所を持つエリアの見出しを、高さ band の余白に描き、範囲を返す。
-
-    丸い角を避けるため中央に置く。余白より大きい文字はアイコンの後ろに
-    隠れるので、余白に入る大きさまで小さくする。画面の上端に触れるエリアは
-    上の余白が欠けていてアイコンと重なるため、下の余白に描く。below なら、
-    いつも下に描く。余白が狭くて読める大きさにならないときは描かない。
-    名前を出さない設定なら、何も描かずに None を返す。
-    """
-    if not cfg["name_enabled"] or band < _LEAST_TITLE:
-        return None
-    size = min(size, band)
-    left, top, right, bottom = panel.rect
-    width, height = round(right) - round(left), round(bottom) - round(top)
-    room = width - 2 * round(_TITLE_SIDE * panel.scale)
-    font = _render._font_for(panel.name, size, bold=True)
-    ascent, descent = font.getmetrics()
-    at_bottom = below or (
-        top <= panel.bounds[1] and bottom < panel.bounds[3])
-    # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
-    baseline = height - 1 - descent if at_bottom else 1 + ascent
-    smallest = max(1, math.ceil(size * _TITLE_SHRINK))
-    while size > smallest and draw.textlength(panel.name, font=font) > room:
-        size -= 1
-        font = _render._font_for(panel.name, size, bold=True)
-    text = _render._fit_text(draw, panel.name, font, room)
-    place = {"xy": (width / 2, baseline), "text": text, "font": font,
-             "anchor": "ms"}
-    draw.text(**place, fill=_render._parse_color(
-        cfg["title_color"], (255, 255, 255)))
-    return draw.textbbox(**place)
+        scale=max(0.5, min(width, height) / USUAL_HEIGHT))
 
 
 def area_layer(groups, layout, config=None) -> AreaLayer:
@@ -265,19 +227,20 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
 
     home = layout.primary
     screen = layout.screen(home)
-    for x0, y0, x1, y1, name, color, items in placed:
+    for x0, y0, x1, y1, name, color, items, _group in placed:
         add(home, _panel_of(
             (x0 + screen[0], y0 + screen[1], x1 + screen[0], y1 + screen[1]),
             name, color, items, screen),
             lambda draw, panel, title_size, item_size: _render.draw_panel_text(
                 draw, (0, 0, round(panel.rect[2]) - round(panel.rect[0])),
                 panel.name, list(panel.items), cfg, title_size, item_size))
-    for home, rect, name, color, items, pad, below in _pinned(
-            groups, layout):
-        add(home, _panel_of(rect, name, color, items, layout.screen(home)),
-            lambda draw, panel, title_size, _item_size, pad=pad, below=below:
-            _title_only(draw, panel, cfg, title_size,
-                        max(1, round(pad * _TITLE_BAND)), below))
+    for home, panel, place in _pinned(groups, layout):
+        inside = place and _moved(
+            place, -round(panel.rect[0]), -round(panel.rect[1]))
+        add(home, panel,
+            lambda draw, panel, title_size, _item_size, place=inside:
+            _render.draw_name(draw, place, panel.name, cfg, title_size,
+                              panel.scale))
     return AreaLayer(panels, tiles)
 
 
@@ -293,9 +256,9 @@ def widget_tiles(draw_layer, groups, layout, config=None) -> tuple:
         return ()
     left, top, width, height = layout.screen(layout.primary)
     rects = _render._named_rects(_grid(groups, layout, config)[1])
-    for home, (x0, y0, x1, y1), name, *_rest in _pinned(groups, layout):
+    for home, panel, _place in _pinned(groups, layout):
         if home == layout.primary:
-            rects[name] = (x0 - left, y0 - top, x1 - left, y1 - top)
+            rects[panel.name] = tuple(map(round, _moved(panel.rect, -left, -top)))
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw_layer(image, rects)
     return cut_tile(image, left, top)
@@ -431,9 +394,7 @@ class EffectScene:
         if dx or dy:
             for sim in self.sims.values():
                 sim.shift(dx, dy)
-            self._still = tuple(replace(
-                panel, rect=_moved(panel.rect, dx, dy),
-                bounds=_moved(panel.bounds, dx, dy)) for panel in self._still)
+            self._still = tuple(panel.moved(dx, dy) for panel in self._still)
             self._tiles = {name: tuple(
                 replace(tile, left=tile.left + dx, top=tile.top + dy)
                 for tile in tiles) for name, tiles in self._tiles.items()}

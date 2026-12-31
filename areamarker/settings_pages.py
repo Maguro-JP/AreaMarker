@@ -26,8 +26,8 @@ from . import ui_kit as ui
 from .areas import DEFAULT_AREAS
 from .config import VIDEO_EXTENSIONS, monitor_content
 from .grouping import (
-    DEFAULT_GROUP_COLOR, MAX_GAP, MAX_PADDING, group_index, item_key,
-    normalize_grouping, normalize_groups,
+    DEFAULT_GROUP_COLOR, MAX_GAP, MAX_PADDING, find_groups,
+    normalize_grouping, normalize_groups, same_icon, tidy_name,
 )
 from .monitors import virtual_screen_rect
 from .preview import thumbnail
@@ -635,28 +635,6 @@ class GroupPage(Page):
 
     def fill(self, body):
         px = self.window.theme.px
-        card = self.card("まとめ方")
-        ui.Segmented(card, {"near": "近い物どうし", "kind": "同じ種類どうし",
-                            "groups": "登録した物だけ"}, self.v["unit"],
-                     ui_id="group.unit").pack(anchor="w")
-        self.unit_note = Note(card)
-        self.unit_note.pack(fill="x", pady=(px(8), 0))
-
-        card = self.card("つなげる向き",
-                         "オンにした向きで隣り合うアイコンを、1 つの枠にします。")
-        self.ways = [ui.Toggle(card, text, self.v[key], ui_id=f"group.{key}")
-                     for key, text in (("horizontal", "横の隣"),
-                                       ("vertical", "縦の隣"),
-                                       ("diagonal", "斜めの隣"))]
-        for index, switch in enumerate(self.ways):
-            if index:
-                ui.Divider(card).pack(fill="x", pady=px(2))
-            switch.pack(fill="x")
-        self.labelled(card, "間に空いていてもよいマス", lambda parent: ui.Segmented(
-            parent, [(count, f"{count} マス" if count else "なし")
-                     for count in range(MAX_GAP + 1)], self.v["gap"],
-            ui_id="group.gap")).pack(fill="x", pady=(px(14), 0))
-
         card = self.card("登録したグループ",
                          "名前を付けて、好きなアイコンを入れます。入れた"
                          "アイコンは、種類に関わらずそのグループになります。")
@@ -704,15 +682,41 @@ class GroupPage(Page):
         ui.Button(row, "読み直す", self.reload, kind="text", icon="undo",
                   ui_id="group.reload").pack(side="left", padx=(px(8), 0))
 
+        card = self.card("まとめ方")
+        ui.Segmented(card, {"near": "近い物どうし", "kind": "同じ種類どうし",
+                            "groups": "登録した物だけ"}, self.v["unit"],
+                     ui_id="group.unit").pack(anchor="w")
+        self.unit_note = Note(card)
+        self.unit_note.pack(fill="x", pady=(px(8), 0))
+
+        card = self.card("つなげる向き",
+                         "オンにした向きで隣り合うアイコンを、1 つの枠にします。")
+        self.ways = [ui.Toggle(card, text, self.v[key], ui_id=f"group.{key}")
+                     for key, text in (("horizontal", "横の隣"),
+                                       ("vertical", "縦の隣"),
+                                       ("diagonal", "斜めの隣"))]
+        for index, switch in enumerate(self.ways):
+            if index:
+                ui.Divider(card).pack(fill="x", pady=px(2))
+            switch.pack(fill="x")
+        self.labelled(card, "間に空いていてもよいマス", lambda parent: ui.Segmented(
+            parent, [(count, f"{count} マス" if count else "なし")
+                     for count in range(MAX_GAP + 1)], self.v["gap"],
+            ui_id="group.gap")).pack(fill="x", pady=(px(14), 0))
+
         card = self.card("枠")
+        self.shape = self.labelled(card, "枠の形", lambda parent: ui.Segmented(
+            parent, {"fit": "アイコンに沿わせる", "box": "いつも四角"},
+            self.v["shape"], ui_id="group.shape"))
+        self.shape.pack(fill="x")
+        self.clear = ui.Toggle(
+            card, "ほかのアイコンが入らないように枠を分ける", self.v["clear"],
+            helper="オフにすると、L 字に並んだ物も 1 つの四角で囲み、"
+                   "間のアイコンが枠に入ることがあります。",
+            ui_id="group.clear")
         self.singles = ui.Toggle(card, "1 個だけのアイコンも囲む",
                                  self.v["singles"], ui_id="group.singles")
-        self.singles.pack(fill="x")
-        ui.Toggle(card, "ほかのアイコンが入らないように枠を分ける",
-                  self.v["clear"],
-                  helper="オフにすると、L 字に並んだ物も 1 つの枠になり、"
-                         "間のアイコンが枠に入ることがあります。",
-                  ui_id="group.clear").pack(fill="x", pady=(px(8), 0))
+        self.singles.pack(fill="x", pady=(px(8), 0))
         ui.Slider(card, "アイコンと枠の間", self.v["padding"], to=MAX_PADDING,
                   unit="画素", ui_id="group.padding").pack(
                       fill="x", pady=(px(8), 0))
@@ -733,8 +737,10 @@ class GroupPage(Page):
             "near": "隣り合うアイコンを、種類を混ぜて 1 つの枠にします。"
                     "名前と色は、いちばん多い種類の物になります。",
             "kind": "隣り合っていても、種類が違えば別の枠にします。",
-            "groups": "下で登録したグループだけを囲みます。"
+            "groups": "上で登録したグループだけを囲みます。"
                       "ほかのアイコンには枠が付きません。"}[unit])
+        _show_when(self.clear, values["grouping"]["shape"] == "box", fill="x",
+                   pady=(self.window.theme.px(8), 0), after=self.shape)
 
     # グループの一覧
 
@@ -769,13 +775,13 @@ class GroupPage(Page):
         _show_when(self.panel, chosen, fill="x")
 
     def _show_icons(self):
-        there = {item_key(name) for name in self.icons}
         self.members.set_items(
-            name if item_key(name) in there or not self.icons
+            name if not self.icons
+            or any(same_icon(name, icon) for icon in self.icons)
             else f"{name}（今のデスクトップに無い）"
             for name in self.groups[self.at]["items"])
-        taken = group_index(self.groups)
-        self.free = [name for name in self.icons if item_key(name) not in taken]
+        self.free = [name for name, taken in zip(
+            self.icons, find_groups(self.icons, self.groups)) if taken is None]
         self.others.set_items(self.free)
         self._buttons()
 
@@ -784,10 +790,10 @@ class GroupPage(Page):
         self.put_button.set_enabled(bool(self.others.chosen))
 
     def _check_name(self, text):
-        name = text.strip()
+        name = tidy_name(text)
         if not name:
             raise ValueError("名前を入れてください。")
-        if any(index != self.at and group["name"].strip() == name
+        if any(index != self.at and group["name"] == name
                for index, group in enumerate(self.groups)):
             raise ValueError("同じ名前のグループがあります。")
 
@@ -796,6 +802,7 @@ class GroupPage(Page):
             return
         group = self.groups[self.at]
         group.update({key: var.get() for key, var in self.one.items()})
+        group["name"] = tidy_name(group["name"])
         self.list.set_items(map(self.label, self.groups), self.at)
         self.window.changed("group")
 

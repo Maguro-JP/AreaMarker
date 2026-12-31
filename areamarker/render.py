@@ -60,6 +60,7 @@ from collections.abc import Mapping
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from .config import items_enabled, name_enabled
+from .frames import rounded
 
 __all__ = ["render_wallpaper", "DEFAULT_CONFIG"]
 
@@ -197,6 +198,17 @@ def _font_for(text, size, bold=False):
             font = _find_font(candidates, size)
         _FONT_CACHE[key] = font
     return _FONT_CACHE[key]
+
+
+# アイコンを囲むエリアの名前。余白のうち、文字に使う割合。残りは縁に
+# 掛からない分。
+_NAME_BAND = 5 / 6
+# 名前の左右に空ける幅（細かさ 1 のときの画素）。丸い角に掛からない分。
+_NAME_SIDE = 18
+# 幅の狭い枠では、左右に空けるのを、枠の幅のこの割合までにする。
+_NAME_SIDE_MOST = 0.12
+# 長い名前は、省略する前に、余白に入る大きさのこの割合まで縮める。
+_NAME_SHRINK = 0.6
 
 
 def _get(obj, *names, default=None):
@@ -373,7 +385,7 @@ def _fit_text(draw, text, font, max_width):
 def _layout_panels(groups, width, height, config=None):
     """エリアのパネル配置を決め、(cfg, panels) を返す（純粋関数）。
 
-    panels は (x0, y0, x1, y1, 名前, 色, 物の並び) の並び。
+    panels は (x0, y0, x1, y1, 名前, 色, 物の並び, 元のグループ) の並び。
     描画と area_rects の両方がこの配置を使うため、描くエリアと、
     ウィジェットの area 配置は必ず一致する。
     """
@@ -391,7 +403,7 @@ def _layout_panels(groups, width, height, config=None):
             group, index
         )
         if items and enabled:
-            normalised.append((name, color, items, rect))
+            normalised.append((name, color, items, rect, group))
 
     margin = int(cfg["margin"])
     gap = int(cfg["gap"])
@@ -408,7 +420,7 @@ def _layout_panels(groups, width, height, config=None):
 
     panels = []
     grid_i = 0
-    for name, color, items, rect in normalised:
+    for name, color, items, rect, group in normalised:
         if rect is not None:
             x0, y0, x1, y1 = _clamp_rect(rect, width, height)
         else:
@@ -417,7 +429,7 @@ def _layout_panels(groups, width, height, config=None):
             x0 = margin + col * (cell_w + gap)
             y0 = margin + row * (cell_h + gap)
             x1, y1 = x0 + cell_w, y0 + cell_h
-        panels.append((x0, y0, x1, y1, name, color, items))
+        panels.append((x0, y0, x1, y1, name, color, items, group))
     return cfg, panels
 
 
@@ -434,8 +446,35 @@ def _named_rects(panels):
     return {
         name: (int(round(x0)), int(round(y0)),
                int(round(x1)), int(round(y1)))
-        for x0, y0, x1, y1, name, _color, _items in panels
+        for x0, y0, x1, y1, name, *_rest in panels
     }
+
+
+def draw_name(draw, place, name, cfg, size, scale=1.0):
+    """アイコンを囲むエリアの名前を、余白の範囲 place の中央に描く。
+
+    余白より大きい文字はアイコンの後ろに隠れるので、余白に入る大きさまで
+    小さくする。返すのは描いた範囲 (左, 上, 右, 下)。名前を出さない設定と、
+    書ける余白が無い（place が無い）ときは、何も描かずに None を返す。
+    """
+    if not cfg["name_enabled"] or not place:
+        return None
+    left, top, right, bottom = place
+    size = min(size, max(1, round((bottom - top) * _NAME_BAND)))
+    side = round(min(_NAME_SIDE * scale, _NAME_SIDE_MOST * (right - left)))
+    room = right - left - 2 * side
+    font = _font_for(name, size, bold=True)
+    ascent, descent = font.getmetrics()
+    # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
+    baseline = round((top + bottom + ascent - descent) / 2)
+    smallest = max(1, math.ceil(size * _NAME_SHRINK))
+    while size > smallest and draw.textlength(name, font=font) > room:
+        size -= 1
+        font = _font_for(name, size, bold=True)
+    entry = {"xy": ((left + right) / 2, baseline), "font": font, "anchor": "ms",
+             "text": _fit_text(draw, name, font, room)}
+    draw.text(**entry, fill=_parse_color(cfg["title_color"], (255, 255, 255)))
+    return draw.textbbox(**entry)
 
 
 def draw_panel_text(draw, place, name, items, cfg, title_size, item_size):
@@ -531,27 +570,40 @@ def render_wallpaper(groups, width, height, config=None):
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    for x0, y0, x1, y1, _name, color, _items in placed:
+    radius = int(cfg["radius"])
+    for x0, y0, x1, y1, _name, color, _items, group in placed:
         fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
         outline = None
         if cfg["border_enabled"]:
             outline_rgb = border_rgb if border_rgb is not None else color
             outline = outline_rgb + (outline_alpha,)
-        if fill is not None or outline is not None:
+        if fill is None and outline is None:
             # Pillow draws a white frame even for fill=None/outline=None,
             # so skip the call entirely when both are off.
-            odraw.rounded_rectangle(
-                [x0, y0, x1, y1], radius=int(cfg["radius"]),
-                fill=fill,
-                outline=outline,
-                width=outline_width if outline is not None else 1,
-            )
+            continue
+        look = {"fill": fill, "outline": outline,
+                "width": outline_width if outline is not None else 1}
+        edges = _get(group, "edges", default=())
+        if len(edges) > 4:
+            odraw.polygon(rounded(edges, radius), **look)
+        else:
+            odraw.rounded_rectangle([x0, y0, x1, y1], radius=radius, **look)
     image = Image.alpha_composite(image.convert("RGBA"), overlay) \
         .convert("RGB")
     draw = ImageDraw.Draw(image)
 
-    for x0, y0, x1, _y1, name, _color, items in placed:
-        draw_panel_text(draw, (x0, y0, x1), name, items, cfg,
+    for x0, y0, x1, _y1, name, _color, items, group in placed:
+        text = cfg
+        if _get(group, "edges"):
+            # 名前は、アイコンに重ならない余白に出す。一覧は、枠からはみ出さない
+            # よう、いちばん上の辺の下に並べる。そこに名前があれば、その下から。
+            place = _get(group, "name_place")
+            named = draw_name(draw, place, name, cfg, title_size)
+            text = {**cfg, "name_enabled": False}
+            (x0, y0, *_), (x1, *_) = group["edges"][:2]
+            if named and place[1] == y0:
+                y0 = max(y0, place[3] - int(cfg["padding"]))
+        draw_panel_text(draw, (x0, y0, x1), name, items, text,
                         title_size, item_size)
 
     widget_layer = cfg.get("widget_layer")

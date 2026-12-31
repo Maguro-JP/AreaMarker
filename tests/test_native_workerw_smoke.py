@@ -262,7 +262,7 @@ class StillAreaTest(unittest.TestCase):
 
     def image(self, text):
         return render_wallpaper(
-            [{**smoke.area_group(self.RECT)[0], "pad": 24}], *SIZE,
+            smoke.area_group(self.RECT), *SIZE,
             {"border_color": smoke.BORDER_COLOR, "text_enabled": text,
              "border_width": smoke.BORDER_WIDTH})
 
@@ -275,6 +275,29 @@ class StillAreaTest(unittest.TestCase):
         self.assertEqual(rest.getpixel((97, 100)), 0)
         self.assertEqual(rest.getpixel((95, 100)), 255)
         self.assertEqual(rest.getpixel((404, 263)), 255)
+
+
+class BentAreaTest(unittest.TestCase):
+    """L 字の枠を、四角の枠や、枠の無い画面と見分けること。"""
+
+    RECT = (60, 40, 420, 260)
+
+    def problems(self, groups):
+        def drawn(groups):
+            return render_wallpaper(
+                groups, *SIZE, {"border_color": smoke.BORDER_COLOR,
+                                "border_width": smoke.BORDER_WIDTH,
+                                "border_opacity": 100})
+
+        return smoke.bent_problems(drawn(smoke.area_group((0, 0, 1, 1))),
+                                   drawn(groups), self.RECT, _everywhere())
+
+    def test_bent_frame_is_told_from_a_box(self):
+        self.assertEqual(self.problems(smoke.bent_group(self.RECT)), [])
+        self.assertEqual(len(self.problems(smoke.area_group(self.RECT))), 2)
+        nothing = self.problems(smoke.area_group((0, 0, 1, 1)))
+        self.assertEqual(len(nothing), 1)
+        self.assertIn("沿っていません", nothing[0])
 
 
 class ScenarioTest(unittest.TestCase):

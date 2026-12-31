@@ -46,6 +46,7 @@ from .config import (
     border_width,
     color_overrides,
     fill_enabled,
+    hidden_areas,
     items_enabled,
     load_config,
     monitor_content,
@@ -58,7 +59,7 @@ from .config import (
     widgets_config,
 )
 from .grouping import (
-    group_index, item_key, normalize_grouping, normalize_groups,
+    find_groups, normalize_grouping, normalize_groups,
 )
 
 _log = logging.getLogger(__name__)
@@ -130,7 +131,7 @@ def _positioned_groups(items, overrides, cfg=None, image_size=None, icons=None):
     名前で突き合わせて種類を決め、areas_from_positions で近さごとに
     まとめる。色の上書きはエリア名に対してここでも反映する。
     cfg があれば、エリアごとの上書き (areas の color) を colors より
-    優先し、各グループに enabled (エリアのオンオフ) を付ける。
+    優先し、オフにしたエリアは返さない。
     位置かモニターの並びが分からない環境 (Windows 以外・読み取り失敗・
     例外) では None を返し、呼び出し側は種類別のエリアに落とす。ずれた
     場所に描くより、位置に頼らないエリアの方がよいため。
@@ -162,36 +163,32 @@ def _positioned_groups(items, overrides, cfg=None, image_size=None, icons=None):
         [{**place, "kind": kind_by_name.get(place["name"], "other")}
          for place in positions if place["name"]], monitors,
         rule=(cfg or {}).get("grouping"),
-        registered=(cfg or {}).get("groups"))
+        registered=(cfg or {}).get("groups"), names=name_enabled(cfg or {}),
+        hidden=hidden_areas(cfg or {}))
     if image_size is not None:
         groups = place_on_still(groups, monitors, image_size)
         if positions and not groups:
-            # 画像に載るアイコンが無い（全部が別のモニターにある）。
+            # 画像に載るエリアが無い（全部が別のモニターにあるなど）。
             return None
     for group in groups:
         if group.get("registered"):
-            continue                    # 色とオンオフは、グループの側で決まる
+            continue                    # 色は、グループの側で決まる
         if group.get("name") in overrides:
             group["color"] = overrides[group["name"]]
         if cfg is not None:
             entry = area_overrides(cfg).get(group.get("name"), {})
             if entry.get("color"):
                 group["color"] = entry["color"]
-            group["enabled"] = area_enabled(cfg, group.get("name"))
     return groups
 
 
 def _registered_groups(items, cfg) -> tuple:
     """登録したグループの一覧と、どのグループにも入っていない物を返す。"""
     registered = normalize_groups(cfg.get("groups"))
-    listed = group_index(registered)
     groups = [{**group, "items": []} for group in registered]
     rest = []
-    for item in items:
-        path = Path(str(_item_field(item, "path") or ""))
-        names = (_item_field(item, "name"), path.name, path.stem)
-        index = next((listed[item_key(name)] for name in names
-                      if name and item_key(name) in listed), None)
+    found = find_groups([_item_field(item, "name") for item in items], registered)
+    for item, index in zip(items, found):
         if index is None:
             rest.append(item)
         else:

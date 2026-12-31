@@ -289,6 +289,37 @@ def area_group(rect):
              "items": ["見積もり.xlsx", "メモ帳"], "rect": rect}]
 
 
+def bent_group(rect):
+    """area_group の枠を、右上の 4 分の 1 がへこんだ L 字にした物。
+
+    揺れて外へ出る幅は、BORDER_IN の幅の帯に収まる大きさにする。
+    """
+    x0, y0, x1, y1 = rect
+    across, down = (x0 + x1) // 2, (y0 + y1) // 2
+    return [{**area_group(rect)[0], "name_place": (x0, y0, across, y0 + 24),
+             "edges": tuple((x, y, 24, BORDER_IN - 2) for x, y in (
+                 (x0, y0), (across, y0), (across, down), (x1, down),
+                 (x1, y1), (x0, y1)))}]
+
+
+def bent_problems(before, after, rect, visible, scale=1.0):
+    """bent_group(rect) の枠が、へこみに沿って描かれているかを調べる。"""
+    x0, y0, x1, y1 = rect
+    dent = (x0 + x1) // 2, y0, x1, (y0 + y1) // 2
+    _top, bottom, left, _right = border_shares(after, dent, visible, scale)
+    problems = []
+    if any((side or 0.0) < EDGE_MIN for side in (bottom, left)):
+        problems.append(
+            f"L 字の枠が、へこみに沿っていません（下 {bottom}、左 {left}）")
+    reach = round(BORDER_OUT * scale)
+    inside = dent[0] + reach, dent[1], dent[2], dent[3] - reach
+    drawn = share(changed_mask(before, after, CHANGED).crop(inside),
+                  visible.crop(inside))
+    if drawn is None or drawn > LEFTOVER_MAX:
+        problems.append(f"L 字の枠の、へこんだ所が塗られています（{drawn}）")
+    return problems
+
+
 def sample_rects(monitor):
     """離れた 2 か所を返す。アイコンの並ぶ左側は避ける。
 
@@ -542,6 +573,7 @@ def _observe_effect(mode, desktop, session, before, out, rects):
     time.sleep(0.5)
     if wallpaper.frame_count <= count:
         problems.append("エリアを差し替えたあと、動きが止まりました")
+    problems += _check_bent(mode, desktop, wallpaper, out, visible, rects)
     return problems + _check_icons(mode, desktop, wallpaper, out)
 
 
@@ -574,6 +606,7 @@ def _observe_still(mode, desktop, session, before, out, rects):
     if mode == "areas":
         problems += _check_update(
             mode, desktop, wallpaper, out, visible, rects)
+        problems += _check_bent(mode, desktop, wallpaper, out, visible, rects)
         problems += _check_icons(mode, desktop, wallpaper, out)
     return problems
 
@@ -621,6 +654,18 @@ def _check_update(mode, desktop, wallpaper, out, visible, rects):
     left_over = border_shares(image, first, visible, fineness(desktop.primary))
     if any((value or 0.0) > 1 - EDGE_MIN for value in left_over):
         problems.append("差し替える前のエリアが残っています")
+    return problems
+
+
+def _check_bent(mode, desktop, wallpaper, out, visible, rects):
+    """L 字の枠を出す。始めるときのエリアは、もう 1 つの場所にある。"""
+    before = desktop.grab()
+    wallpaper.update_groups(bent_group(_to_screen(desktop, rects[0])))
+    time.sleep(1.5)
+    image = _grab(desktop, out, f"{mode}-7-bent")
+    problems = bent_problems(
+        before, image, rects[0], visible, fineness(desktop.primary))
+    print(f"{mode}: bent {problems or 'ok'}", flush=True)
     return problems
 
 

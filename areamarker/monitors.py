@@ -30,6 +30,7 @@ class Monitor:
 
     id は設定ファイルのキーに使う、変わらない名前。device は「\\\\.\\DISPLAY1」の
     形の名前で、つなぎ方で変わることがある。scale は表示の拡大率（150% は 1.5）。
+    work は、タスクバーを除いた範囲 (左, 上, 右, 下)。分からなければ None。
     """
 
     x: int
@@ -41,6 +42,7 @@ class Monitor:
     name: str = ""
     primary: bool = False
     scale: float = 1.0
+    work: tuple | None = None
 
     @property
     def right(self) -> int:
@@ -54,6 +56,11 @@ class Monitor:
     def rect(self) -> tuple:
         """(左, 上, 右, 下)。"""
         return self.x, self.y, self.right, self.bottom
+
+    @property
+    def usable(self) -> tuple:
+        """タスクバーを除いた範囲。分からなければ、モニターの全体。"""
+        return self.work or self.rect
 
     @property
     def number(self) -> int:
@@ -191,7 +198,9 @@ def _list_monitors_windows() -> list:
             rect.bottom - rect.top, id=screen.DeviceID or info.szDevice,
             device=info.szDevice, name=screen.DeviceString,
             primary=bool(info.dwFlags & _MONITORINFOF_PRIMARY),
-            scale=_monitor_scale(handle)))
+            scale=_monitor_scale(handle),
+            work=(info.rcWork.left, info.rcWork.top,
+                  info.rcWork.right, info.rcWork.bottom)))
     return normalize_monitors(monitors)
 
 

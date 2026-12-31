@@ -117,10 +117,10 @@ class LookTest(PreviewCase):
         left, top, right, bottom = differs(
             self.loaded(self.preview(one)),
             self.loaded(self.preview({**one, "name_enabled": False})))
-        # 名前は、アイコンの上の余白の中央にある。
-        self.assertGreaterEqual(top, 21)
-        self.assertLessEqual(bottom, 37)
-        self.assertAlmostEqual((left + right) / 2, 81.6, delta=3)
+        # 名前は、アイコンの上の余白（縮める前の 22〜46）の中央にある。
+        self.assertGreaterEqual(top, 22 * 0.6)
+        self.assertLessEqual(bottom, 46 * 0.6)
+        self.assertAlmostEqual((left + right) / 2, 130 * 0.6, delta=3)
 
     def test_icons_are_in_front_of_the_areas(self):
         """塗りを濃くしても、アイコンの画素は変わらない。"""

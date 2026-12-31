@@ -56,7 +56,7 @@ class AreasFromPositionsTest(unittest.TestCase):
     def test_rect_has_padding_and_icon_size(self):
         groups = areas_from_positions([app("a.lnk", 200, 200)])
         self.assertEqual(groups[0]["rect"], (176, 176, 300, 324))
-        self.assertEqual(groups[0]["pad"], 24)
+        self.assertEqual([edge[2] for edge in groups[0]["edges"]], [24] * 4)
 
     def test_rect_covers_all_members(self):
         groups = areas_from_positions([
@@ -165,7 +165,7 @@ class RealRectTest(unittest.TestCase):
     def test_negative_places_and_the_scale_of_the_monitor(self):
         group, = areas_from_positions(
             [icon("a", -2000, -150)], [self.MAIN, self.LEFT])
-        self.assertEqual(group["pad"], 36)
+        self.assertEqual([edge[2] for edge in group["edges"]], [36] * 4)
         self.assertEqual(group["rect"],
                          (-2014 - 36, -152 - 36, -1940 + 36, -62 + 36))
         # 矩形を読めないときは、そのモニターの拡大率の升目とみなす。
@@ -176,6 +176,20 @@ class RealRectTest(unittest.TestCase):
     def test_area_stays_inside_its_monitor(self):
         group, = areas_from_positions([icon("a", 15, 3)], [self.MAIN])
         self.assertEqual(group["rect"][:2], (0, 0))
+
+    def test_only_the_part_on_the_monitor_is_enclosed(self):
+        """端に掛かるアイコンでも、枠と名前が見える所に収まること。"""
+        for x, y in ((-30, 300), (1890, 300), (300, 1040), (-30, -40)):
+            bent = [icon("a", x, y), icon("b", x, y + 110), icon("c", x + 90, y + 110)]
+            for icons in (bent[:1], bent):
+                group, *rest = areas_from_positions(icons, [self.MAIN])
+                if rest:
+                    continue            # 下半分は、画面の外
+                with self.subTest(x=x, y=y, count=len(icons)):
+                    for left, top, *_room in group["edges"]:
+                        self.assertTrue(0 <= left <= 1920 and 0 <= top <= 1080)
+                    left, _top, right, _bottom = group["name_place"]
+                    self.assertTrue(0 <= left < right <= 1920)
 
     def test_icon_outside_every_monitor_is_left_out(self):
         self.assertEqual(

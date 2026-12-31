@@ -117,6 +117,38 @@ class OutlineTest(unittest.TestCase):
                 self.assertAlmostEqual(sum(turns), 2 * math.pi, places=6)
                 self.assertLess(max(map(abs, turns)), math.radians(20))
 
+    def test_bent_frames_keep_the_same_promises(self):
+        """段のある枠でも、アイコンを囲み、滑らかで、決めた幅より外へ出ない。"""
+        steps = ((100, 100, 24, 33), (202, 100, 24, 33), (202, 198, 11, 2),
+                 (420, 198, 24, 33), (420, 420, 24, 33), (100, 420, 24, 14))
+        slit = ((100, 100, 24, 33), (226, 100, 24, 15), (226, 300, 24, 15),
+                (256, 300, 24, 15), (256, 100, 24, 15), (382, 100, 24, 33),
+                (382, 420, 24, 33), (100, 420, 24, 33))
+        for mode in MODES:
+            for edges in (steps, slit):
+                bent = panel(rect=(100, 100, edges[-3][0], 420), edges=edges)
+                sim = running(mode, bent)
+                body = sim.bodies[0]
+                for frame in range(120):
+                    sim.step(0.05)
+                    outline = drawn(sim.outline(body))
+                    with self.subTest(mode=mode, frame=frame, edges=len(edges)):
+                        turns = []
+                        for a, b, c in zip(outline, outline[1:] + outline[:1],
+                                           outline[2:] + outline[:2]):
+                            turn = math.atan2(c[1] - b[1], c[0] - b[0]) \
+                                - math.atan2(b[1] - a[1], b[0] - a[0])
+                            turns.append(
+                                (turn + math.pi) % (2 * math.pi) - math.pi)
+                        self.assertAlmostEqual(sum(turns), 2 * math.pi, places=6)
+                        self.assertLess(max(map(abs, turns)), math.radians(30))
+                        for x, y in outline:
+                            self.assertTrue(70 <= x and 66 <= y <= 454)
+                            if edges is steps and 240 < x < 390:
+                                self.assertGreater(y, 195)
+                            if edges is slit and 238 < x < 244:
+                                self.assertGreater(y, 285)
+
     def test_outline_stays_on_its_monitor(self):
         for mode in MODES:
             sim = running(mode, panel(rect=(0, 0, 150, 1080)))

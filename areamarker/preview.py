@@ -34,7 +34,7 @@ from .areas import DEFAULT_AREAS, area_for_kind
 from .d2d import IDENTITY
 from .grouping import normalize_grouping, normalize_groups
 from .monitors import Monitor, list_monitors
-from .positions import DEFAULT_ICON_SIZE, areas_from_positions
+from .positions import areas_from_positions
 from .scan import (
     KIND_APP, KIND_ARCHIVE, KIND_DOCUMENT, KIND_FOLDER, KIND_IMAGE, KIND_OTHER,
 )
@@ -49,35 +49,38 @@ VIEW = (800, 450)
 _CARD_VIEW = (356, 200)
 _TASKBAR = 40
 
-#: 並べるアイコン: (名前, 種類, 左, 上)。近い物どうしが 1 つのエリアになる。
-_ICONS = (
-    ("a", KIND_APP, 60, 60), ("b", KIND_APP, 136, 60),
-    ("c", KIND_APP, 60, 160), ("d", KIND_APP, 136, 160),
-    ("e", KIND_DOCUMENT, 330, 60), ("f", KIND_DOCUMENT, 406, 60),
-    ("g", KIND_DOCUMENT, 482, 60),
-    ("h", KIND_IMAGE, 560, 254), ("i", KIND_IMAGE, 636, 254),
-)
+#: アイコンの升目と、絵と名前を囲む矩形の大きさ。本物のデスクトップの、表示の
+#: 拡大率が 100% で、名前が 1 行のときに合わせる。
+_CELL, _BOX = (78, 98), (78, 70)
+
+
+def _placed(left, top, rows) -> tuple:
+    """升目の図からアイコンの並び (名前, 種類, 左, 上) を作る。"""
+    return tuple((name, _KINDS[kind], left + _CELL[0] * column, top + _CELL[1] * row)
+                 for row, line in enumerate(rows)
+                 for column, (name, kind) in enumerate(zip(line[::2], line[1::2]))
+                 if name != ".")
+
+
+_KINDS = {"p": KIND_APP, "d": KIND_DOCUMENT, "i": KIND_IMAGE,
+          "f": KIND_FOLDER, "z": KIND_ARCHIVE, "o": KIND_OTHER}
+#: 並べるアイコン。1 つは「名前と種類」の 2 文字で、「..」は空いた升目。
+#: 近い物どうしが 1 つのエリアになる。
+_ICONS = _placed(52, 46, (
+    "apbp....edfdgd..", "cpdp............", "............hiii"))
 #: 残りの 3 種類のエリアを見せるときのアイコン。
-_MORE_ICONS = (
-    ("a", KIND_FOLDER, 60, 60), ("b", KIND_FOLDER, 136, 60),
-    ("c", KIND_FOLDER, 60, 160), ("d", KIND_FOLDER, 136, 160),
-    ("e", KIND_ARCHIVE, 330, 60), ("f", KIND_ARCHIVE, 406, 60),
-    ("g", KIND_ARCHIVE, 482, 60),
-    ("h", KIND_OTHER, 560, 254), ("i", KIND_OTHER, 636, 254),
-)
-#: まとめ方の違いが見える並び。横・縦・斜めの隣と、1 マス空いた物がある。
-_GROUP_ICONS = (
-    ("a", KIND_APP, 40, 34), ("b", KIND_APP, 136, 34),
-    ("c", KIND_APP, 232, 154), ("d", KIND_DOCUMENT, 328, 154),
-    ("e", KIND_IMAGE, 472, 34), ("f", KIND_IMAGE, 472, 154),
-    ("g", KIND_FOLDER, 664, 154), ("h", KIND_FOLDER, 664, 274),
-    ("i", KIND_OTHER, 40, 274),
-)
-#: その並びの升目。本物のデスクトップのように、アイコンの間を空ける。
-_GROUP_CELL = (96, 120)
+_MORE_ICONS = _placed(52, 46, (
+    "afbf....ezfzgz..", "cfdf............", "............hoio"))
+#: まとめ方の違いが見える並び。横・縦・斜めの隣と、1 マス空いた物、L 字に
+#: 並んだ物がある。
+_GROUP_ICONS = _placed(52, 40, (
+    "apbp......ei....", "....cpdd..fi..gf", "io..........jfhf"))
 #: 見本で、登録したグループに入っていることにするアイコン。本物の名前は
-#: 見本に無いので、上から順のグループに、この組を割り当てる。
-_GROUP_MEMBERS = (("e", "f", "g"), ("a", "b"), ("c", "d"))
+#: 見本に無いので、上から順のグループに、この組を割り当てる。最初の組には、
+#: 離れた物と L 字の並びがあり、枠の形と付け方の違いが見える。
+_GROUP_MEMBERS = (("f", "g", "h", "j"), ("a", "b"), ("c", "d"), ("e",), ("i",))
+#: 見本に出せるグループの数。
+SAMPLE_GROUPS = len(_GROUP_MEMBERS)
 #: 見本の並び。icons と more はアイコンを囲むふだんのエリアで、載る種類が違う。
 #: group は、まとめ方と登録したグループの違いが見える並び。
 #: list は、アイコンの場所を使わず種類別に並べ、中身の一覧も描く。
@@ -88,7 +91,7 @@ _LISTED = ((KIND_APP, ("ゲーム", "表計算", "地図", "音楽")),
            (KIND_IMAGE, ("海", "山の朝")))
 #: list の文字の大きさ。縮めた見本でも 12px 以上になるようにする。
 _LISTED_TEXT = {"title_size": 26, "item_size": 21}
-_CARD_ICONS = (("a", KIND_APP, 102, 50), ("b", KIND_APP, 178, 50))
+_CARD_ICONS = _placed(100, 58, ("apbp",))
 
 #: カードにできる見た目。config.MONITOR_MODES のうち、inherit 以外。
 THUMBNAIL_LOOKS = tuple(
@@ -471,8 +474,8 @@ class _Pen:
 
 def _draw_icon(pen, name, kind, x, y) -> None:
     """アイコン 1 つと、その名前の代わりの帯を描く。x, y は升目の左上。"""
-    x += (DEFAULT_ICON_SIZE[0] - 48) / 2
-    y += 6
+    x += (_CELL[0] - 48) / 2
+    y += 2
     if kind == KIND_APP:
         back, mark = {
             "a": (_PAPER, _INK), "b": (_ORANGE, _INK),
@@ -685,14 +688,12 @@ class _Desk:
                      if group["enabled"]]
             registered = [{**group, "items": members}
                           for group, members in zip(shown, _GROUP_MEMBERS)]
-        wide, tall = DEFAULT_ICON_SIZE
         return areas_from_positions(
-            [{"name": icon, "kind": kind, "x": x, "y": y,
-              "rect": (x, y, x + wide, y + tall),
-              "cell": _GROUP_CELL if self.arrangement == "group"
-              else DEFAULT_ICON_SIZE}
+            [{"name": icon, "kind": kind, "x": x, "y": y, "cell": _CELL,
+              "rect": (x, y, x + _BOX[0], y + _BOX[1])}
              for icon, kind, x, y in self._icons[self.arrangement]],
-            [self.monitor], rule=rule, registered=registered)
+            [self.monitor], rule=rule, registered=registered,
+            names=_config.name_enabled(cfg), hidden=_config.hidden_areas(cfg))
 
     def _colored(self, cfg) -> list:
         """エリアごとの色とオンオフを、設定から付ける。"""

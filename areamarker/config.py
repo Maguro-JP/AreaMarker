@@ -476,6 +476,11 @@ def area_enabled(cfg: dict, name: str) -> bool:
     return True
 
 
+def hidden_areas(cfg: dict) -> set:
+    """設定でオフにしたエリアの名前。"""
+    return {name for name in area_overrides(cfg) if not area_enabled(cfg, name)}
+
+
 def photoframe_config(cfg: dict) -> dict:
     """設定からフォトフレームの節を取り出し、正規化して返す。"""
     return normalize_photoframe(cfg.get("photoframe"))

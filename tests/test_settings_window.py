@@ -17,6 +17,7 @@ from areamarker import (
     autostart, config, settings, settings_pages, settings_window, tray, ui_kit,
 )
 from areamarker.monitors import Monitor
+from areamarker.preview import SAMPLE_GROUPS
 
 COMMAND = '"C:\\x\\AreaMarker.exe" --startup'
 SCREENS = [
@@ -600,7 +601,7 @@ class PagesTest(WindowTestCase):
                       "group.remove", "group.together", "group.name",
                       "group.color", "group.enabled", "group.members",
                       "group.take", "group.others", "group.put",
-                      "group.reload", "group.singles", "group.clear",
+                      "group.reload", "group.singles", "group.shape",
                       "group.padding"),
             "photo": ("photo.enabled", "photo.folder", "photo.folder.clear",
                       "photo.images", "photo.add", "photo.remove",
@@ -821,6 +822,73 @@ class PagesTest(WindowTestCase):
 
         self.open(inspect)
 
+    def test_registered_icon_is_found_under_its_other_name(self):
+        """拡張子の表示を切り替えたあとも、登録した物として扱うこと。"""
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names",
+                              lambda: ["memo", "table"]):
+                window.show_page("group")
+                page = window.pages["group"]
+                page.groups = [{"name": "Work", "color": "#123456",
+                                "enabled": True, "items": ["memo.txt", "gone"]}]
+                page._list(0)
+                self.assertEqual(page.members.items,
+                                 ["memo.txt", "gone（今のデスクトップに無い）"])
+                self.assertEqual(page.others.items, ["table"])
+
+        self.open(inspect)
+
+    def test_name_pasted_with_a_line_break_becomes_one_line(self):
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names", list):
+                window.show_page("group")
+            page = window.pages["group"]
+            page.add()
+            page.one["name"].set("仕事\n 用 ")
+            window.root.update()
+            self.assertIn("仕事 用（0 個）", page.list.items[0])
+            self.assertEqual(page.problems(), [])
+            names = [group["name"] for group in
+                     window.preview._desk._grouped(window.sample_cfg)]
+            self.assertIn("仕事 用", names)
+            self.assertTrue(window.save())
+            self.assertEqual(self.saved()["groups"][0]["name"], "仕事 用")
+
+        self.open(inspect)
+
+    def test_every_group_shows_in_the_sample_or_is_told_not_to(self):
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names", list):
+                window.show_page("group")
+            page = window.pages["group"]
+            for count in range(1, SAMPLE_GROUPS + 2):
+                page.add()
+                window.root.update()
+                names = {group["name"] for group in
+                         window.preview._desk._grouped(window.sample_cfg)}
+                shown = min(count, SAMPLE_GROUPS)
+                self.assertLessEqual(
+                    {f"グループ {index + 1}" for index in range(shown)}, names)
+                self.assertEqual("上から" in window.caption.message,
+                                 count > SAMPLE_GROUPS)
+
+        self.open(inspect)
+
+    def test_choices_for_boxes_show_only_for_boxes(self):
+        def inspect(window):
+            with patch.object(settings, "desktop_icon_names", list):
+                window.show_page("group")
+            page = window.pages["group"]
+            window.root.update()
+            self.assertFalse(page.clear.winfo_ismapped())
+            page.v["shape"].set("box")
+            window.root.update()
+            self.assertTrue(page.clear.winfo_manager())
+            self.assertTrue(window.save())
+            self.assertEqual(self.saved()["grouping"]["shape"], "box")
+
+        self.open(inspect)
+
     def test_a_group_needs_a_name_of_its_own(self):
         def inspect(window):
             with patch.object(settings, "desktop_icon_names", list):
@@ -862,7 +930,7 @@ class PagesTest(WindowTestCase):
             self.assertEqual(frames(), {})
             page.add()
             page.v["together"].set(True)
-            self.assertEqual(frames(), {"efg": "グループ 1"})
+            self.assertEqual(frames(), {"fgjh": "グループ 1"})
 
         self.open(inspect)
 

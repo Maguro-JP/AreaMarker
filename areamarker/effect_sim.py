@@ -8,9 +8,12 @@
 - 泡 … 高さの違うゆるい波が、輪郭をゆっくり回る
 - ゼリー … 波ごとのばねが揺れて収まる。収まっても、小さな揺れは残る
 
-守ること: 輪郭は矩形の辺より INWARD 画素を超えて内側へ入らず、角でも
-矩形を CORNER_ROOM 画素縮めた範囲を必ず囲む。アイコンはその内側にある。
-画面の縁に触れる角は余白が欠けているので、EDGE_RADIUS まで丸みを小さくする。
+エリアの矩形は、アイコンの並びに沿った多角形（frames.Frame）でもよい。
+
+守ること: 輪郭は枠の辺より INWARD 画素を超えて内側へ入らず、角でも、余白の
+ある枠を CORNER_ROOM 画素縮めた範囲を必ず囲む。アイコンはその内側にある。
+余白の欠けた角は、EDGE_RADIUS まで丸みを小さくする。外へは、辺ごとに決まった
+幅（隣の枠との間の半分など）を超えて出ない。
 座標は、描く面の左上を (0, 0) とする実画素で、y は下へ増える。
 """
 from __future__ import annotations
@@ -20,6 +23,10 @@ import random
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 
+from .frames import (
+    BOTTOM, LEFT, RIGHT, TOP, arc, box_corners, edge_side, spaced,
+)
+
 MODES = ("bubble", "jelly")
 
 # 遅れたコマは追いかけず、1 コマで進める時間をここまでにする（秒）。
@@ -27,19 +34,29 @@ MAX_STEP = 0.1
 
 # 辺が矩形より内側へ入ってよい幅。拡大率 1 のときの画素。
 INWARD = 2.0
-# 角の丸みで欠けてよい幅。エリアの矩形はアイコンの外側に 24 画素の余白を
-# 持つ（positions.DEFAULT_PADDING）ので、それより小さくする。
+# 角の丸みで欠けてよい幅。枠はアイコンの外側に USUAL_PAD 画素の余白を持つ
+# ので、それより小さくする。余白がこれと違う角では、同じ割合で変える。
 CORNER_ROOM = 20.0
-# 画面の縁に触れる角の丸み（拡大率 1 のときの画素）。角の欠けは対角の向きで
+USUAL_PAD = 24.0
+# 余白の無い角の丸み（拡大率 1 のときの画素）。角の欠けは対角の向きで
 # この約 3 分の 1 になり、縁ぎりぎりに置いたアイコンも数画素の差で収まる。
 EDGE_RADIUS = 14.0
 
+#: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
+USUAL_HEIGHT = 1080
+
+# 輪郭が外へ出る幅の上限（細かさ 1 のときの画素）。いつもの張り出し、辺の
+# 中央の膨らみ、波の順。
+_MARGIN, _BOW, _OUTWARD = 3.0, 12.0, {"bubble": 6.0, "jelly": 18.0}
+#: その合計の、いちばん大きい値。
+MAX_BULGE = _MARGIN + _BOW + max(_OUTWARD.values())
+
 # 角の丸め方。2 で円、大きいほど四角に近い。
 _CORNER_POWER = 2.5
-_CORNER_CUT = 1 - 2 ** (-1 / _CORNER_POWER)
 _CORNER_STEPS = 14      # 長さを測るための細かさ
 _CORNER_POINTS = 6      # 描くときに角 1 つへ置く点の数
 _SIDE_POINTS = 64       # 辺 1 つへ置く点の数の上限。毎コマの計算を抑える
+_ALL_SIDE_POINTS = 200  # 辺の全部へ置く点の数の、おおよその上限
 
 _TAU = 2 * math.pi
 
@@ -65,7 +82,8 @@ class AreaPanel:
     """エリア 1 つの、置き場所と中身。
 
     bounds は輪郭が出てはいけない範囲（エリアのあるモニター）。scale は
-    画面の細かさの倍率で、縦 1080 画素の画面を 1 とする。
+    画面の細かさの倍率で、縦 1080 画素の画面を 1 とする。edges は枠の形で、
+    frames.Frame の物と同じ。無ければ rect をそのまま枠とする。
     """
 
     name: str
@@ -75,60 +93,152 @@ class AreaPanel:
     items: tuple = ()
     scale: float = 1.0
     title: tuple = ()      # 名前を描く範囲 (左, 上, 右, 下)。光がよける
+    edges: tuple = ()
+
+    @property
+    def frame(self) -> tuple:
+        """枠の辺の並び。1 辺は (始まりの x, y, 余白, 外へ動いてよい幅)。"""
+        if self.edges:
+            return self.edges
+        # 画面の縁に触れる辺は、余白が欠けているとみなす。
+        left, top, right, bottom = self.rect
+        rooms = (top - self.bounds[1], self.bounds[2] - right,
+                 self.bounds[3] - bottom, left - self.bounds[0])
+        return tuple((*corner, USUAL_PAD if room > 0 else 0.0, room)
+                     for corner, room in zip(box_corners(self.rect), rooms))
+
+    def moved(self, dx, dy) -> "AreaPanel":
+        """(dx, dy) だけずらした物。"""
+        def by(place):
+            return tuple(value + (dy if index % 2 else dx)
+                         for index, value in enumerate(place))
+
+        return replace(self, **{name: by(getattr(self, name)) for name in (
+            "rect", "bounds", "title")}, edges=tuple(
+                (x + dx, y + dy, *rest) for x, y, *rest in self.edges))
+
+
+def _roundest(across, down, least, most) -> float:
+    """角の丸みの大きさ。枠の角から (across, down) の点が、丸みで欠けない
+    いちばん大きい物を、least から most の間で返す。
+    """
+    low, high = max(least, across, down), most
+    if low >= high:
+        return high
+    for _ in range(12):
+        middle = (low + high) / 2
+        if ((1 - across / middle) ** _CORNER_POWER
+                + (1 - down / middle) ** _CORNER_POWER) <= 1:
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def _thickness(corners, sides) -> float:
+    """枠のいちばん細い所の幅。"""
+    spans = {TOP: [], RIGHT: [], BOTTOM: [], LEFT: []}
+    for start, end, side in zip(corners, corners[1:] + corners[:1], sides):
+        flat = side in (TOP, BOTTOM)
+        spans[side].append((start[1 if flat else 0], *sorted(
+            (start[0 if flat else 1], end[0 if flat else 1]))))
+    return min((far - near for one, other in ((TOP, BOTTOM), (LEFT, RIGHT))
+                for near, low, high in spans[one]
+                for far, less, more in spans[other]
+                if far > near and less < high and low < more), default=1.0)
 
 
 class AreaShape:
-    """揺れる前の輪郭と、揺れてよい幅。矩形が変わるまで使い回す。"""
+    """揺れる前の輪郭と、揺れてよい幅。枠が変わるまで使い回す。"""
 
     def __init__(self, panel, mode):
         left, top, right, bottom = panel.rect
-        width, height = right - left, bottom - top
-        short, scale = min(width, height), panel.scale
         self.center = ((left + right) / 2, (top + bottom) / 2)
-        self.half = (width / 2, height / 2)
+        self.half = ((right - left) / 2, (bottom - top) / 2)
         self.bounds = panel.bounds
+        scale = panel.scale
+        corners = [edge[:2] for edge in panel.frame]
+        ends = corners[1:] + corners[:1]
+        self._sides = [edge_side(*pair) for pair in zip(corners, ends)]
+        lengths = [math.dist(*pair) for pair in zip(corners, ends)]
+        #: いちばん細い所の幅。
+        self.short = short = _thickness(corners, self._sides)
         self.inward = min(INWARD * scale, 0.05 * short)
-        self.radius = min(
-            0.45 * short, (CORNER_ROOM - self.inward) / _CORNER_CUT)
-        near = min(self.radius, EDGE_RADIUS * scale)
-        out_left, out_top = left <= panel.bounds[0], top <= panel.bounds[1]
-        out_right = right >= panel.bounds[2]
-        out_bottom = bottom >= panel.bounds[3]
-        # 右上から右回りの、角ごとの丸み。
-        self.radii = tuple(near if out else self.radius for out in (
-            out_top or out_right, out_right or out_bottom,
-            out_bottom or out_left, out_left or out_top))
-        self._margin = min(3 * scale, 0.05 * short)
-        self._bow = min(0.05 * short, 12 * scale)
+        self._margin = margin = min(_MARGIN * scale, 0.05 * short)
+        bow = min(0.05 * short, _BOW * scale)
         jelly = mode == "jelly"
         # outward は波で外へ出てよい幅、idle はいつもの揺れの高さ。
         self.outward = min((0.12 if jelly else 0.05) * short,
-                           (18 if jelly else 6) * scale)
+                           _OUTWARD[mode] * scale)
         self.idle = min((0.03 if jelly else 0.02) * short,
                         (4.5 if jelly else 2.4) * scale)
         self.kick = min(0.11 * short, 15 * scale)
-        # 左・上・右・下へ出てよい割合。画面の縁までの空きが足りない側では
-        # 揺れを弱める。縁で切ると、丸い角がとがってしまうため。
-        most = self._margin + self._bow + self.outward
-        self._room = tuple(min(1.0, max(0.0, gap) / most) for gap in (
-            left - panel.bounds[0], top - panel.bounds[1],
-            panel.bounds[2] - right, panel.bounds[3] - bottom))
-        self._trace()
+
+        pads, rooms = zip(*(edge[2:] for edge in panel.frame))
+        count, radii, dents = len(corners), [], set()
+        for index in range(count):
+            spare = pads[index - 1], pads[index]
+            if self._sides[index] != (self._sides[index - 1] + 1) % 4:
+                # へこんだ角の丸みは枠の外へ出るので、外の空きで決める。
+                dents.add(index)
+                spare = (min(rooms[index - 1], rooms[index]),) * 2
+            radii.append(_roundest(
+                *(max(0.0, room * CORNER_ROOM / USUAL_PAD - self.inward)
+                  for room in spare), EDGE_RADIUS * scale,
+                min(0.45 * short, 0.48 * lengths[index - 1],
+                    0.48 * lengths[index])))
+        #: これより深く内側へ寄せると、張り出した角がとがる。
+        self.deepest = 0.8 * min(radius for index, radius in enumerate(radii)
+                                 if index not in dents)
+        # 辺ごとの、揺れの大きさの割合。外の空きが足りない辺では弱める。
+        # 縁で切ると、丸い角がとがってしまうため。へこんだ角では、丸みより
+        # 大きく動くと線が交わるので、そこでも弱める。
+        most = margin + bow + self.outward
+        parts = [min([1.0, max(0.0, room) / most] + [
+                     0.6 * radii[at] / (margin + self.outward)
+                     for at in (index, (index + 1) % count) if at in dents])
+                 for index, room in enumerate(rooms)]
+        # 辺ごとの (中央の座標, 半分の長さ, 中央の膨らみ, 揺れの割合)。
+        self._spans = [
+            ((start[side % 2] + end[side % 2]) / 2, length / 2,
+             min(bow, 0.06 * length), part)
+            for start, end, side, length, part in zip(
+                corners, ends, self._sides, lengths, parts)]
+        self._trace(corners, radii)
         self.outline = self.samples(self._stops())
+        self._light_up(corners, lengths, panel)
+
+    def _light_up(self, corners, lengths, panel) -> None:
+        """光を置く点を決める。"""
+        def turn(before, after, pick):
+            """before から after へ曲がる角のうち、pick で選んだ角の番号。"""
+            return pick((index for index in range(len(corners))
+                         if self._sides[index - 1] == before
+                         and self._sides[index] == after),
+                        key=lambda index: sum(corners[index]))
+
+        def reach(upright, level):
+            return (min(0.42 * lengths[upright], 110 * scale),
+                    min(0.30 * lengths[level], 70 * scale))
+
+        scale = panel.scale
+        size = min(1.0, self.short / (90 * scale)) * scale
         # 左上の光の筋。角を挟んで、左の辺と上の辺へ少しずつ伸ばす。
-        size = min(1.0, short / (90 * scale)) * scale
-        corner = sum(self._corners[3]) / 2
-        reach = min(0.42 * height, 110 * scale), min(0.30 * width, 70 * scale)
+        first = turn(LEFT, TOP, min)
+        corner = sum(self._corners[first - 1]) / 2
+        up, across = reach(first - 1, first)
         self.shine = self._light(
-            corner - reach[0], corner + reach[1], 12, LIGHT_DEPTH * size,
-            2 * scale, panel)
+            corner - up, corner + across, 12, LIGHT_DEPTH * size, 2 * scale,
+            panel)
         # 光の点は角の内側に置く。
         self.spot = self._light(
             corner, corner, 1, SPOT_DEPTH * size, SPOT_SIZE * size, panel)
         # 右下の淡い照り返し。左上の筋の反対側に置く。
-        corner = sum(self._corners[1]) / 2
+        last = turn(RIGHT, BOTTOM, max)
+        corner = sum(self._corners[last - 1]) / 2
+        up, across = reach(last - 1, last)
         self.glow = self._light(
-            corner - 0.7 * reach[1], corner + 0.7 * reach[0], 10,
+            corner - 0.7 * across, corner + 0.7 * up, 10,
             LIGHT_DEPTH * size, 2 * scale, panel)
 
     def _light(self, start, end, count, depth, clear, panel) -> tuple:
@@ -163,17 +273,17 @@ class AreaShape:
             made = self.samples(place(step * stride))
         return first
 
-    def _trace(self) -> None:
-        """上の辺の中央から右回りに、輪郭を細かい折れ線でたどる。"""
-        half_x, half_y = self.half
-        points = [(0.0, -half_y, 0.0, -1.0, 0.0, -1.0)]
-        for sign_x, sign_y, back, radius in zip(
-                (1, 1, -1, -1), (-1, 1, 1, -1), (False, True, False, True),
-                self.radii):
-            quarter = self._quarter(radius)
-            points += [tuple(value * sign for value, sign in zip(
-                           point, (sign_x, sign_y) * 3))
-                       for point in (reversed(quarter) if back else quarter)]
+    def _trace(self, corners, radii) -> None:
+        """最初の辺（上の辺）の中央から右回りに、輪郭を細かい折れ線でたどる。"""
+        points = [((corners[0][0] + corners[1][0]) / 2, corners[0][1],
+                   0.0, -1.0, 0.0, -1.0)]
+        order = [*range(1, len(corners)), 0]
+        #: 角の丸み。2 番目の角から右回りで、矩形なら右上から。
+        self.radii = tuple(radii[index] for index in order)
+        for index in order:
+            points += arc(corners[index], self._sides[index - 1],
+                          self._sides[index], radii[index], _CORNER_STEPS,
+                          _CORNER_POWER)
         points.append(points[0])
         self._path = points
         self._lengths = [0.0]
@@ -181,49 +291,27 @@ class AreaShape:
             self._lengths.append(self._lengths[-1] + math.hypot(
                 after[0] - before[0], after[1] - before[1]))
         self.length = self._lengths[-1]
-        # 角ごとの、始まりと終わりの距離。
+        # 角ごとの、始まりと終わりの距離。並びは radii と同じ。
         size = _CORNER_STEPS + 1
         self._corners = [
             (self._lengths[1 + size * index], self._lengths[size * (index + 1)])
-            for index in range(4)]
-
-    def _quarter(self, radius) -> list:
-        """中心から見て右下の角 1 つを、縦の向きから横の向きへたどる点。
-
-        1 点は (x, y, 外向きの nx, ny, 内側へ寄せるときに戻る向きの ux, uy)。
-        """
-        flat_x, flat_y = self.half[0] - radius, self.half[1] - radius
-        bend = 2 / _CORNER_POWER
-        quarter = []
-        for step in range(_CORNER_STEPS + 1):
-            angle = math.pi / 2 * step / _CORNER_STEPS
-            sin, cos = math.sin(angle), max(0.0, math.cos(angle))
-            nx, ny = sin ** (2 - bend), cos ** (2 - bend)
-            size = math.hypot(nx, ny)
-            ux, uy = sin ** bend, cos ** bend
-            quarter.append((flat_x + radius * ux, flat_y + radius * uy,
-                            nx / size, ny / size, ux, uy))
-        return quarter
+            for index in range(len(corners))]
 
     def _stops(self) -> list:
         """輪郭に置く点の、上の辺の中央からの距離。
 
-        角は細かく、まっすぐな辺は粗く置く。長い辺の両端には角と同じ細かさの
-        点を足し、点をつないだ曲線が角で行き過ぎないようにする。
+        角は細かく、まっすぐな辺は粗く置く。
         """
         stops = []
-        before = self._corners[3]
+        coarse = self.length / _ALL_SIDE_POINTS
+        before = self._corners[-1]
         place, spread = before[1] - self.length, before[1] - before[0]
         for start, end in self._corners:
             fine = min(spread, end - start) / _CORNER_POINTS
             side = start - place
-            if side > 4 * fine:
-                stops.append(place)
-                place, side = place + fine, side - 2 * fine
-            count = min(_SIDE_POINTS, max(1, math.ceil(side / (2.5 * fine))))
-            stops += [place + side * step / count for step in range(count)]
-            if place + side < start:
-                stops.append(place + side)
+            if side > 0:
+                stops += [place, *(place + far for far in spaced(side, fine, max(
+                    2.5 * fine, coarse, side / _SIDE_POINTS)))]
             spread = end - start
             stops += [start + spread * step / _CORNER_POINTS
                       for step in range(_CORNER_POINTS)]
@@ -237,8 +325,7 @@ class AreaShape:
         波ごとの cos と sin, 揺れで動く向きの mx, my)。ux, uy は角の丸みを
         その中心へ縮める向きで、丸みより浅ければ、寄せた線が交わらない。
         """
-        half_x, half_y = self.half
-        room_left, room_top, room_right, room_bottom = self._room
+        size = _CORNER_STEPS + 1
         made = []
         for distance in distances:
             distance %= self.length
@@ -248,24 +335,30 @@ class AreaShape:
             part = (distance - start) / (end - start) if end > start else 0.0
             x, y, nx, ny, ux, uy = (a + (b - a) * part for a, b in zip(
                 self._path[index - 1], self._path[index]))
-            size = math.hypot(nx, ny)
-            nx, ny = nx / size, ny / size
+            long = math.hypot(nx, ny)
+            nx, ny = nx / long, ny / long
+            # この点を挟む 2 つの辺。横の辺（偶数番）と縦の辺が交互に並ぶ。
+            after = (index - 1 + size - 1) // size
+            level, upright = (self._spans[(after - back) % len(self._spans)]
+                              for back in (after % 2, 1 - after % 2))
             # 辺の中央ほど外へ膨らませ、張りのある形にする。
-            swell = (ny * ny * (1 - (x / half_x) ** 2)
-                     + nx * nx * (1 - (y / half_y) ** 2))
+            base = self._margin + sum(
+                share * share * bow * max(0.0, 1 - ((at - middle) / half) ** 2)
+                for share, at, (middle, half, bow, _part) in (
+                    (ny, x, level), (nx, y, upright)))
             angle = _TAU * distance / self.length
             waves = tuple(value for wave in _WAVES for value in (
                 math.cos(wave * angle), math.sin(wave * angle)))
-            made.append((x + self.center[0], y + self.center[1], ux, uy,
-                         self._margin + self._bow * swell, waves,
-                         nx * (room_left if nx < 0 else room_right),
-                         ny * (room_top if ny < 0 else room_bottom)))
+            made.append((x, y, ux, uy, base, waves,
+                         nx * upright[3], ny * level[3]))
         return tuple(made)
 
 
 def _same_place(one, other) -> bool:
-    """2 つの矩形が同じか。原点をずらしたときの端数の違いは無視する。"""
-    return all(abs(a - b) < 0.5 for a, b in zip(one.rect, other.rect))
+    """2 つの枠が同じか。原点をずらしたときの端数の違いは無視する。"""
+    first, second = one.frame, other.frame
+    return len(first) == len(second) and all(
+        math.dist(a[:2], b[:2]) < 0.5 for a, b in zip(first, second))
 
 
 class Body:
@@ -359,11 +452,7 @@ class EffectSim:
     def shift(self, dx, dy) -> None:
         """座標の原点が動いたぶん、全てのエリアをずらす。揺れは変えない。"""
         for body in self.bodies:
-            panel = body.panel
-            body.place(replace(panel, **{
-                name: tuple(value + (dy if index % 2 else dx)
-                            for index, value in enumerate(getattr(panel, name)))
-                for name in ("rect", "bounds", "title")}), self.mode)
+            body.place(body.panel.moved(dx, dy), self.mode)
 
     def _push(self, body, moved) -> None:
         """ゼリーを「ぷるん」と揺らす。moved は動いた向き。"""

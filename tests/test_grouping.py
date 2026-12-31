@@ -2,6 +2,7 @@
 
 import itertools
 import random
+import time
 import unittest
 from unittest.mock import patch
 
@@ -88,16 +89,19 @@ class DirectionTest(unittest.TestCase):
         self.assertEqual(together(icons, singles=False), ["ab"])
 
     def test_padding(self):
-        for padding, pad in ((0, 0), (40, 40)):
-            made, = areas_from_positions(desk((0, 0)), [SCREEN],
-                                         rule={"padding": padding})
+        for pad in (0, 40):
+            made, = areas_from_positions(
+                desk((0, 0)), [SCREEN], rule={"padding": pad}, names=False)
             self.assertEqual(made["rect"],
                              (186 - pad, 148 - pad, 260 + pad, 238 + pad))
-            self.assertEqual(made["pad"], pad)
+            self.assertEqual([edge[2] for edge in made["edges"]], [pad] * 4)
+        # 余白が狭くても、名前を出すなら、読める高さを上に空ける。
+        made, = areas_from_positions(desk((0, 0)), [SCREEN], rule={"padding": 0})
+        self.assertEqual(made["rect"], (186, 148 - 24, 260, 238))
 
 
-class FrameTest(unittest.TestCase):
-    """枠が、ほかのアイコンにも、ほかの枠にも重ならないこと。"""
+class BoxTest(unittest.TestCase):
+    """いつも四角にしても、ほかのアイコンにも、ほかの枠にも重ならないこと。"""
 
     def test_no_frame_covers_the_icon_of_another(self):
         rng = random.Random(4)
@@ -106,7 +110,7 @@ class FrameTest(unittest.TestCase):
             spots = rng.sample(cells, rng.randint(2, 22))
             icons = desk(*spots, kinds=[
                 rng.choice(("app", "image", "folder")) for _ in spots])
-            rule = {"unit": rng.choice(("near", "kind")),
+            rule = {"unit": rng.choice(("near", "kind")), "shape": "box",
                     "vertical": rng.random() < 0.7,
                     "gap": rng.choice((0, 0, 1)),
                     "padding": rng.choice((0, 24, 64))}
@@ -137,8 +141,65 @@ class FrameTest(unittest.TestCase):
     def test_bent_rows_are_kept_whole_when_asked(self):
         bent = desk((0, 0), (0, 1), (1, 1), (2, 1), (2, 0), (1, 0),
                     kinds=["app"] * 5 + ["image"])
-        self.assertEqual(together(bent, unit="kind", clear=False), ["abcde", "f"])
-        self.assertGreater(len(together(bent, unit="kind")), 2)
+        self.assertEqual(together(bent, unit="kind"), ["abcde", "f"])
+        self.assertGreater(len(together(bent, unit="kind", shape="box")), 2)
+        self.assertEqual(together(bent, unit="kind", shape="box", clear=False),
+                         ["abcde", "f"])
+
+    def test_others_do_not_reach_across_the_edge_of_one_big_frame(self):
+        # a と b の枠の中にある c は、外にある d とはつながらない。
+        icons = desk((0, 0), (2, 2), (2, 1), (3, 1))
+        mine = [group("Work", "a", "b")]
+        self.assertEqual(together(icons, mine), ["a", "b", "cd"])
+        self.assertEqual(together(icons, mine, together=True), ["ab", "c", "d"])
+        # 見せないグループの枠は、ほかのまとまりも分けない。
+        mine[0]["enabled"] = False
+        self.assertEqual(together(icons, mine, together=True), ["cd"])
+
+    def test_one_big_frame_holds_the_whole_of_the_icons_inside(self):
+        """中のアイコンの文字が長くても、枠の縁が途中を通らないこと。"""
+        icons = desk((0, 0), (3, 1), (1, 1))
+        left, top, right, bottom = icons[2]["rect"]
+        icons[2]["rect"] = (left, top, right, bottom + 5)
+        made = areas_from_positions(
+            icons, [SCREEN], rule={"together": True},
+            registered=[group("Work", "a", "b")])
+        rects = {one["name"]: one["rect"] for one in made}
+        self.assertEqual(rects["Work"][3], bottom + 5 + 24)
+        self.assertLess(rects["アプリ"][3], rects["Work"][3])
+
+    def test_many_icons_on_one_spot_make_one_frame(self):
+        """並べ終える前の Windows は、全部を同じ所に置くことがある。"""
+        icons = desk(*[(0, 0)] * 300)
+        for index, icon in enumerate(icons):
+            icon["name"] = str(index)
+        for rule in ({}, {"gap": 2, "shape": "box"}):
+            since = time.perf_counter()
+            made, = areas_from_positions(icons, [SCREEN], rule=rule)
+            self.assertEqual(len(made["items"]), 300)
+            # ふつうは 0.2 秒ほど。組ごとに全部を調べ直すと、10 秒を超える。
+            self.assertLess(time.perf_counter() - since, 5)
+
+    def test_narrow_slits_in_one_frame_are_filled(self):
+        """空いた升目を渡る帯と、その下のアイコンの間に、細い隙間を残さない。"""
+        for shape in (((0, 0), (2, 0), (1, 1), (2, 1)),
+                      ((0, 0), (2, 0), (1, 1), (2, 1), (0, 2), (1, 2))):
+            made, = areas_from_positions(
+                desk(*shape), [SCREEN], rule={"gap": 1}, names=False)
+            xs, ys = zip(*(edge[:2] for edge in made["edges"]))
+            with self.subTest(count=len(shape)):
+                self.assertEqual(len(made["edges"]), 6)
+                self.assertGreater(min(
+                    abs(one - other) for line in (xs, ys) for one in line
+                    for other in line if one != other), 30)
+
+    def test_a_ring_around_another_icon_is_opened(self):
+        ring = desk(*((x, y) for y in range(3) for x in range(3)),
+                    kinds=["app"] * 4 + ["image"] + ["app"] * 4)
+        made = together(ring, unit="kind")
+        self.assertIn("e", made)
+        self.assertEqual(sorted("".join(made)), list("abcdefghi"))
+        self.assertGreater(len(made), 2)
 
 
 class RegisteredTest(unittest.TestCase):
@@ -167,17 +228,27 @@ class RegisteredTest(unittest.TestCase):
         self.assertEqual(
             together(icons, [group("Work", "a", enabled=False)]), ["b"])
 
+    def test_hidden_area_leaves_its_room_to_the_others(self):
+        icons = desk((0, 1), (0, 2), kinds=("app", "image"))
+        rule = {"unit": "kind"}
+        apps, images = areas_from_positions(icons, [SCREEN], rule=rule)
+        only, = areas_from_positions(icons, [SCREEN], rule=rule,
+                                     hidden={apps["name"]})
+        self.assertEqual(only["name"], images["name"])
+        # 見えない枠の分だけ、上へ広く取れる。
+        self.assertLess(only["rect"][1], images["rect"][1])
+
     def test_bad_values_become_the_defaults(self):
         for raw in (None, [], "near", {"unit": "x", "gap": -1, "padding": "9",
                                        "horizontal": 1, "singles": None}):
             self.assertEqual(normalize_grouping(raw), DEFAULT_GROUPING)
         self.assertEqual(normalize_groups({"name": "x"}), [])
         self.assertEqual(normalize_groups([
-            None, {"name": " "}, group("A", "x", "X", "", color="red"),
-            group("A", "y"), group("B", "x", "z", enabled=False)]), [
+            None, {"name": " \n"}, group("A", "x", "X", "", color="red"),
+            group("A", "y"), group("\tB \r\n 2", "x", "z", enabled=False)]), [
                 {"name": "A", "color": "#FF7A1A", "enabled": True,
                  "items": ["x"]},
-                {"name": "B", "color": "#FF7A1A", "enabled": False,
+                {"name": "B 2", "color": "#FF7A1A", "enabled": False,
                  "items": ["z"]}])
 
     def test_kept_through_the_settings_file(self):
@@ -218,6 +289,10 @@ class RegisteredTest(unittest.TestCase):
                 only = cli._current_groups(
                     {**cfg, "grouping": {"unit": "groups"}})
                 self.assertEqual([one["name"] for one in only], ["Work"])
+                off = cli._current_groups(
+                    {**cfg, "areas": {"フォルダ": {"enabled": False}}})
+                self.assertEqual([one["name"] for one in off if one["items"]
+                                  and one.get("enabled", True)], ["Work"])
 
 
 if __name__ == "__main__":
