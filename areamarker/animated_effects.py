@@ -28,6 +28,7 @@ from . import render as _render
 from .config import animation_enabled, animation_frames, monitor_content
 from .effect_look import AreaStyle, EffectLook, StillLook
 from .effect_sim import MODES, USUAL_HEIGHT, AreaPanel, EffectSim
+from .frames import name_below
 from .monitors import home_of, normalize_monitors, virtual_screen_rect
 from .positions import DEFAULT_PADDING
 
@@ -237,10 +238,11 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
     for home, panel, place in _pinned(groups, layout):
         inside = place and _moved(
             place, -round(panel.rect[0]), -round(panel.rect[1]))
+        below = name_below(panel.edges, place)
         add(home, panel,
-            lambda draw, panel, title_size, _item_size, place=inside:
+            lambda draw, panel, title_size, _item_size, place=inside, below=below:
             _render.draw_name(draw, place, panel.name, cfg, title_size,
-                              panel.scale))
+                              panel.scale, below))
     return AreaLayer(panels, tiles)
 
 

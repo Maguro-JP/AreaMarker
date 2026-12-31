@@ -1,5 +1,6 @@
 """Tests for areamarker.render."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 
@@ -141,6 +142,30 @@ class RenderWallpaperTest(unittest.TestCase):
         self.assertTrue(differs(image, unnamed, (300, 200, 500, 224)))
         self.assertFalse(differs(image, unnamed, (100, 225, 500, 400)))
         self.assertFalse(differs(image, unnamed, (100, 100, 300, 224)))
+
+    def test_name_stands_between_the_line_and_the_icons(self):
+        """線の太さに関わらず、名前がアイコンに重ならず、線にも掛からないこと。"""
+        rect = x0, y0, x1, y1 = 100, 100, 500, 400
+        edges = tuple((*corner, 24, 9) for corner in (
+            (x0, y0), (x1, y0), (x1, y1), (x0, y1)))
+        for name, below, width in itertools.product(
+                ("国", "lg"), (False, True), (0, 1, 3, 6, 9, 16)):
+            top, bottom = (y1 - 24, y1) if below else (y0, y0 + 24)
+            look = {"items_enabled": False, "border_enabled": width > 0,
+                    "border_width": max(1, width)}
+            named, bare = (render_wallpaper([{
+                "name": name, "color": "#ff0000", "items": ["x"],
+                "rect": rect, "edges": edges, "name_place": place,
+            }], 800, 600, look) for place in ((x0, top, x1, bottom), None))
+            _l, high, _r, low = ImageChops.difference(named, bare).getbbox()
+            to_line, to_icon = (bottom - low, high - top) if below \
+                else (high - top, bottom - low)
+            with self.subTest(name=name, below=below, width=width):
+                self.assertGreaterEqual(to_icon, 0)
+                self.assertGreaterEqual(low - high, 10)
+                if width < 10:
+                    self.assertGreaterEqual(to_line, width)
+                    self.assertLessEqual(abs(to_line - width - to_icon), 2)
 
     def test_items_start_below_the_name(self):
         """名前の余白が広くても、一覧が名前に重ならないこと。"""

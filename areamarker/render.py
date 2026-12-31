@@ -60,7 +60,7 @@ from collections.abc import Mapping
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from .config import items_enabled, name_enabled
-from .frames import rounded
+from .frames import name_below, rounded
 
 __all__ = ["render_wallpaper", "DEFAULT_CONFIG"]
 
@@ -203,6 +203,10 @@ def _font_for(text, size, bold=False):
 # アイコンを囲むエリアの名前。余白のうち、文字に使う割合。残りは縁に
 # 掛からない分。
 _NAME_BAND = 5 / 6
+# 枠の線に掛からないように縮めるのは、この大きさ（細かさ 1 のときの画素）まで。
+_NAME_LEAST = 12
+# 文字の高さを測る字。フォントの寸法は、字の形より上下に広いことがある。
+_TALL_CJK, _TALL_LATIN = "国", "lg"
 # 名前の左右に空ける幅（細かさ 1 のときの画素）。丸い角に掛からない分。
 _NAME_SIDE = 18
 # 幅の狭い枠では、左右に空けるのを、枠の幅のこの割合までにする。
@@ -450,23 +454,43 @@ def _named_rects(panels):
     }
 
 
-def draw_name(draw, place, name, cfg, size, scale=1.0):
-    """アイコンを囲むエリアの名前を、余白の範囲 place の中央に描く。
+def line_width(cfg):
+    """枠の線の太さ。線を描かない設定なら 0。"""
+    if not cfg["border_enabled"]:
+        return 0
+    width = cfg["border_width"]
+    return int(cfg["outline_width"] if width is None else width)
 
-    余白より大きい文字はアイコンの後ろに隠れるので、余白に入る大きさまで
-    小さくする。返すのは描いた範囲 (左, 上, 右, 下)。名前を出さない設定と、
-    書ける余白が無い（place が無い）ときは、何も描かずに None を返す。
+
+def draw_name(draw, place, name, cfg, size, scale=1.0, below=False):
+    """アイコンを囲むエリアの名前を、余白の範囲 place に描く。
+
+    枠の線とアイコンの間の、中央に置く。大きすぎる文字は、そこに入る大きさまで
+    小さくする。線が太くて読める大きさでは入らないときは、アイコンではなく線に
+    重ねる。below は、線が place の下の端を通るかどうか（でなければ上の端）。
+    返すのは描いた範囲 (左, 上, 右, 下)。名前を出さない設定と、書ける余白が
+    無い（place が無い）ときは、何も描かずに None を返す。
     """
     if not cfg["name_enabled"] or not place:
         return None
     left, top, right, bottom = place
     size = min(size, max(1, round((bottom - top) * _NAME_BAND)))
+    line = line_width(cfg)
+    top, bottom = (top, bottom - line) if below else (top + line, bottom)
+    tall = _TALL_CJK if _has_cjk(name) else _TALL_LATIN
+    while True:
+        font = _font_for(name, size, bold=True)
+        _left, high, _right, low = font.getbbox(tall, anchor="ms")
+        if low - high <= bottom - top - 2 \
+                or size <= _NAME_LEAST * max(1.0, scale):
+            break
+        size -= 1
+    # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
+    baseline = round((top + bottom - high - low) / 2)
+    baseline = max(baseline, math.ceil(top + 1 - high)) if below \
+        else min(baseline, math.floor(bottom - 1 - low))
     side = round(min(_NAME_SIDE * scale, _NAME_SIDE_MOST * (right - left)))
     room = right - left - 2 * side
-    font = _font_for(name, size, bold=True)
-    ascent, descent = font.getmetrics()
-    # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
-    baseline = round((top + bottom + ascent - descent) / 2)
     smallest = max(1, math.ceil(size * _NAME_SHRINK))
     while size > smallest and draw.textlength(name, font=font) > room:
         size -= 1
@@ -560,10 +584,6 @@ def render_wallpaper(groups, width, height, config=None):
     if cfg.get("border_opacity") is not None:
         outline_alpha = _percent_alpha(cfg["border_opacity"],
                                        outline_alpha)
-    if cfg.get("border_width") is not None:
-        outline_width = int(cfg["border_width"])
-    else:
-        outline_width = int(cfg["outline_width"])
     border_rgb = None
     if cfg.get("border_color") is not None:
         border_rgb = _parse_color(cfg["border_color"], None)
@@ -582,7 +602,7 @@ def render_wallpaper(groups, width, height, config=None):
             # so skip the call entirely when both are off.
             continue
         look = {"fill": fill, "outline": outline,
-                "width": outline_width if outline is not None else 1}
+                "width": line_width(cfg) if outline is not None else 1}
         edges = _get(group, "edges", default=())
         if len(edges) > 4:
             odraw.polygon(rounded(edges, radius), **look)
@@ -598,7 +618,8 @@ def render_wallpaper(groups, width, height, config=None):
             # 名前は、アイコンに重ならない余白に出す。一覧は、枠からはみ出さない
             # よう、いちばん上の辺の下に並べる。そこに名前があれば、その下から。
             place = _get(group, "name_place")
-            named = draw_name(draw, place, name, cfg, title_size)
+            named = draw_name(draw, place, name, cfg, title_size,
+                              below=name_below(group["edges"], place))
             text = {**cfg, "name_enabled": False}
             (x0, y0, *_), (x1, *_) = group["edges"][:2]
             if named and place[1] == y0:

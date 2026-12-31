@@ -74,8 +74,9 @@ ICON_BEHIND_MIN = 0.25
 ICON_THERE_MIN = 0.03
 #: エリアのすぐ外で、アイコンのはみ出しを探す幅（画素）。
 ICON_REACH = 10
-#: 名前の文字を探すときに、エリアの内側へ避ける枠と丸い角の幅（画素）。
-TEXT_INSET = 20
+#: 名前の文字を探すときに、エリアの内側へ避ける幅（画素）。横は丸い角、
+#: 縦は枠の線の分。名前は、線のすぐ内側の余白にある。
+TEXT_INSET = 24, BORDER_WIDTH + 2
 #: CI には GPU が無く CPU で描くので、目標の 60 より低い所に置く。
 MIN_FPS = 20.0
 #: 試しに流す動画の 1 秒の枚数と、それに対して描けていてほしい枚数の下限。
@@ -254,8 +255,9 @@ def icon_problems(image, icons, areas):
 def has_text(image, rect):
     """動かないエリアの中に、塗りと違う色の物（文字）があるか。"""
     x0, y0, x1, y1 = rect
-    inside = image.crop((x0 + TEXT_INSET, y0 + TEXT_INSET,
-                         x1 - TEXT_INSET, y1 - TEXT_INSET)).convert("RGB")
+    across, down = TEXT_INSET
+    inside = image.crop((x0 + across, y0 + down,
+                         x1 - across, y1 - down)).convert("RGB")
     fill = max(inside.getcolors(inside.width * inside.height))[1]
     drawn = changed_mask(Image.new("RGB", inside.size, fill), inside, CHANGED)
     return drawn.getbbox() is not None

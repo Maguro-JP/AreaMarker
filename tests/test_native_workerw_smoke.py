@@ -9,9 +9,11 @@ from unittest import mock
 
 from PIL import Image, ImageDraw
 
+from areamarker.animated_effects import EffectScene, ScreenLayout, area_layer
 from areamarker.config import items_enabled, monitor_content, name_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from areamarker.monitors import Monitor
+from areamarker.preview import Canvas
 from areamarker.render import render_wallpaper
 from tools import native_workerw_smoke as smoke
 
@@ -260,15 +262,20 @@ class IconPlaceTest(unittest.TestCase):
 class StillAreaTest(unittest.TestCase):
     RECT = (100, 60, 400, 260)
 
-    def image(self, text):
-        return render_wallpaper(
-            smoke.area_group(self.RECT), *SIZE,
-            {"border_color": smoke.BORDER_COLOR, "text_enabled": text,
-             "border_width": smoke.BORDER_WIDTH})
+    def image(self, **config):
+        """デスクトップに出る物と同じ部品で描いた、動かないエリア。"""
+        config = {"border_color": smoke.BORDER_COLOR, "border_opacity": 100,
+                  "border_width": smoke.BORDER_WIDTH, **config}
+        layout = ScreenLayout.from_monitors([SCREEN], config)
+        scene, canvas = EffectScene(layout, config, seed=1), Canvas(SIZE, 1.0)
+        scene.set_areas(area_layer(smoke.area_group(self.RECT), layout, config))
+        canvas.begin(_plain((150, 90, 20)))
+        scene.draw(canvas)
+        return canvas.image
 
     def test_text_is_told_from_an_empty_area(self):
-        self.assertTrue(smoke.has_text(self.image(True), self.RECT))
-        self.assertFalse(smoke.has_text(self.image(False), self.RECT))
+        self.assertTrue(smoke.has_text(self.image(), self.RECT))
+        self.assertFalse(smoke.has_text(self.image(name_enabled=False), self.RECT))
 
     def test_surroundings_leave_out_the_area(self):
         rest = smoke.outside(_everywhere(), [self.RECT], 4)

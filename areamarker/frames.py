@@ -535,6 +535,16 @@ def spaced(length, fine, coarse=math.inf) -> list:
             *(length - far for far in reversed(ends))]
 
 
+def name_below(edges, place) -> bool:
+    """名前を書く範囲 place が、枠の下の辺に沿っているか（でなければ上の辺）。"""
+    if not place:
+        return False
+    left, _top, right, bottom = place
+    return any(y == bottom == end_y and end_x <= left and right <= x
+               for (x, y, *_), (end_x, end_y, *_)
+               in zip(edges, (*edges[1:], *edges[:1])))
+
+
 def rounded(edges, radius, inset=0.0) -> list:
     """角を radius で丸めた輪郭を、inset だけ内側へ寄せた点の並びで返す。
 

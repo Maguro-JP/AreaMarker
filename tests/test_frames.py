@@ -7,7 +7,8 @@ import unittest
 
 from areamarker.effect_sim import MODES, AreaPanel, AreaShape, EffectSim
 from areamarker.frames import (
-    bounds_of, box_corners, corners_of, edge_side, lay_frames, rounded, spaced,
+    bounds_of, box_corners, corners_of, edge_side, lay_frames, name_below, rounded,
+    spaced,
 )
 from areamarker.grouping import find_groups, normalize_groups, same_icon
 from areamarker.monitors import Monitor
@@ -159,6 +160,13 @@ class FrameTest(unittest.TestCase):
                         self.assertFalse(any(
                             shared(place, shrunk(icon["rect"], 3 * unit))
                             for icon in icons))
+                        # 線が通るのは、枠の外と接する側だけ。
+                        left, top, right, bottom = place
+                        within = [any(shared((left, y, right, y + 1), part)
+                                      for part in pieces(area["edges"]))
+                                  for y in (top - 1, bottom)]
+                        below = name_below(area["edges"], place)
+                        self.assertEqual(within, [below, not below])
             self.assertGreater(named, 0)
 
     def test_name_goes_below_at_the_top_of_the_screen(self):
