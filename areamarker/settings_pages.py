@@ -36,6 +36,13 @@ _IMAGE_TYPES = ("画像ファイル", "*.png *.jpg *.jpeg *.gif *.bmp *.webp")
 _VIDEO_TYPES = ("動画ファイル", " ".join(f"*{ext}" for ext in VIDEO_EXTENSIONS))
 
 _LOOKS = {"off": "動かない", "bubble": "泡", "jelly": "ゼリー"}
+#: 泡の形の (札の名前, 選んだときに出す説明)。
+_BUBBLES = {
+    "round": ("まとめて丸く", "本物の泡に、いちばん近い形です。近いアイコンを"
+              "まとめて包み、くっついた所だけが平らになります。"),
+    "each": ("1 個ずつ丸く", "アイコンを 1 個ずつ、小さな泡で包みます。"),
+    "frame": ("並びに合わせる", "丸くせず、アイコンの並びに沿った形で包みます。"),
+}
 _WIDGET_NAMES = {"clock": "時計", "calendar": "カレンダー",
                  "sysinfo": "システム情報", "memo": "メモ",
                  _settings.WIDGET_TYPE_PLUGIN: "自作のプラグイン"}
@@ -44,8 +51,8 @@ _WIDGET_NAMES = {"clock": "時計", "calendar": "カレンダー",
 # ---------------------------------------------------------------- 絵
 
 @lru_cache(maxsize=64)
-def _look_picture(mode, width, height, scale):
-    return thumbnail(mode, (width / scale, height / scale), scale)
+def _look_picture(mode, width, height, scale, shape="round"):
+    return thumbnail(mode, (width / scale, height / scale), scale, shape)
 
 
 def _theme_picture(name, width, height) -> Image.Image:
@@ -185,12 +192,12 @@ class MonitorMap(ui.Chooser):
             self.create_rectangle(x0, y0, x1, y1, fill=border, width=0)
             edge = px(line)
             size = max(1, x1 - x0 - edge * 2), max(1, y1 - y0 - edge * 2)
-            key = self.picture(index), size
+            key = (*self.picture(index), size)
             # 同じ絵のモニターが並んでも、絵は 1 つだけ作る。置き換えると、
             # 先に置いた方の絵が片付けられて、灰色の四角になる。
             used[key] = used.get(key) or self._photos.get(key) or (
                 self.theme.photo(_look_picture(
-                    key[0], *size, self.theme.scale)))
+                    key[0], *size, self.theme.scale, key[1])))
             self.create_image(x0 + edge, y0 + edge, image=used[key], anchor="nw")
             side = px(26)
             self.create_rectangle(
@@ -306,11 +313,21 @@ class LookPage(Page):
         v = window.v
         card = self.card()
         scale = window.theme.scale
-        self.cards(card, [
+        self.looks = self.cards(card, [
             ui.Choice(value, label, lambda w, h, mode=value: _look_picture(
                 "areas" if mode == "off" else mode, w, h, scale))
             for value, label in _LOOKS.items()], v["animated_effect"],
-            (3,), ui_id="animated_effect").pack(fill="x")
+            (3,), ui_id="animated_effect")
+        self.looks.pack(fill="x")
+        self.bubbles = tk.Frame(card, bg=ui.SURFACE)
+        ui.Text(self.bubbles, "泡の形").pack(fill="x", pady=(0, px(6)))
+        self.cards(self.bubbles, [
+            ui.Choice(value, label, lambda w, h, shape=value: _look_picture(
+                "bubble", w, h, scale, shape))
+            for value, (label, _note) in _BUBBLES.items()], v["bubble_shape"],
+            (3,), ui_id="bubble_shape").pack(fill="x")
+        self.bubble_note = Note(self.bubbles)
+        self.bubble_note.pack(fill="x", pady=(px(8), 0))
         self.priority = Note(card)
         self.others = tk.Frame(card, bg=ui.SURFACE)
         self.others_note = Note(self.others)
@@ -392,6 +409,11 @@ class LookPage(Page):
         self.own.show("今は、自分で決めた色です。上から選ぶと置き換わります。")
         _show_when(self.own, not name, fill="x", pady=(px(10), 0))
         self.background.refresh()
+        # どこかのモニターで泡を使うときだけ、形を選ばせる。
+        self.bubble_note.show(_BUBBLES[values["bubble_shape"]][1])
+        _show_when(self.bubbles, "bubble" in (values["animated_effect"], *(
+            row["mode"] for row in values["monitor_rows"])),
+            fill="x", pady=(px(14), 0), after=self.looks)
         cfg = self.window.sample_cfg
         note = _settings.effect_priority_note({**cfg, "monitors": {}}).strip()
         self.priority.show(note)
@@ -418,7 +440,7 @@ class MonitorPage(Page):
         self.modes = [window.var(row["mode"]) for row in self.rows]
         self.paths = [window.var(row["background"]) for row in self.rows]
         self.selected = tk.IntVar(window.root, 0)
-        self.common = "areas"
+        self.common, self.shape = "areas", "round"
 
     @property
     def chosen(self):
@@ -439,6 +461,7 @@ class MonitorPage(Page):
                  "設定はそのまま残ります。").pack(fill="x")
             return
         self.common = mode_of(window.sample_cfg)
+        self.shape = window.sample_cfg["bubble_shape"]
         card = self.card("並び", "図のモニターを選ぶと、見本もそのモニターになります。"
                          if len(self.rows) > 1 else "")
         self.map = MonitorMap(card, window.monitors, self.selected,
@@ -454,9 +477,9 @@ class MonitorPage(Page):
         self.select()
 
     def look_of(self, index):
-        """図と札に載せる絵の名前。"""
+        """図に載せる絵の (見た目の名前, 泡の形)。"""
         mode = self.modes[index].get()
-        return self.common if mode == "inherit" else mode
+        return self.common if mode == "inherit" else mode, self.shape
 
     def _panel(self, index):
         window, px = self.window, self.window.theme.px
@@ -465,12 +488,13 @@ class MonitorPage(Page):
         path = self.paths[index]
         panel.cards = self.cards(panel, [
             ui.Choice(mode, label, lambda w, h, mode=mode: _look_picture(
-                self.common if mode == "inherit" else mode, w, h, scale))
+                self.common if mode == "inherit" else mode, w, h, scale,
+                self.shape))
             for mode, label in _settings.MONITOR_MODE_LABELS.items()],
             self.modes[index], (4, 72, 104),
             ui_id=f"monitor.{index}.mode")
         panel.cards.pack(fill="x")
-        panel.common = self.common
+        panel.shown = self.common, self.shape
         panel.refused = False       # 保存しようとして、足りない物があった
         panel.hint = Note(panel)
         panel.hint.pack(fill="x", pady=(px(12), 0))
@@ -496,14 +520,18 @@ class MonitorPage(Page):
 
     def refresh(self, values):
         self.common = mode_of(self.window.sample_cfg)
+        self.shape = self.window.sample_cfg["bubble_shape"]
         px = self.window.theme.px
         scale = self.window.theme.scale
         for panel, row in zip(self.panels, values["monitor_rows"]):
             mode = row["mode"]
-            if panel.common != self.common:
-                panel.common = self.common
-                panel.cards.set_image("inherit", lambda w, h: _look_picture(
-                    self.common, w, h, scale))
+            if panel.shown != (self.common, self.shape):
+                panel.shown = self.common, self.shape
+                for look, picture in (("inherit", self.common),
+                                      ("bubble", "bubble")):
+                    panel.cards.set_image(
+                        look, lambda w, h, picture=picture: _look_picture(
+                            picture, w, h, scale, self.shape))
             panel.path.field.label.configure(
                 text="流す動画のファイル" if mode == "video"
                 else "後ろに映す画像か動画")

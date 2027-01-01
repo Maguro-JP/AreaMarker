@@ -1,7 +1,9 @@
 """エリアの見た目。動かないエリアと、effect_sim の輪郭（泡・ゼリー）を描く。
 
-泡・ゼリーの輪郭は毎コマ作り直すが、筆は色ごとに 1 度だけ作って使い回す。色の変化は
-「中心が (0, 0)、半径が 1」の座標で決め、エリアの大きさには筆の変換で合わせる。
+丸い泡（bubble_sim.Foam）は、透けた中・虹色の縁・映り込む光を 1 つずつ描く。
+泡・ゼリーの輪郭は動きに合わせて作り直すが、筆は色ごとに 1 度だけ作って使い
+回す。色の変化は「中心が (0, 0)、半径が 1」の座標で決め、大きさには筆の変換で
+合わせる。
 
 アイコンはこの窓より手前にあり、隠れない。アイコンの名前の文字と背景が
 読めるよう、泡は薄い膜に、ゼリーは半透明にとどめる。
@@ -13,6 +15,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from . import render as _render
+from .bubble_sim import BubbleShape, Foam
 from .d2d import Ellipse, Matrix, Point
 from .frames import rounded
 
@@ -26,6 +29,9 @@ _UNIT_CIRCLE = Ellipse(Point(0, 0), 1, 1)
 _RAINBOW = ((1.0, 1.0, 1.0), (0.45, 0.88, 1.0), (0.78, 0.58, 1.0),
             (1.0, 0.64, 0.82), (1.0, 0.92, 0.60), (0.55, 1.0, 0.82),
             (1.0, 1.0, 1.0))
+
+#: 泡の形を作り直す揺れの幅（細かさ 1 のときの画素）と、1 コマに作り直す数。
+_SEEN, _MOST_MADE = 0.15, 24
 
 
 def _tint(color, toward, amount):
@@ -121,6 +127,21 @@ class StillLook:
             surface.release_shape(path)
 
 
+@dataclass(frozen=True)
+class _Drawn:
+    """丸い泡 1 つを描く形。面に覚えさせ、次のコマでも使う。
+
+    shape は形を作ったときの大きさの泡（まだ見えなければ None）で、waves は
+    そのときの波の高さ。paths は（膜, 縁, 内側の帯, 左上の光, 右下の光）で、
+    描かない物は None。spot は光の点の場所（無ければ空）。
+    """
+
+    shape: BubbleShape | None
+    waves: tuple = ()
+    paths: tuple = ()
+    spot: tuple = ()
+
+
 class EffectLook:
     """面 1 つの上で、泡・ゼリーを描く筆の一式。
 
@@ -132,6 +153,8 @@ class EffectLook:
         self._mode = mode
         self._style = style
         self._brushes = {}
+        self._films = {}
+        self._drawn = {}         # bubble_sim.BubbleShape -> _Drawn
         self._glint = surface.radial_brush(
             ((0, (*_WHITE, 0.95)), (0.45, (*_WHITE, 0.60)), (1, (*_WHITE, 0))))
         self._shine = surface.solid_brush(
@@ -173,6 +196,16 @@ class EffectLook:
             else surface.solid_brush((*_unit(style.border_color), style.border))
         return film, edge, rim, rainbow(0.75 * style.border)
 
+    def _film_of(self, color):
+        """丸い泡の中。膜を斜めに見通す縁ほど、色が濃く見える。"""
+        if color not in self._films:
+            paint = _unit(color)
+            light = _tint(paint, _WHITE, 0.40)
+            self._films[color] = self._surface.radial_brush(self._fill_stops((
+                (0.00, light, 0.06), (0.50, paint, 0.10), (0.78, paint, 0.18),
+                (0.92, light, 0.32), (1.00, light, 0.50))))
+        return self._films[color]
+
     def _jelly_brushes(self, color):
         """半透明の固まり: 左上が明るく、右下と縁へ向かって濃くなる。"""
         surface, style = self._surface, self._style
@@ -192,8 +225,13 @@ class EffectLook:
         if not self._style.visible:
             return               # 塗りも枠も無しなら、静止画と同じく描かない
         self._surface.transform()
+        self._refresh([shape for body in sim.bodies if isinstance(body.shape, Foam)
+                       for shape in body.shape.shapes], sim.time)
         for body in sim.bodies:
-            self._draw_body(sim, body)
+            if isinstance(body.shape, Foam):
+                self._draw_foam(sim, body)
+            else:
+                self._draw_body(sim, body)
         self._surface.transform()
 
     def _place(self, brush, shape, degrees=0.0) -> None:
@@ -204,6 +242,129 @@ class EffectLook:
         wide, high = (1.15 * half for half in shape.half)
         self._surface.place_brush(brush, Matrix(
             cos * wide, sin * high, -sin * wide, cos * high, *shape.center))
+
+    # -- 丸い泡 -----------------------------------------------------------
+
+    def _refresh(self, shapes, time) -> None:
+        """泡の形を、今の揺れに合わせて作り直す。
+
+        形を作るのは手間が掛かり、泡の揺れはゆっくりなので、目に見えるだけ
+        動いた泡だけを、大きく動いた物から順に作り直す。
+        """
+        for shape in self._drawn.keys() - set(shapes):
+            self._forget(shape)
+        due = []
+        for index, shape in enumerate(shapes):
+            drawn = self._drawn.get(shape)
+            if drawn is None:
+                far = math.inf
+            elif drawn.shape is shape:
+                far = sum(abs(new - old) for new, old in zip(
+                    shape.waves(time), drawn.waves)) / shape.scale
+            else:
+                # 膨らむ途中。膨らみきったら、揺れを付けるために必ず作り直す。
+                radius = shape.size_at(time)[2]
+                far = max(_SEEN if radius == shape.radius else 0.0, abs(
+                    radius - (drawn.shape.radius if drawn.shape else 0.0)))
+            if far >= _SEEN:
+                due.append((-far, index))
+        for order, (far, index) in enumerate(sorted(due)):
+            if order < _MOST_MADE or far == -math.inf:
+                shape = shapes[index]
+                now = shape.now(time)
+                self._forget(shape)
+                self._drawn[shape] = _Drawn(None) if now is None \
+                    else self._shape_bubble(now, now.waves(time))
+
+    def _forget(self, shape) -> None:
+        drawn = self._drawn.pop(shape, None)
+        for path in drawn.paths if drawn is not None else ():
+            if path is not None:
+                self._surface.discard(path)
+
+    def _shape_bubble(self, shape, waves) -> _Drawn:
+        """泡 1 つを描く形を作る。"""
+        style, scale, radius = self._style, shape.scale, shape.radius
+        width = min(style.border_width, shape.corner) if style.border > 0 else 0.0
+
+        def ring(near, far=None):
+            """縁から near だけ寄せた線の内側。far を渡すと、far までの帯。"""
+            lines = [shape.points(shape.samples, waves, *inset)
+                     for inset in (near, far) if inset is not None]
+            return self._surface.closed_curve(*lines, keep=True)
+
+        def crescent(samples, thick):
+            """縁に沿った、両端の細い三日月形の光。"""
+            if not samples:
+                return None
+            last = len(samples) - 1
+            outer = shape.points(samples, waves, depth)
+            inner = shape.points(samples, waves, [
+                depth + thick * math.sin(math.pi * index / last)
+                for index in range(last + 1)])
+            return self._surface.closed_curve(outer + inner[-2:0:-1], keep=True)
+
+        depth = width + 0.05 * radius
+        rainbow = width and style.border_color is None \
+            and width + 3 * scale < shape.corner
+        return _Drawn(shape, waves, (
+            ring((0.0,)) if style.fill > 0 else None,
+            ring((0.0,), (0.0, width)) if width else None,
+            # 縁の内側に、色のずれた細い帯をもう 1 本重ねる。
+            ring((0.0, width + 1.2 * scale), (0.0, width + 2.8 * scale))
+            if rainbow else None,
+            crescent(shape.shine, min(0.085 * radius, 9 * scale)),
+            crescent(shape.glow, min(0.06 * radius, 7 * scale))),
+            tuple(shape.points(shape.spot, waves, depth + 0.05 * radius)))
+
+    def _draw_foam(self, sim, body) -> None:
+        """丸い泡の集まり。画面の外へ出る泡は、画面の端で切れて見える。"""
+        surface, foam = self._surface, body.shape
+        if foam.beyond:
+            left, top, right, bottom = foam.bounds
+            surface.push_clip(left, top, right - left, bottom - top)
+            surface.transform()
+        for index, shape in enumerate(foam.shapes):
+            drawn = self._drawn[shape]
+            if drawn.shape is not None:
+                # 膜の色の向きを、泡ごとに違う所から、ゆっくり回す。
+                self._draw_bubble(drawn, body.panel.color, 40 * math.sin(
+                    0.31 * sim.time + body.phases[0] + 1.7 * index))
+        if foam.beyond:
+            surface.pop_clip()
+
+    def _draw_bubble(self, drawn, color, turn) -> None:
+        """泡 1 つ。turn は膜の色の向き（度）。"""
+        surface, shape, radius = self._surface, drawn.shape, drawn.shape.radius
+        film, rim, ring, shine, glow = drawn.paths
+
+        def place(brush, degrees=0.0):
+            angle = math.radians(degrees)
+            cos, sin = radius * math.cos(angle), radius * math.sin(angle)
+            surface.place_brush(brush, Matrix(
+                cos, sin, -sin, cos, shape.x, shape.y))
+            return brush
+
+        if film is not None:
+            surface.fill_shape(film, place(self._film_of(color)))
+        if rim is not None:
+            _film, _edge, border, inner = self._brushes_of(color)
+            if self._style.border_color is None:
+                place(border, turn)
+            surface.fill_shape(rim, border)
+            if ring is not None:
+                surface.fill_shape(ring, place(inner, turn + 90))
+        if shine is not None:
+            surface.fill_shape(shine, self._shine)
+        if glow is not None:
+            surface.fill_shape(glow, self._glow)
+        for x, y in drawn.spot:
+            size = min(0.055 * radius, 5 * shape.scale)
+            surface.transform(Matrix(size, 0, 0, size, x, y))
+            surface.fill_ellipse(_UNIT_CIRCLE, self._glint)
+            surface.transform()
+
+    # -- 枠の形の泡とゼリー -----------------------------------------------
 
     def _draw_body(self, sim, body) -> None:
         surface, style, shape = self._surface, self._style, body.shape

@@ -1,4 +1,5 @@
 """デスクトップに出す 1 コマの組み立て（層・モニターの並び・コマの間隔）の試験。"""
+import math
 import threading
 import unittest
 from unittest.mock import patch
@@ -353,6 +354,7 @@ class FakeSurface:
         self.discarded = []
         self.brushes = []
         self.open_shapes = 0
+        self.kept = []           # 次のコマでも使うと言われた形
 
     def bitmap(self, data, width, height, opaque=False):
         assert len(data) == width * height * 4
@@ -371,7 +373,10 @@ class FakeSurface:
         self.calls.append(("cover", size, rect))
 
     def discard(self, image):
-        self.discarded.append(image)
+        if image in self.kept:
+            self.kept.remove(image)
+        else:
+            self.discarded.append(image)
 
     def push_clip(self, *rect):
         self.calls.append(("clip", rect))
@@ -404,9 +409,13 @@ class FakeSurface:
     def radial_brush(self, stops, **_where):
         return self._brush(*(color for _at, color in stops))
 
-    def closed_curve(self, points):
-        self.open_shapes += 1
-        return tuple(points)
+    def closed_curve(self, points, hole=None, keep=False):
+        shape = (*points, None, *hole) if hole else tuple(points)
+        if keep:
+            self.kept.append(shape)
+        else:
+            self.open_shapes += 1
+        return shape
 
     def release_shape(self, shape):
         self.open_shapes -= 1
@@ -572,6 +581,136 @@ class LookTest(unittest.TestCase):
             scene.set_areas(area_layer([dict(ONE[0], rect=(50, 50, 200, 150))], scene.layout))
             scene.draw(surface)
             self.assertEqual(len(surface.brushes), count)
+
+
+class FoamLookTest(unittest.TestCase):
+    """アイコンの位置から作ったエリアの泡が、丸く、設定どおりに描かれること。"""
+
+    def scene(self, *icons, size=(640, 480), **config):
+        layout = screens((0, 0, *size), animated_effect="bubble")
+        self.groups = areas_from_positions([
+            {"name": f"{x},{y}", "kind": "app", "x": x, "y": y, "cell": (76, 98),
+             "rect": (x, y, x + 76, y + 85)} for x, y in icons or ((280, 200),)],
+            layout.monitors, bubble_shape=config.get("bubble_shape", "round"))
+        scene = EffectScene(layout, config, seed=1)
+        scene.set_areas(area_layer(self.groups, layout, config))
+        return scene
+
+    def draw(self, scene, seconds=1.5, surface=None):
+        """seconds だけ進めた 1 コマを描く。"""
+        for _ in range(round(seconds / 0.05)):
+            scene.advance(0.05)
+        surface = surface or FakeSurface()
+        surface.calls.clear()
+        scene.draw(surface)
+        self.assertEqual(surface.open_shapes, 0)
+        return surface
+
+    @staticmethod
+    def ring(shape):
+        """縁の帯の、外の線と中の線。"""
+        cut = shape.index(None)
+        return shape[:cut], shape[cut + 1:]
+
+    def test_film_rim_and_lights_make_a_bubble(self):
+        # 名前に掛かる光は出さず、名前の幅はフォントで変わるので、名前を消す。
+        surface = self.draw(self.scene(name_enabled=False))
+        film, rim, band, shine, glow = surface.named("shape")
+        self.assertEqual(len(surface.named("spot")), 1)
+        self.assertEqual(surface.named("line"), [])
+        x, y = center(film[1])
+        sizes = [math.dist(point, (x, y)) for point in film[1]]
+        self.assertGreater(min(sizes), 0.85 * max(sizes))
+        for ring, thick in ((rim, 3), (band, 1)):
+            outer, inner = self.ring(ring[1])
+            self.assertEqual(len(outer), len(inner))
+            self.assertAlmostEqual(math.dist(outer[0], inner[0]), thick, delta=1)
+        # 光は縁の中にある。
+        for light in (shine, glow):
+            self.assertTrue(all(
+                math.dist(point, (x, y)) < max(sizes) for point in light[1]))
+
+    def test_film_is_clear_in_the_middle(self):
+        """中を見通せて、膜を斜めに見る縁ほど色が濃い。"""
+        alphas = [color[3] for color in
+                  self.draw(self.scene()).named("shape")[0][2]]
+        self.assertLess(alphas[0], 0.1)
+        self.assertEqual(alphas, sorted(alphas))
+        self.assertGreater(alphas[-1], 4 * alphas[0])
+
+    def test_settings_reach_the_bubble(self):
+        def shapes(**config):
+            return self.draw(self.scene(**config)).named("shape")
+
+        weak, strong = (shapes(area_opacity=value)[0][2] for value in (11, 44))
+        self.assertAlmostEqual(strong[0][3] / weak[0][3], 4, delta=0.1)
+        self.assertEqual(len(shapes(fill_enabled=False)), 4)
+        self.assertEqual(len(shapes(border_enabled=False)), 3)
+        _film, rim, _shine, _glow = shapes(
+            border_color="#ff0000", border_width=6, border_opacity=50)
+        self.assertEqual(rim[2], ((1.0, 0.0, 0.0, 128 / 255),))
+        outer, inner = self.ring(rim[1])
+        self.assertAlmostEqual(math.dist(outer[0], inner[0]), 6, delta=1)
+
+    def test_shape_setting_decides_the_number_of_bubbles(self):
+        icons = [(40 + 76 * column, 100) for column in range(6)]
+        for shape, least, most in (("round", 2, 5), ("each", 6, 6)):
+            surface = self.draw(self.scene(*icons, bubble_shape=shape))
+            self.assertTrue(least <= len(surface.named("shape")) / 5 <= most + 0.1)
+        surface = self.draw(self.scene(*icons, bubble_shape="frame"))
+        self.assertEqual(len(surface.named("spot")), 1)
+        self.assertTrue(surface.named("line"))
+
+    def test_bubbles_grow_and_their_shapes_are_let_go(self):
+        scene, surface = self.scene(), FakeSurface()
+        self.draw(scene, 0, surface)
+        self.assertEqual(surface.named("shape"), [])
+        wide = []
+        for _ in range(30):
+            self.draw(scene, 0.05, surface)
+            self.assertLessEqual(len(surface.kept), 5)
+            for film in surface.named("shape")[:1]:
+                wide.append(max(x for x, _y in film[1]) - min(x for x, _y in film[1]))
+        self.assertLess(wide[0], 0.8 * wide[-1])
+        self.assertEqual(len(surface.kept), 5)
+        scene.set_areas(area_layer([], scene.layout))
+        self.draw(scene, 0, surface)
+        self.assertEqual(surface.kept, [])
+
+    def test_only_what_moved_is_made_again(self):
+        """泡が多くても、1 コマに作り直す形の数を抑える。"""
+        scene = self.scene(*(
+            (76 * column, 98 * row) for column in range(20) for row in range(10)
+            if (column + row) % 2), size=(1920, 1080), bubble_shape="each")
+        surface = self.draw(scene, 2)
+        made = []
+        close = surface.closed_curve
+        surface.closed_curve = lambda *args, **rest: (
+            made.append(1), close(*args, **rest))[1]
+        for _ in range(20):
+            made.clear()
+            self.draw(scene, 1 / 60, surface)
+            self.assertLessEqual(len(made), 24 * 5)
+            self.assertGreater(len(surface.named("shape")), 300)
+        made.clear()
+        scene.draw(surface)
+        self.assertEqual(made, [])
+
+    def test_bubbles_leave_the_screen_at_its_edge(self):
+        surface = self.draw(self.scene((0, 0)))
+        self.assertIn(("clip", (0, 0, 640, 480)), surface.calls)
+        clips = len(surface.named("clip"))
+        self.assertEqual(clips, len(surface.named("unclip")))
+        self.assertLess(len(self.draw(self.scene()).named("clip")), clips)
+
+    def test_name_is_written_inside_the_bubble(self):
+        scene = self.scene((200, 200), (276, 200), (200, 298), (276, 298))
+        (panel,) = panels_of(area_layer(self.groups, scene.layout))
+        bubble, = panel.bubbles
+        left, top, right, bottom = panel.title
+        for corner in ((left, top), (right, top), (left, bottom), (right, bottom)):
+            self.assertLess(math.dist(corner, (bubble.x, bubble.y)), bubble.radius)
+        self.assertLess(bottom, 202)
 
 
 class SceneTest(unittest.TestCase):

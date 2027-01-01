@@ -175,10 +175,14 @@ class _Gradient:
 
 
 class _Curve:
-    """面の画素で表した閉じた形。線の太さの分だけ広げた形も作る。"""
+    """面の画素で表した閉じた形。線の太さの分だけ広げた形も作る。
 
-    def __init__(self, points):
+    hole は、中をくり抜く形の点。
+    """
+
+    def __init__(self, points, hole=None):
         self.points = points
+        self.hole = hole
         self._sides = None
 
     def widened(self, half) -> tuple:
@@ -289,8 +293,15 @@ class Canvas:
     def discard(self, thing) -> None:
         """手放す物は無い。使われなくなれば、Python が片付ける。"""
 
-    def closed_curve(self, points):
-        """点をなめらかにつないだ形。d2d.smooth_segments と同じ曲線を通る。"""
+    def closed_curve(self, points, hole=None, keep=False):
+        """点をなめらかにつないだ形。hole の中は、くり抜く。
+
+        今の変換で画素に直すので、同じ変換のまま描くこと。
+        """
+        return _Curve(self._smooth(points), hole and self._smooth(hole))
+
+    def _smooth(self, points) -> list:
+        """d2d.smooth_segments と同じ曲線を通る、細かい折れ線。"""
         a, b, c, d, e, f = self._world
         points = [(x * a + y * c + e, x * b + y * d + f) for x, y in points]
         made = []
@@ -298,10 +309,21 @@ class Canvas:
         for index in range(len(points)):
             ax, ay = points[(index + 2) % len(points)]
             made.append((sx, sy))
-            made.append(((9 * (sx + ex) - bx - ax) / 16,
-                         (9 * (sy + ey) - by - ay) / 16))
+            # 中央が、両端を結ぶ線から離れる幅。大きいほど細かく折る。
+            out = math.hypot(sx + ex - bx - ax, sy + ey - by - ay) / 16
+            if out <= 1:
+                made.append(((9 * (sx + ex) - bx - ax) / 16,
+                             (9 * (sy + ey) - by - ay) / 16))
+            else:
+                count = math.ceil(2 * math.sqrt(out))
+                for t in (step / count for step in range(1, count)):
+                    u = 1 - t
+                    made.append(tuple(
+                        s * u * u * (1 + 2 * t) + e * t * t * (3 - 2 * t)
+                        + t * u * (u * (e - b) - t * (a - s)) / 2
+                        for b, s, e, a in ((bx, sx, ex, ax), (by, sy, ey, ay))))
             bx, by, sx, sy, ex, ey = sx, sy, ex, ey, ax, ay
-        return _Curve(made)
+        return made
 
     @staticmethod
     def release_shape(path) -> None:
@@ -351,8 +373,12 @@ class Canvas:
             ink, box, ImageChops.multiply(mask, ink.getchannel("A")))
 
     def fill_shape(self, path, brush) -> None:
-        self._paint(brush, _bounds(path.points), lambda pen, place, alpha:
-                    pen.polygon(place(path.points), fill=alpha))
+        def draw(pen, place, alpha):
+            pen.polygon(place(path.points), fill=alpha)
+            if path.hole:
+                pen.polygon(place(path.hole), fill=0)
+
+        self._paint(brush, _bounds(path.points), draw)
 
     def draw_shape(self, path, brush, width) -> None:
         outer, inner = path.widened(width * self._zoom[0] / 2)
@@ -693,7 +719,8 @@ class _Desk:
               "rect": (x, y, x + _BOX[0], y + _BOX[1])}
              for icon, kind, x, y in self._icons[self.arrangement]],
             [self.monitor], rule=rule, registered=registered,
-            names=_config.name_enabled(cfg), hidden=_config.hidden_areas(cfg))
+            names=_config.name_enabled(cfg), hidden=_config.hidden_areas(cfg),
+            bubble_shape=_config.bubble_shape(cfg))
 
     def _colored(self, cfg) -> list:
         """エリアごとの色とオンオフを、設定から付ける。"""
@@ -998,16 +1025,17 @@ def _unreadable(path, kind) -> str:
             f"別の{kind}を選んでください。")
 
 
-def thumbnail(look, size=(160, 90), scale=1.0) -> Image.Image:
+def thumbnail(look, size=(160, 90), scale=1.0, shape="round") -> Image.Image:
     """見た目 look（THUMBNAIL_LOOKS のどれか）のカードに載せる RGB 画像。
 
     大きさは size × scale 画素。どの環境でも同じ絵になる。小さくて読めない
-    ので、エリアの名前は描かない。
+    ので、エリアの名前は描かない。shape は泡の形（config.BUBBLE_SHAPES）。
     """
     if look not in THUMBNAIL_LOOKS:
         raise ValueError(f"知らない見た目です: {look!r}")
     desk = _Desk(size, scale, _CARD_VIEW, _CARD_ICONS, False)
     cfg = {"name_enabled": False, "area_opacity": 30, "animated_effect": "off",
+           "bubble_shape": shape,
            "colors": {area.name: "#ff7a1a" for area in DEFAULT_AREAS}}
     content = _config.MonitorContent(
         None if look == "off" else

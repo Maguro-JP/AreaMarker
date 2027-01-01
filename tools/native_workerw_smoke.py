@@ -65,10 +65,13 @@ SHADOW = 4
 LEFTOVER_MAX = 0.02
 #: アイコンを包むエリアで、アイコンの画素が元のまま残る割合と、アイコンの
 #: 無い画素が塗り変わる割合の下限。アイコンの文字の影は半透明で色が変わる
-#: ので、残る割合は 1 にならない。泡は膜が薄く、中ほどは背景とほぼ同じ色
-#: なので、塗り変わる割合は低い（実機で泡が約 41%、ゼリーが約 99%）。
+#: ので、残る割合は 1 にならない。塗り変わる割合は、実機のゼリーで約 99%。
 ICON_KEPT_MIN = 0.6
 ICON_BEHIND_MIN = 0.25
+#: 丸い泡は中が透けるので、塗り変わる割合ではなく、縁の場所で確かめる。縁の点
+#: のうち、近く（ROUND_REACH 画素まで）に枠の色がある割合の下限。幅は、揺れで
+#: 縁が動く幅の上限と、線の太さから決める。
+ROUND_MIN, ROUND_REACH = 0.9, 11
 #: アイコンの矩形の中で、アイコンの画素が占める割合の下限。読んだ場所に
 #: アイコンがあれば、小さな絵でもこれを超える。
 ICON_THERE_MIN = 0.03
@@ -221,6 +224,29 @@ def icon_layers(before, after, rect):
     if kept is None:
         return None
     return kept, share(changed, ImageChops.invert(icons)) or 0.0
+
+
+def outline_share(image, outline, visible, scale=1.0):
+    """丸い泡の縁の点のうち、近くに枠の色がある割合。見えなければ None。
+
+    outline は bubble_sim.BubbleShape.samples の並び。ほかの泡とくっつく
+    平らな膜は線が細いので見ない。
+    """
+    reach = round(ROUND_REACH * scale)
+    mask = border_mask(image)
+    found = []
+
+    def drawn(x, y):
+        return 0 <= x < mask.width and 0 <= y < mask.height \
+            and mask.getpixel((x, y))
+
+    for x, y, nx, ny, rim, *_rest in outline:
+        if rim == 1 and 0 <= x < visible.width and 0 <= y < visible.height \
+                and visible.getpixel((int(x), int(y))):
+            found.append(any(
+                drawn(round(x + nx * step), round(y + ny * step))
+                for step in range(-reach, reach + 1)))
+    return sum(found) / len(found) if found else None
 
 
 def icon_problems(image, icons, areas):
@@ -707,13 +733,34 @@ def _check_icons(mode, desktop, wallpaper, out):
         kept, behind = layers
         print(f"{mode}: area {area} kept {kept:.1%} behind {behind:.1%}",
               flush=True)
-        if behind < ICON_BEHIND_MIN:
+        if behind < ICON_BEHIND_MIN and mode != "bubble":
             problems.append(
                 f"アイコンの後ろにエリアが出ていません（{behind:.1%}）")
         if kept < ICON_KEPT_MIN:
             problems.append(
                 f"エリアがアイコンの上に重なっています（{kept:.1%}）")
+    if mode == "bubble":
+        drawn = outline_share(image, _foam_outline(groups), desktop.visible(),
+                              fineness(desktop.primary))
+        print(f"{mode}: round outline drawn {drawn}", flush=True)
+        if drawn is None or drawn < ROUND_MIN:
+            problems.append(f"泡の縁が、丸い形に沿っていません（{drawn}）")
+        fps = _frame_rate(mode, wallpaper)
+        if fps < MIN_FPS:
+            problems.append(f"丸い泡のコマ数が {fps:.1f} fps しかありません")
     return problems
+
+
+def _foam_outline(groups):
+    """丸い泡の縁の点。アプリが描くのと同じ形を、画像の中の座標で返す。"""
+    from areamarker import monitors
+    from areamarker.animated_effects import ScreenLayout, area_layer
+    from areamarker.bubble_sim import Foam
+
+    layout = ScreenLayout.from_monitors(
+        monitors.list_monitors(), {"animated_effect": "bubble"})
+    return [sample for panel in area_layer(groups, layout).panels["bubble"]
+            for shape in Foam(panel).shapes for sample in shape.samples]
 
 
 def _to_screen(desktop, rect):

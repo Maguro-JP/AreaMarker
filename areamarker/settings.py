@@ -52,6 +52,7 @@ from . import autostart
 from .areas import DEFAULT_AREAS
 from .config import (
     ANIMATED_EFFECTS,
+    BUBBLE_SHAPES,
     CONFIG_FILENAME,
     DEFAULT_OUTPUT,
     MONITOR_MODES,
@@ -59,6 +60,7 @@ from .config import (
     active_mode,
     animated_effect,
     background_video,
+    bubble_shape,
     items_enabled,
     load_config,
     monitor_key,
@@ -129,6 +131,10 @@ def matching_theme(values: dict) -> str:
 
 def _animated_effect(value) -> str:
     return animated_effect({"animated_effect": value})
+
+
+def _bubble_shape(value) -> str:
+    return bubble_shape({"bubble_shape": value})
 
 # フォトフレームの既定値。areamarker.json では photoframe 節に
 # まとめて保存する（実行側＝班Lと共通の形）。
@@ -1130,6 +1136,7 @@ def default_settings() -> dict:
         "watch_interval": DEFAULT_WATCH_INTERVAL,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animated_effect": "off",
+        "bubble_shape": BUBBLE_SHAPES[0],
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
@@ -1144,7 +1151,8 @@ def load_settings(path=None) -> dict:
     """areamarker.json から設定画面用の設定一式を読み込む。
 
     width / height / output / colors / monitors / name_enabled /
-    items_enabled / grouping / groups は config.load_config の検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
+    items_enabled / bubble_shape / grouping / groups は config.load_config の
+    検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
     ファイルが無ければ既定値、JSON が壊れていれば ValueError
     （config 側と同じ扱い）。
     """
@@ -1156,6 +1164,7 @@ def load_settings(path=None) -> dict:
     settings["monitors"] = cfg["monitors"]
     settings["name_enabled"] = name_enabled(cfg)
     settings["items_enabled"] = items_enabled(cfg)
+    settings["bubble_shape"] = cfg["bubble_shape"]
     settings["grouping"] = cfg["grouping"]
     settings["groups"] = cfg["groups"]
     for name, color in cfg["colors"].items():
@@ -1395,6 +1404,7 @@ def settings_to_config(settings: dict) -> dict:
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
         "animated_effect": _animated_effect(settings.get("animated_effect")),
+        "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
         "animation_frames": int(
             settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES)
         ),
@@ -1541,6 +1551,7 @@ def form_values(settings: dict) -> dict:
             settings.get("animation_enabled", DEFAULT_ANIMATION_ENABLED)
         ),
         "animated_effect": _animated_effect(settings.get("animated_effect")),
+        "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
         "animation_frames": str(
             int(settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES))
         ),
@@ -1607,6 +1618,7 @@ def settings_from_form(values: dict) -> dict:
         "watch_interval": parse_interval(values.get("watch_interval", "")),
         "animation_enabled": bool(values.get("animation_enabled", True)),
         "animated_effect": _animated_effect(values.get("animated_effect")),
+        "bubble_shape": _bubble_shape(values.get("bubble_shape")),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
 
@@ -1641,8 +1653,7 @@ def sample_config(values: dict) -> dict:
     kept = ("colors", "area_enabled", "area_opacity", "fill_enabled",
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "monitors", "name_enabled", "items_enabled",
-            "grouping", "groups",
-            "animated_effect", "output")
+            "grouping", "groups", "animated_effect", "bubble_shape", "output")
     used = {**base, **{key: values[key] for key in kept if key in values}}
     for key, parse in _SAMPLE_PARSERS.items():
         try:

@@ -462,12 +462,14 @@ def line_width(cfg):
     return int(cfg["outline_width"] if width is None else width)
 
 
-def draw_name(draw, place, name, cfg, size, scale=1.0, below=False):
+def draw_name(draw, place, name, cfg, size, scale=1.0, below=False, lined=True):
     """アイコンを囲むエリアの名前を、余白の範囲 place に描く。
 
     枠の線とアイコンの間の、中央に置く。大きすぎる文字は、そこに入る大きさまで
     小さくする。線が太くて読める大きさでは入らないときは、アイコンではなく線に
     重ねる。below は、線が place の下の端を通るかどうか（でなければ上の端）。
+    lined が偽なら、線も丸い角も place の外にあるとみなし、幅を全部使って、
+    アイコンから遠い側へ寄せる。
     返すのは描いた範囲 (左, 上, 右, 下)。名前を出さない設定と、書ける余白が
     無い（place が無い）ときは、何も描かずに None を返す。
     """
@@ -475,7 +477,7 @@ def draw_name(draw, place, name, cfg, size, scale=1.0, below=False):
         return None
     left, top, right, bottom = place
     size = min(size, max(1, round((bottom - top) * _NAME_BAND)))
-    line = line_width(cfg)
+    line = line_width(cfg) if lined else 0
     top, bottom = (top, bottom - line) if below else (top + line, bottom)
     tall = _TALL_CJK if _has_cjk(name) else _TALL_LATIN
     while True:
@@ -486,10 +488,12 @@ def draw_name(draw, place, name, cfg, size, scale=1.0, below=False):
             break
         size -= 1
     # 名前の長さで大きさが変わっても、文字の下の線はそろえる。
-    baseline = round((top + bottom - high - low) / 2)
-    baseline = max(baseline, math.ceil(top + 1 - high)) if below \
-        else min(baseline, math.floor(bottom - 1 - low))
-    side = round(min(_NAME_SIDE * scale, _NAME_SIDE_MOST * (right - left)))
+    lowest, highest = math.floor(bottom - 1 - low), math.ceil(top + 1 - high)
+    baseline = round((top + bottom - high - low) / 2) if lined \
+        else lowest if below else highest
+    baseline = max(baseline, highest) if below else min(baseline, lowest)
+    side = round(min(_NAME_SIDE * scale, _NAME_SIDE_MOST * (right - left))) \
+        if lined else 0
     room = right - left - 2 * side
     smallest = max(1, math.ceil(size * _NAME_SHRINK))
     while size > smallest and draw.textlength(name, font=font) > room:

@@ -9,6 +9,7 @@
 - ゼリー … 波ごとのばねが揺れて収まる。収まっても、小さな揺れは残る
 
 エリアの矩形は、アイコンの並びに沿った多角形（frames.Frame）でもよい。
+丸い泡の集まり（bubbles.Bubble）を持つエリアは、bubble_sim の縁で描く。
 
 守ること: 輪郭は枠の辺より INWARD 画素を超えて内側へ入らず、角でも、余白の
 ある枠を CORNER_ROOM 画素縮めた範囲を必ず囲む。アイコンはその内側にある。
@@ -23,6 +24,7 @@ import random
 from bisect import bisect_right
 from dataclasses import dataclass, replace
 
+from .bubble_sim import Foam
 from .frames import (
     BOTTOM, LEFT, RIGHT, TOP, arc, box_corners, edge_side, spaced,
 )
@@ -83,7 +85,8 @@ class AreaPanel:
 
     bounds は輪郭が出てはいけない範囲（エリアのあるモニター）。scale は
     画面の細かさの倍率で、縦 1080 画素の画面を 1 とする。edges は枠の形で、
-    frames.Frame の物と同じ。無ければ rect をそのまま枠とする。
+    frames.Frame の物と同じ。無ければ rect をそのまま枠とする。bubbles は
+    エリアを包む丸い泡（bubbles.Bubble）で、無ければ泡も枠の形にする。
     """
 
     name: str
@@ -94,6 +97,7 @@ class AreaPanel:
     scale: float = 1.0
     title: tuple = ()      # 名前を描く範囲 (左, 上, 右, 下)。光がよける
     edges: tuple = ()
+    bubbles: tuple = ()
 
     @property
     def frame(self) -> tuple:
@@ -115,7 +119,8 @@ class AreaPanel:
 
         return replace(self, **{name: by(getattr(self, name)) for name in (
             "rect", "bounds", "title")}, edges=tuple(
-                (x + dx, y + dy, *rest) for x, y, *rest in self.edges))
+                (x + dx, y + dy, *rest) for x, y, *rest in self.edges),
+            bubbles=tuple(bubble.moved(dx, dy) for bubble in self.bubbles))
 
 
 def _roundest(across, down, least, most) -> float:
@@ -364,15 +369,17 @@ def _same_place(one, other) -> bool:
 class Body:
     """エリア 1 つの、今の揺れ。"""
 
-    def __init__(self, panel, mode, rng):
+    def __init__(self, panel, mode, rng, time=None, before=()):
         self.phases = tuple(rng.uniform(0, _TAU) for _ in range(5))
         self.modes = [0.0] * (2 * len(_WAVES))      # 波の高さ（cos, sin の順）
         self.speeds = [0.0] * (2 * len(_WAVES))
-        self.place(panel, mode)
+        self.place(panel, mode, time, before)
 
-    def place(self, panel, mode) -> None:
+    def place(self, panel, mode, time=None, before=()) -> None:
+        """panel の所へ置く。time と before は Foam を参照。"""
         self.panel = panel
-        self.shape = AreaShape(panel, mode)
+        self.shape = Foam(panel, time, before) \
+            if mode == "bubble" and panel.bubbles else AreaShape(panel, mode)
 
 
 class EffectSim:
@@ -396,14 +403,16 @@ class EffectSim:
         """
         panels = list(panels)
         bodies = []
+        round_ones = [shape for body in self.bodies
+                      if isinstance(body.shape, Foam) for shape in body.shape.shapes]
         for panel, body in zip(panels, self._match(panels)):
             if body is None:
-                body = Body(panel, self.mode, self._rng)
+                body = Body(panel, self.mode, self._rng, self.time, round_ones)
                 self._push(body, (0.0, 0.0))
             else:
                 old = body.panel
                 if panel != old:
-                    body.place(panel, self.mode)
+                    body.place(panel, self.mode, self.time, round_ones)
                 if panel.items != old.items or not _same_place(panel, old):
                     self._push(body, (
                         panel.rect[0] + panel.rect[2] - old.rect[0] - old.rect[2],

@@ -292,8 +292,11 @@ class SaveTest(WindowTestCase):
 
 class SampleTest(WindowTestCase):
     def shown(self, window):
+        """今の設定で描いた見本。予約してある描き直しが済むまで待つ。"""
+        waiting = window._ticking
         self.pump(window, lambda: not window.preview.loading
-                  and window._shown is not None and window._refreshing is None)
+                  and window._shown is not None and window._refreshing is None
+                  and (waiting is None or window._ticking != waiting))
         window.root.update()
         return window._shown
 
@@ -341,6 +344,43 @@ class SampleTest(WindowTestCase):
             self.assertEqual(window._sample_content()[1].look, "still")
 
         self.open(inspect)
+
+    def test_bubble_shape_is_offered_only_where_bubbles_are_used(self):
+        def inspect(window):
+            page = window.pages["look"]
+            self.assertFalse(page.bubbles.winfo_manager())
+            self.find(window, "animated_effect").choose("bubble")
+            window.root.update()
+            self.assertTrue(page.bubbles.winfo_manager())
+            notes = [page.bubble_note.message]
+            for shape in ("each", "frame"):
+                self.find(window, "bubble_shape").choose(shape)
+                window.root.update()
+                notes.append(page.bubble_note.message)
+                self.assertEqual(window.sample_cfg["bubble_shape"], shape)
+            self.assertEqual(len(set(notes)), 3)
+            self.find(window, "animated_effect").choose("jelly")
+            window.root.update()
+            self.assertFalse(page.bubbles.winfo_manager())
+            window.show_page("monitor")
+            self.find(window, "monitors").choose(1)
+            self.find(window, "monitor.1.mode").choose("bubble")
+            window.show_page("look")
+            window.root.update()
+            self.assertTrue(page.bubbles.winfo_manager())
+            # 「モニター」のページの絵も、選んだ形になる。
+            self.assertEqual(window.pages["monitor"].look_of(1),
+                             ("bubble", "frame"))
+            cards = window.pages["monitor"].panels[1].cards
+            bubble = next(c for c in cards.choices if c.value == "bubble")
+            self.assertEqual(
+                bubble.image(144, 81).tobytes(),
+                settings_pages._look_picture(
+                    "bubble", 144, 81, 1.0, "frame").tobytes())
+            self.assertTrue(window.save())
+
+        self.open(inspect)
+        self.assertEqual(self.saved()["bubble_shape"], "frame")
 
     def test_sample_rests_when_nothing_moves_and_when_hidden(self):
         def inspect(window):

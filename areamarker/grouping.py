@@ -473,14 +473,14 @@ def _loosened(pieces, desk) -> list[_Piece]:
             if index in back else piece for index, piece in enumerate(pieces)]
 
 
-def _one_frame(key, rule) -> bool:
+def one_frame(key, rule) -> bool:
     """離れていても 1 つの枠で囲むまとまりか。"""
     return rule["together"] and key[0] == "group"
 
 
 def may_cover(key, rule) -> bool:
     """key のまとまりの枠が、ほかのアイコンの上を通ることがあるか。"""
-    return _one_frame(key, rule) or rule["shape"] == "box" and not rule["clear"]
+    return one_frame(key, rule) or rule["shape"] == "box" and not rule["clear"]
 
 
 def clusters(places, boxes, cells, homes, keys, pads, rule) -> list[tuple]:
@@ -495,15 +495,15 @@ def clusters(places, boxes, cells, homes, keys, pads, rule) -> list[tuple]:
     """
     desk = _Desk(places, boxes, cells, homes, keys, pads)
 
-    def one_frame(indexes):
-        return _one_frame(keys[indexes[0]], rule)
+    def undivided(indexes):
+        return one_frame(keys[indexes[0]], rule)
 
     together: dict = {}
     apart = []
     for index, key in enumerate(keys):
         if key is None:
             continue
-        if one_frame([index]):
+        if undivided([index]):
             together.setdefault((homes[index], key), []).append(index)
         else:
             apart.append(index)
@@ -520,8 +520,8 @@ def clusters(places, boxes, cells, homes, keys, pads, rule) -> list[tuple]:
         if rule["clear"]:
             whole = _uncross([
                 piece for part in whole for piece in (
-                    [part] if one_frame(part) else _cut(part, desk))],
-                desk, one_frame)
+                    [part] if undivided(part) else _cut(part, desk))],
+                desk, undivided)
     made += [(sorted(part), box_corners(_surrounding(part, desk)))
              for part in whole]
     return [(part, corners) for part, corners in made

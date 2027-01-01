@@ -214,6 +214,33 @@ class RealRectTest(unittest.TestCase):
         self.assertEqual(placed["rect"], (42, 88, 102, 157))
 
 
+class BubbleTest(unittest.TestCase):
+    ITEMS = [icon(name, x, 200) for name, x in (("a", 100), ("b", 200), ("c", 900))]
+
+    def bubbles(self, **options):
+        groups = areas_from_positions(
+            self.ITEMS, [Monitor(0, 0, 1920, 1080, primary=True)], **options)
+        return [group.get("bubbles") for group in groups]
+
+    def test_every_area_has_its_bubbles(self):
+        self.assertEqual([len(made.bubbles) for made in self.bubbles()], [1, 1])
+        self.assertEqual([len(made.bubbles) for made in self.bubbles(
+            bubble_shape="each")], [2, 1])
+        self.assertEqual(self.bubbles(bubble_shape="frame"), [None, None])
+
+    def test_name_has_a_place_only_when_it_is_shown(self):
+        self.assertTrue(all(made.name_place for made in self.bubbles()))
+        self.assertFalse(any(
+            made.name_place for made in self.bubbles(names=False)))
+
+    def test_group_kept_together_is_one_bubble(self):
+        made, = self.bubbles(
+            rule={"unit": "groups", "together": True},
+            registered=[{"name": "G", "items": ["a", "c"]}])
+        bubble, = made.bubbles
+        self.assertGreater(bubble.radius, 400)
+
+
 class RenderRectTest(unittest.TestCase):
     def test_panel_drawn_at_rect(self):
         groups = [{

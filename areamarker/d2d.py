@@ -195,7 +195,7 @@ class Surface:
         self._hwnd = hwnd
         self._factory = c_void_p()
         self._target = c_void_p()
-        self._owned = []
+        self._owned = {}           # 面と一緒に手放す物。鍵は id()
         library = _library if _library is not None else ctypes.WinDLL("d2d1")
         create = library.D2D1CreateFactory
         create.argtypes = [c_uint32, POINTER(GUID), c_void_p, POINTER(c_void_p)]
@@ -254,9 +254,9 @@ class Surface:
             c_uint32, POINTER(Rect))
 
     def _drop_target(self) -> None:
-        for pointer in reversed(self._owned):
+        for pointer in reversed(self._owned.values()):
             _release(pointer)
-        self._owned = []
+        self._owned = {}
         _release(self._target)
         self._target = c_void_p()
 
@@ -288,7 +288,7 @@ class Surface:
     # -- 筆・画像・形 -----------------------------------------------------
 
     def _keep(self, pointer):
-        self._owned.append(pointer)
+        self._owned[id(pointer)] = pointer
         return pointer
 
     def solid_brush(self, color):
@@ -363,16 +363,16 @@ class Surface:
         _check(copy(None, _pixels(data), width * 4), "画像を描画の面へ渡せません")
 
     def discard(self, pointer) -> None:
-        """もう描かない筆や画像を、面より先に手放す。"""
-        if pointer in self._owned:
-            self._owned.remove(pointer)
+        """もう描かない筆・画像・形を、面より先に手放す。"""
+        if self._owned.pop(id(pointer), None) is not None:
             _release(pointer)
 
-    def closed_curve(self, points):
+    def closed_curve(self, points, hole=None, keep=False):
         """点の並びをなめらかにつないだ、閉じた形を作る。
 
-        使い終わったら release_shape() で手放す（毎コマ作り直すため、
-        面には覚えさせない）。
+        hole を渡すと、その点をつないだ形を中からくり抜く。そのコマだけで
+        使う形は release_shape() で手放す。次のコマでも使うなら keep を付けて
+        面に覚えさせ、要らなくなったら discard() で手放す。
         """
         path = c_void_p()
         _check(self._create_path(byref(path)), "形を作れません")
@@ -380,19 +380,23 @@ class Surface:
         try:
             _check(_method(path, _PATH_OPEN, _HRESULT, POINTER(c_void_p))(byref(sink)),
                    "形を作れません")
-            segments = smooth_segments(points)
-            _method(sink, _SINK_BEGIN_FIGURE, None, Point, c_uint32)(
-                Point(*points[0]), 0)
-            _method(sink, _SINK_ADD_BEZIERS, None, POINTER(Bezier), c_uint32)(
-                segments, len(segments))
-            _method(sink, _SINK_END_FIGURE, None, c_uint32)(1)
+            begin = _method(sink, _SINK_BEGIN_FIGURE, None, Point, c_uint32)
+            add = _method(sink, _SINK_ADD_BEZIERS, None, POINTER(Bezier), c_uint32)
+            close = _method(sink, _SINK_END_FIGURE, None, c_uint32)
+            # 塗り方の既定は、重なった所を抜く（D2D1_FILL_MODE_ALTERNATE）。
+            for line in (points, hole):
+                if line:
+                    segments = smooth_segments(line)
+                    begin(Point(*line[0]), 0)
+                    add(segments, len(segments))
+                    close(1)
             _check(_method(sink, _SINK_CLOSE, _HRESULT)(), "形を作れません")
         except OSError:
             _release(path)
             raise
         finally:
             _release(sink)
-        return path
+        return self._keep(path) if keep else path
 
     @staticmethod
     def release_shape(path) -> None:
