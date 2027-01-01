@@ -22,7 +22,7 @@ import math
 from dataclasses import dataclass, replace
 
 from .bubble_walls import (
-    LOOSE, Draft, bare_length, enclosing_circle, hull, nearest, parting, press,
+    APART, LOOSE, Draft, bare_length, enclosing_circle, hull, nearest, parting, press,
 )
 from .frames import bounds_of, box_corners
 
@@ -30,6 +30,13 @@ from .frames import bounds_of, box_corners
 _TOUCH = 8              # 矩形の重なりを、触れているだけとみなす幅
 _KISS = 3               # くっついて見えるために、円が重なる幅
 _SWELL = 8              # 隣の泡に届かせるために、半径を足してよい幅
+#: くっついた 2 つの円の交わる所で、半径どうしが作る角。60 度なら、3 枚の膜が
+#: 120 度ずつで出会う。
+_MEETING = math.radians(60)
+#: そこまで膨らませるときの、足してよい幅の上限を決める長さ。アイコン 1 個の泡
+#: （半径がおよそ 58）なら 40 画素で、大きい泡ほど少なくする。
+_FULLEST = 48
+_UNEVEN = 6             # くっついた泡どうしの、足す幅の差の上限
 _NAME = 24              # 名前を書く余白の高さ
 _BLANK = 12             # アイコンの矩形の、絵の左右の空き
 
@@ -40,6 +47,9 @@ _ROOMY = 1.0
 _BARE = 8.0
 #: 名前を下に置くことの、上に置くことに比べた選ばれにくさ（膜の長さ）。
 _BELOW = 80
+# 名前の上か下に別の泡のアイコンが迫る所の、選ばれにくさ。そのアイコンの
+# 名前に見えてしまうため。
+_CROWDED = 160
 #: 分け方を全て試す、アイコンの数の上限。
 _SEARCHED = 14
 #: 名前を置く泡を、上から何番目まで調べるか。
@@ -246,17 +256,45 @@ def _short(one, other, unit) -> float:
         - one.radius - other.radius
 
 
-def _swollen(drafts, unit) -> list:
-    """同じエリアの泡を、隣に少しだけ届かない所で膨らませてくっつける。"""
-    grown = [0.0] * len(drafts)
-    for index, one in enumerate(drafts):
-        for number, other in enumerate(drafts[:index]):
+def _swollen(drafts, others, loose, unit) -> list:
+    """同じエリアの泡を、外の膜と境の膜が 120 度に近い角で出会うまで膨らませる。
+
+    others はほかのエリアの泡、loose は囲まないアイコンの形で、それに届く所
+    までは膨らませない。隣に少しだけ届かない泡は、いつもくっつける。
+    """
+    grown, near = [], []
+    for one in drafts:
+        least, wanted, beside = 0.0, math.inf, []
+        for number, other in enumerate(drafts):
             short = _short(one, other, unit)
-            if short <= 2 * _SWELL * unit:
-                for at in (index, number):
-                    grown[at] = max(grown[at], short / 2)
-    return [replace(draft, radius=draft.radius + more)
-            for draft, more in zip(drafts, grown)]
+            if other is one or short > 2 * _SWELL * unit:
+                continue
+            beside.append(number)
+            least = max(least, short / 2)
+            # 2 つの円の交わる所で、半径どうしが _MEETING の角を作る大きさ。
+            a, b = one.radius, other.radius
+            size = math.hypot(one.x - other.x, one.y - other.y) / math.sqrt(
+                a * a + b * b - 2 * a * b * math.cos(_MEETING))
+            wanted = min(wanted, (size - 1) * a)
+        if wanted < math.inf:
+            room = min([(math.hypot(one.x - other.x, one.y - other.y)
+                         - one.radius - other.radius - APART * unit) / 2
+                        for other in others]
+                       + [math.dist(nearest(points, one.x, one.y), (one.x, one.y))
+                          - one.radius - LOOSE * unit for points in loose],
+                       default=math.inf)
+            wanted = max(least, min(wanted, room, (_FULLEST * unit) ** 2 / one.radius))
+        else:
+            wanted = 0.0
+        grown.append((least, wanted))
+        near.append(beside)
+    made = [wanted for _least, wanted in grown]
+    # 片方だけが膨らむと、境の膜が隣に届かない所まで平らになる。
+    for _ in drafts if len(drafts) < 9 else range(8):
+        made = [max(least, min([more, *(made[number] + _UNEVEN * unit
+                                        for number in beside)]))
+                for (least, _wanted), more, beside in zip(grown, made, near)]
+    return [replace(one, radius=one.radius + more) for one, more in zip(drafts, made)]
 
 
 def _overlap(one, other) -> bool:
@@ -290,9 +328,14 @@ def _name_spot(members, parts, divider, busy, usable, pad, unit):
                 place = x - half, y, x + half, y + high
                 if not any(_overlap(place, box) for box in busy):
                     named = divider.around(parts[index], place)
+                    own = {members.boxes[i] for i in parts[index]}
+                    near = (place[0], y - high / 2, place[2], y + 1.5 * high)
+                    crowded = any(_overlap(near, box) for box in busy
+                                  if box not in own)
                     found.append((
                         named.blocked, round(
                             named.cost - wrap.cost + _BELOW * unit * below
+                            + _CROWDED * unit * crowded
                             + abs(x - wrap.draft.x)),
                         top, left, index, place, below))
     return min(found)[4:] if found else None
@@ -331,8 +374,12 @@ def lay_bubbles(groups, loose, pad, screen, unit=1.0, each=False) -> list:
         made = [replace((divider.around(part, spot[1]) if spot and spot[0] == index
                          else divider.wrap(part)).draft, owner=owner)
                 for index, part in enumerate(parts)]
-        drafts += made if each else _swollen(made, unit)
+        drafts += made
 
+    drafts = [draft for owner, members in enumerate(groups) for draft in _swollen(
+        [one for one in drafts if one.owner == owner],
+        [one for one in drafts if one.owner != owner],
+        loose, unit)]
     bubbles = press(drafts, loose, unit, clear, {
         owner for owner, members in enumerate(groups) if members.whole})
     made = []

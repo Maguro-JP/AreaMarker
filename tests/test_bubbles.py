@@ -168,14 +168,37 @@ class LayoutTest(unittest.TestCase):
         self.assertTrue(one.shared and other.shared)
         self.assertAlmostEqual(one.nx, -other.nx)
         self.assertAlmostEqual(one.ny, -other.ny)
-        # 2 つの膜は同じ線の上にあり、間はほとんど空かない。
-        gap = (upper.y + one.far) - (lower.y - other.far)
-        self.assertTrue(-1 <= gap <= 0, gap)
+        # 2 つの膜は同じ線の上にあり、間は空かない。
+        self.assertAlmostEqual(upper.y + one.far, lower.y - other.far)
         # 2 つの円の交わる所を通る。
         half = math.sqrt(upper.radius ** 2 - one.far ** 2)
         self.assertAlmostEqual(half, math.sqrt(
             lower.radius ** 2 - other.far ** 2), delta=1)
         self.assertAlmostEqual(one.high, half, delta=2)
+
+    def test_outer_and_shared_films_meet_at_120_degrees(self):
+        """3 枚の膜は、どの 2 枚の間も 120 度で出会うときに釣り合う。"""
+        for rows in (("a", "a", "a", "a"), ("aaaa",)):
+            (cluster,) = lay(*rows, each=True, top=300)
+            for one, two in zip(cluster.bubbles, cluster.bubbles[1:]):
+                far = math.dist((one.x, one.y), (two.x, two.y))
+                angle = math.degrees(math.acos(
+                    (one.radius ** 2 + two.radius ** 2 - far ** 2)
+                    / (2 * one.radius * two.radius)))
+                self.assertAlmostEqual(angle, 60, delta=3)
+
+    def test_no_hole_where_three_bubbles_meet(self):
+        for rows, name in ((("aa", "a"), 0), (("aa", "a", "a"), 3), (("aaa", "aaa"), 0)):
+            with self.subTest(rows=rows, name=name):
+                (cluster,) = lay(*rows, each=True, name=name)
+                lines = [outline(bubble) for bubble in cluster.bubbles]
+                for x in range(66, 88):
+                    for y in range(78, 112):
+                        # 膜の線の真上は、どちらの中でもないことがある。
+                        self.assertTrue(any(
+                            inside((x + dx, y + dy), line) for line in lines
+                            for dx, dy in ((0.03, 0.01), (-0.4, 0.3), (0.3, -0.4))),
+                            (x, y))
 
     def test_bubbles_of_different_areas_keep_apart(self):
         one, other = lay("ab")
@@ -226,6 +249,15 @@ class NameTest(unittest.TestCase):
         for boxes in desk(rows, top=top).values():
             for box in boxes:
                 self.assertFalse(overlap(place, box))
+
+    def test_name_keeps_away_from_icons_of_other_bubbles(self):
+        """別の泡のアイコンの真下に名前を書くと、そのアイコンの名前に見える。"""
+        for count in range(2, 10):
+            boxes = tuple((0, 5 + 98 * i, 78, 75 + 98 * i + 15 * (i in (2, 3)))
+                          for i in range(count))
+            (cluster,) = lay_bubbles([Members(boxes, (78, 98), 2.4)], (), 24, SCREEN)
+            self.assertTrue(cluster.name_below)
+            self.assertGreaterEqual(cluster.name_place[1], boxes[-1][3])
 
     def test_name_sits_above_the_icons_inside_the_bubble(self):
         for rows in (("aa", "aa"), ("aaaaa",), ("a", "a", "a")):
@@ -319,15 +351,19 @@ class AnyDeskTest(unittest.TestCase):
             with self.subTest(rows=rows, shape=shape):
                 for _owner, bubble, form in made:
                     turned, samples = 0.0, form.samples
+                    joined = any(wall.shared for wall in bubble.walls)
                     for one, two in zip(samples, samples[1:] + samples[:1]):
                         x, y = one[0] - bubble.x, one[1] - bubble.y
-                        self.assertLess(math.hypot(x, y), bubble.radius + 0.01)
+                        self.assertLess(math.hypot(x, y), bubble.radius + (8 if joined else 0.01))
                         for wall in bubble.walls:
-                            self.assertLess(
-                                x * wall.nx + y * wall.ny, wall.far + 0.01)
+                            # 隣の泡が届いていない所は、膜より外へ膨らむ。
+                            self.assertLess(x * wall.nx + y * wall.ny,
+                                            wall.far + (16 if wall.shared else 8
+                                                        if joined else 0.01))
                         bent = math.atan2(one[2] * two[3] - one[3] * two[2],
                                           one[2] * two[2] + one[3] * two[3])
-                        self.assertGreater(bent, -1e-6)
+                        # へこんでよいのは、隣と分け合う膜の端の角だけ。
+                        self.assertGreater(bent, -0.2 if joined else -1e-6)
                         turned += bent
                     self.assertAlmostEqual(turned, math.tau, places=4)
 
