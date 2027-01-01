@@ -3,9 +3,9 @@ name: addd4e
 role: session
 repo: AreaMarker
 state: 作業中
-at: 2027-01-01 02:14（日本時間）
-ts: 1798737276
-left: 2
+at: 2027-01-02 02:27（日本時間）
+ts: 1798824422
+left: 1
 taken_by: 
 taken_at: 
 ---
@@ -20,16 +20,18 @@ taken_at:
 - 控え（checkpoint.py）は無い
 
 ## リポジトリ
-- ブランチ: claude/icon-groups-1798725043
-- 先頭のコミット: db77d6a
-- push していないコミット: 4
+- ブランチ: claude/round-bubbles-1798739410
+- 先頭のコミット: 6deb8a1
+- push していないコミット: 0
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
-- 未実装の指示: 1 件
+- 未実装の指示: 2 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
 - 直していないバグ: 0 件
-- この 7 日にフックに差し戻された数: 24（done_check.py 6、background_first.py 5、pr_gate.py 4、reread_check.py 4、ci_gate.py 1、ci_merge_gate.py 1、fake_gate.py 1、fanout_gate.py 1）
+- この 7 日にフックに差し戻された数: 25（done_check.py 7、background_first.py 5、reread_check.py 5、pr_gate.py 3、fanout_gate.py 2、ci_gate.py 1、ci_merge_gate.py 1、fake_gate.py 1）
 
 ## main に入っていない作業のブランチ
-- 無し
+- 1 本、合計 2 コミット（main と比べた。新しい順）
+  - claude/round-bubbles-1798739410: 先に 2 コミット、最後のコミットは 2027-01-02 02:26
+- 扱い: 捨てない・黙って上書きしない。先のコミットのタイトルと差分を読み、今の main に入っている物と入っていない物を分ける
