@@ -10,6 +10,8 @@ from unittest import mock
 from PIL import Image, ImageDraw
 
 from areamarker.animated_effects import EffectScene, ScreenLayout, area_layer
+from areamarker.bubble_sim import BubbleShape
+from areamarker.bubble_walls import Bubble
 from areamarker.config import items_enabled, monitor_content, name_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from areamarker.monitors import Monitor
@@ -230,6 +232,32 @@ class IconLayersTest(unittest.TestCase):
     def test_no_icon_in_the_rect_gives_none(self):
         before = self._desktop((150, 90, 20))
         self.assertIsNone(smoke.icon_layers(before, before, self.RECT))
+
+
+class RoundOutlineTest(unittest.TestCase):
+    """泡の縁が丸い形に沿っているかを、写っている絵で判定すること。"""
+
+    def share(self, draw):
+        image = _plain((150, 90, 20))
+        draw(ImageDraw.Draw(image))
+        shape = BubbleShape(Bubble(300, 200, 80), SCREEN)
+        return smoke.outline_share(image, shape.samples, _everywhere())
+
+    def test_circle_is_told_from_a_frame(self):
+        rim = {"outline": smoke.BORDER_COLOR, "width": smoke.BORDER_WIDTH}
+        self.assertEqual(self.share(
+            lambda draw: draw.ellipse((220, 120, 380, 280), **rim)), 1)
+        self.assertEqual(self.share(
+            lambda draw: draw.ellipse((224, 116, 384, 276), **rim)), 1)
+        self.assertLess(self.share(
+            lambda draw: draw.rounded_rectangle((220, 120, 380, 280), 20, **rim)),
+            smoke.ROUND_MIN)
+        self.assertEqual(self.share(lambda draw: None), 0)
+
+    def test_hidden_outline_is_not_judged(self):
+        shape = BubbleShape(Bubble(300, 200, 80), SCREEN)
+        self.assertIsNone(smoke.outline_share(
+            _plain((0, 0, 0)), shape.samples, Image.new("L", SIZE, 0)))
 
 
 class IconPlaceTest(unittest.TestCase):

@@ -11,7 +11,7 @@ from PIL import Image, ImageChops
 
 from areamarker import preview as preview_mod
 from areamarker import photoframe, video, wallpaper
-from areamarker.config import MonitorContent, default_config
+from areamarker.config import BUBBLE_SHAPES, MonitorContent, default_config
 from areamarker.d2d import Ellipse, Matrix, Point, Surface
 from areamarker.monitors import Monitor
 from areamarker.preview import (
@@ -45,6 +45,13 @@ class PreviewCase(unittest.TestCase):
             time.sleep(0.01)
             image = preview.frame(0)
         self.assertFalse(preview.loading)
+        return image
+
+    def grown(self, preview):
+        """背景がそろい、泡が膨らみきった後の絵。"""
+        image = self.loaded(preview)
+        for _ in range(15):
+            image = preview.frame(0.1)
         return image
 
 
@@ -88,7 +95,7 @@ class LookTest(PreviewCase):
             cfg = {"animated_effect": effect, "area_opacity": 90,
                    "colors": {"アプリ": "#ff0000"},
                    "areas": {"アプリ": {"color": "#00ff00"}}}
-            red, green, blue = self.loaded(self.preview(cfg)).getpixel(APPS)
+            red, green, blue = self.grown(self.preview(cfg)).getpixel(APPS)
             with self.subTest(effect=effect):
                 self.assertGreater(green, red + 8)
                 self.assertGreater(green, blue + 8)
@@ -125,7 +132,7 @@ class LookTest(PreviewCase):
     def test_icons_are_in_front_of_the_areas(self):
         """塗りを濃くしても、アイコンの画素は変わらない。"""
         for effect in ("off", "bubble", "jelly"):
-            images = [self.loaded(self.preview(
+            images = [self.grown(self.preview(
                 {"animated_effect": effect, "area_opacity": 100,
                  "areas": {"アプリ": {"enabled": enabled}}}))
                 for enabled in (True, False)]
@@ -477,6 +484,12 @@ class ThumbnailTest(unittest.TestCase):
         self.assertEqual(len({im.tobytes() for im in made.values()}), 6)
         self.assertEqual(thumbnail("jelly").tobytes(), made["jelly"].tobytes())
         self.assertEqual(thumbnail("off", (100, 50), 2).size, (200, 100))
+
+    def test_every_shape_of_bubbles_has_its_own_picture(self):
+        made = {shape: thumbnail("bubble", shape=shape).tobytes()
+                for shape in BUBBLE_SHAPES}
+        self.assertEqual(len(set(made.values())), len(BUBBLE_SHAPES))
+        self.assertEqual(made["round"], thumbnail("bubble").tobytes())
 
     def test_unknown_look(self):
         for look in ("inherit", "party"):

@@ -44,6 +44,7 @@ from .config import (
     border_enabled,
     border_opacity,
     border_width,
+    bubble_shape,
     color_overrides,
     fill_enabled,
     hidden_areas,
@@ -164,7 +165,9 @@ def _positioned_groups(items, overrides, cfg=None, image_size=None, icons=None):
          for place in positions if place["name"]], monitors,
         rule=(cfg or {}).get("grouping"),
         registered=(cfg or {}).get("groups"), names=name_enabled(cfg or {}),
-        hidden=hidden_areas(cfg or {}))
+        hidden=hidden_areas(cfg or {}),
+        # 壁紙のファイルには、動かない枠だけを描く。
+        bubble_shape=bubble_shape(cfg or {}) if image_size is None else "frame")
     if image_size is not None:
         groups = place_on_still(groups, monitors, image_size)
         if positions and not groups:

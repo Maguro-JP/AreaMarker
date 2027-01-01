@@ -203,6 +203,22 @@ class PositionedBuildTest(PipelineTest):
         self.assertEqual(
             sorted(rect_groups[0]["items"]), ["a.txt", "b.lnk"]
         )
+        # 動かない画像には、丸い泡を描かない。
+        self.assertNotIn("bubbles", rect_groups[0])
+
+    def test_desktop_gets_bubbles_of_the_chosen_shape(self):
+        from areamarker.monitors import Monitor
+
+        icons = mock.Mock(**{"for_update.return_value": [
+            {"name": f"{n}.txt", "x": 100 * (n % 2), "y": 100 * (n // 2)}
+            for n in range(3)]})
+        with mock.patch("areamarker.monitors.list_monitors",
+                        return_value=[Monitor(0, 0, 1920, 1080, primary=True)]):
+            for shape, count in (("round", 1), ("each", 3), ("frame", None)):
+                group, = cli._positioned_groups(
+                    [], {}, {"bubble_shape": shape}, icons=icons)
+                made = group.get("bubbles")
+                self.assertEqual(made and len(made.bubbles), count)
 
     def test_falls_back_to_kind_groups_when_positions_unreadable(self):
         from areamarker import positions as positions_mod

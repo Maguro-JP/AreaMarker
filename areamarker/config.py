@@ -10,6 +10,9 @@
 - animation_enabled: フェードアニメーションを使うかどうか（真偽値、既定は有効）
 - animated_effect: リアルタイム演出（"off" / "bubble" = 泡 /
   "jelly" = ゼリー、既定は "off"）
+- bubble_shape: 泡の形。"round" = 近いアイコンをまとめて丸い泡で包む /
+  "each" = アイコンを 1 個ずつ丸い泡で包む / "frame" = 丸くせず、枠の形に
+  沿わせる。既定は "round"
 - background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
   拡張子（.mp4 等）のパスなら動画の背景として扱う。無ければ、デスクトップの
   表示では利用者の Windows の壁紙、build / apply の画像では濃い単色になる
@@ -64,6 +67,9 @@ DEFAULT_BORDER_OPACITY = 78
 #: リアルタイム演出として選べる値（off は演出なし）
 ANIMATED_EFFECTS = ("off", "bubble", "jelly")
 
+#: 泡の形として選べる値。先頭が既定。
+BUBBLE_SHAPES = ("round", "each", "frame")
+
 #: モニターごとに選べる内容。inherit は全体の設定に従い、areas は動かない
 #: エリア、off は何も描かずに利用者の壁紙をそのまま見せる。
 MONITOR_MODES = ("inherit", "areas", "bubble", "jelly", "video", "photo", "off")
@@ -103,6 +109,7 @@ def default_config() -> dict:
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animated_effect": "off",
+        "bubble_shape": BUBBLE_SHAPES[0],
         "background": None,
         "video_fps": None,
         "name_enabled": True,
@@ -227,6 +234,7 @@ def load_config(path=None) -> dict:
     if isinstance(enabled, bool):
         cfg["animation_enabled"] = enabled
     cfg["animated_effect"] = animated_effect(data)
+    cfg["bubble_shape"] = bubble_shape(data)
     background = data.get("background")
     if isinstance(background, str) and background:
         cfg["background"] = background
@@ -322,6 +330,14 @@ def animated_effect(cfg: dict) -> str:
     if isinstance(value, str) and value in ANIMATED_EFFECTS:
         return value
     return "off"
+
+
+def bubble_shape(cfg: dict) -> str:
+    """設定から泡の形を取り出す。知らない値や未設定の場合は既定に倒す。"""
+    value = cfg.get("bubble_shape")
+    if isinstance(value, str) and value in BUBBLE_SHAPES:
+        return value
+    return BUBBLE_SHAPES[0]
 
 
 def background(cfg: dict):

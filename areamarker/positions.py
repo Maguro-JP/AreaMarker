@@ -28,11 +28,12 @@ from dataclasses import dataclass
 
 from . import dpi as _dpi
 from .areas import DEFAULT_AREAS, area_for_kind
+from .bubbles import Members, lay_bubbles
 from .effect_sim import MAX_BULGE, USUAL_HEIGHT
 from .frames import lay_frames
 from .grouping import (
     DEFAULT_GROUPING, clusters, find_groups, may_cover, normalize_grouping,
-    normalize_groups,
+    normalize_groups, one_frame,
 )
 from .monitors import Monitor, home_of
 from .scan import KIND_OTHER
@@ -162,7 +163,8 @@ def _bulge(monitor) -> int:
 
 
 def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
-                         rule=None, registered=(), names=True, hidden=()):
+                         rule=None, registered=(), names=True, hidden=(),
+                         bubble_shape="round"):
     """アイコンを隣どうしでまとめ、枠の形が付いたエリア一覧を返す。
 
     :param items_with_xy: 座標を持つ物の集まり（:func:`_coerce_positioned`
@@ -177,12 +179,14 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
     :param names: エリアの名前を出すか。出すなら、書く余白を空ける。
     :param hidden: 見せないエリアの名前。そのアイコンも、見せないグループの
         アイコンも、枠の付かないアイコンと同じに扱う。
+    :param bubble_shape: 泡の形（config.BUBBLE_SHAPES のどれか）。
     :returns: ``{"name", "color", "kind", "items", "rect", "edges",
         "name_place"}`` のマッピングのリスト。``items`` は物の名前のリスト、
         ``rect`` は枠を囲む ``(x0, y0, x1, y1)``。``edges`` と
         ``name_place`` は frames.Frame を参照。登録したグループには
-        ``"registered": True`` も付く。並びは矩形の上端・左端の順
-        （読み順）。
+        ``"registered": True`` も付く。泡の形が ``"frame"`` でなければ、
+        丸い泡の集まり ``"bubbles"``（bubbles.Cluster）も付く。並びは
+        矩形の上端・左端の順（読み順）。
     """
     rule = normalize_grouping(rule)
     registered = normalize_groups(registered)
@@ -252,19 +256,32 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
 
     groups = []
     for home in sorted(set(homes)):
-        here = [(corners, look) for indexes, corners, look in found
-                if homes[indexes[0]] == home]
+        here = [entry for entry in found if homes[entry[0][0]] == home]
         monitor = monitors[home] if monitors else _ANYWHERE
+        widths = [_name_width(look["name"]) if names else 0
+                  for *_rest, look in here]
         frames = lay_frames(
-            [corners for corners, _look in here],
+            [corners for _indexes, corners, _look in here],
             [box for index, box in enumerate(boxes)
              if homes[index] == home and index not in safe],
-            monitor.usable, pads[home], monitor.scale,
-            [_name_width(look["name"]) if names else 0 for _corners, look in here],
-            _bulge(monitor))
-        groups += [{**look, "rect": frame.rect, "edges": frame.edges,
-                    "name_place": frame.name_place}
-                   for (_corners, look), frame in zip(here, frames)]
+            monitor.usable, pads[home], monitor.scale, widths, _bulge(monitor))
+        made = [{**look, "rect": frame.rect, "edges": frame.edges,
+                 "name_place": frame.name_place}
+                for (*_rest, look), frame in zip(here, frames)]
+        if bubble_shape != "frame":
+            shown = {index for indexes, *_rest in here for index in indexes}
+            clusters_here = lay_bubbles(
+                [Members(tuple(boxes[index] for index in indexes),
+                         cells[indexes[0]], width,
+                         one_frame(keys[indexes[0]], rule))
+                 for (indexes, *_rest), width in zip(here, widths)],
+                [box for index, box in enumerate(boxes)
+                 if homes[index] == home and index not in shown],
+                pads[home], monitor.usable, monitor.scale,
+                bubble_shape == "each")
+            made = [{**group, "bubbles": cluster}
+                    for group, cluster in zip(made, clusters_here)]
+        groups += made
     groups.sort(key=lambda g: (g["rect"][1], g["rect"][0]))
     return groups
 

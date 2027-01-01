@@ -173,6 +173,23 @@ class SurfaceTest(unittest.TestCase):
         surface.release_shape(shape)
         self.assertEqual(self.released("path"), 1)
 
+    def test_kept_ring_is_two_figures_and_goes_with_the_surface(self):
+        """次のコマでも使う形。面が作り直されるか、要らなくなれば手放す。"""
+        surface = self.surface()
+        square = [(1, 2), (9, 2), (9, 8), (1, 8)]
+        del self.log[:]
+        ring = surface.closed_curve(square, [(3, 4), (6, 4), (6, 6)], keep=True)
+        self.assertEqual([index for name, index in self.log if name == "sink"],
+                         [5, 7, 8, 5, 7, 8, 9, 2])
+        self.assertEqual(self.seen["begin"], (3, 4, 0))
+        self.assertEqual(self.released("path"), 0)
+        surface.discard(ring)
+        surface.discard(ring)
+        self.assertEqual(self.released("path"), 1)
+        surface.closed_curve(square, keep=True)
+        surface.close()
+        self.assertEqual(self.released("path"), 2)
+
     def test_shape_that_cannot_be_made_leaves_nothing(self):
         surface = self.surface()
         self.sink_results = [-1]

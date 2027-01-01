@@ -143,7 +143,7 @@ class SavedKeysTest(FlowTestCase):
             area_opacity=40, fill_enabled=False, border_enabled=False,
             border_color="#123456", border_width="7", border_opacity=30,
             background="back.png", animation_enabled=False, animation_frames="5",
-            name_enabled=False, items_enabled=False,
+            name_enabled=False, items_enabled=False, bubble_shape="each",
             monitors={"x": {"mode": "video", "background": "a.mp4"}},
         )
         values["colors"]["アプリ"] = "#010203"
@@ -168,6 +168,15 @@ class SavedKeysTest(FlowTestCase):
         for value in ("fire", 3, None, ["bubble"]):
             self.path.write_text(json.dumps({"animated_effect": value}), encoding="utf-8")
             self.assertEqual(config.load_config(self.path)["animated_effect"], "off")
+
+    def test_unknown_bubble_shape_falls_back_to_round(self):
+        for value, expected in (("each", "each"), ("frame", "frame"), ("square", "round"),
+                                (3, "round"), (None, "round"), (["each"], "round")):
+            self.path.write_text(json.dumps({"bubble_shape": value}), encoding="utf-8")
+            self.assertEqual(config.load_config(self.path)["bubble_shape"], expected)
+            self.assertEqual(settings.load_settings(self.path)["bubble_shape"], expected)
+        self.path.write_text("{}", encoding="utf-8")
+        self.assertEqual(config.load_config(self.path)["bubble_shape"], "round")
 
     def test_photo_and_video_come_before_effect(self):
         base = {"animated_effect": "bubble"}

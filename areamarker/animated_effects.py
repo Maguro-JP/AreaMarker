@@ -28,7 +28,7 @@ from . import render as _render
 from .config import animation_enabled, animation_frames, monitor_content
 from .effect_look import AreaStyle, EffectLook, StillLook
 from .effect_sim import MODES, USUAL_HEIGHT, AreaPanel, EffectSim
-from .frames import name_below
+from .frames import bounds_of, name_below
 from .monitors import home_of, normalize_monitors, virtual_screen_rect
 from .positions import DEFAULT_PADDING
 
@@ -145,11 +145,12 @@ _BLANK_GROUP = {"name": "", "items": ()}
 
 
 def _pinned(groups, layout):
-    """場所を持つエリアを (モニターの番号, AreaPanel, 名前を書く範囲) で返す。
+    """場所を持つエリアを (モニターの番号, AreaPanel, 名前を書く範囲, その範囲が
+    アイコンの下か) で返す。
 
     座標は面の上の物。見えないエリアは除く。枠の形と名前を書く範囲が無ければ
     （positions が作った物でなければ）、矩形をそのまま枠とし、名前は上の余白に
-    書く。
+    書く。丸い泡の集まりがあれば、泡を映すモニターでは、それで包む。
     """
     for index, group in enumerate(groups or ()):
         name, color, items, rect, enabled = _render._normalise_group(
@@ -165,12 +166,19 @@ def _pinned(groups, layout):
         edges = _render._get(group, "edges", default=())
         place = _render._get(group, "name_place") if edges \
             else (x0, y0, x1, y0 + DEFAULT_PADDING)
+        below = name_below(edges, place)
+        foam = _render._get(group, "bubbles") \
+            if layout.contents[home].look == "bubble" else None
+        if foam:
+            place, below = foam.name_place, foam.name_below
         dx, dy = -layout.left, -layout.top
         panel = replace(
             _panel_of((x0 + dx, y0 + dy, x1 + dx, y1 + dy), name, color, items,
                       layout.screen(home)),
-            edges=tuple((x + dx, y + dy, *rest) for x, y, *rest in edges))
-        yield home, panel, place and _moved(place, dx, dy)
+            edges=tuple((x + dx, y + dy, *rest) for x, y, *rest in edges),
+            bubbles=tuple(bubble.moved(dx, dy)
+                          for bubble in (foam.bubbles if foam else ())))
+        yield home, panel, place and _moved(place, dx, dy), below
 
 
 def _grid(groups, layout, config):
@@ -208,17 +216,19 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
     cfg, placed = _grid(groups, layout, config)
     panels, tiles = {}, ()
 
-    def add(home, panel, write):
+    def add(home, panel, write, place=None):
         nonlocal tiles
         if cfg["name_enabled"] or cfg["items_enabled"]:
             height = layout.monitors[home].height
             title_size = cfg["title_size"] or max(20, height // 34)
             # 文字は、格子の端数を落とした画素の上に描く。にじませないため。
-            x0, y0, x1, y1 = map(round, panel.rect)
+            x0, y0, x1, y1 = map(round, bounds_of(
+                [panel.rect, *([place] if place else ())]))
             image = Image.new(
                 "RGBA", (max(1, x1 - x0), max(1, y1 - y0)), (0, 0, 0, 0))
             box = write(ImageDraw.Draw(image), panel, title_size,
-                        cfg["item_size"] or max(15, height // 52))
+                        cfg["item_size"] or max(15, height // 52),
+                        place and _moved(place, -x0, -y0))
             if box is not None:
                 panel = replace(panel, title=(
                     x0 + box[0], y0 + box[1], x0 + box[2], y0 + box[3]))
@@ -232,17 +242,16 @@ def area_layer(groups, layout, config=None) -> AreaLayer:
         add(home, _panel_of(
             (x0 + screen[0], y0 + screen[1], x1 + screen[0], y1 + screen[1]),
             name, color, items, screen),
-            lambda draw, panel, title_size, item_size: _render.draw_panel_text(
+            lambda draw, panel, title_size, item_size, _place:
+            _render.draw_panel_text(
                 draw, (0, 0, round(panel.rect[2]) - round(panel.rect[0])),
                 panel.name, list(panel.items), cfg, title_size, item_size))
-    for home, panel, place in _pinned(groups, layout):
-        inside = place and _moved(
-            place, -round(panel.rect[0]), -round(panel.rect[1]))
-        below = name_below(panel.edges, place)
+    for home, panel, place, below in _pinned(groups, layout):
         add(home, panel,
-            lambda draw, panel, title_size, _item_size, place=inside, below=below:
+            lambda draw, panel, title_size, _item_size, place, below=below:
             _render.draw_name(draw, place, panel.name, cfg, title_size,
-                              panel.scale, below))
+                              panel.scale, below, lined=not panel.bubbles),
+            place)
     return AreaLayer(panels, tiles)
 
 
@@ -258,7 +267,7 @@ def widget_tiles(draw_layer, groups, layout, config=None) -> tuple:
         return ()
     left, top, width, height = layout.screen(layout.primary)
     rects = _render._named_rects(_grid(groups, layout, config)[1])
-    for home, panel, _place in _pinned(groups, layout):
+    for home, panel, *_rest in _pinned(groups, layout):
         if home == layout.primary:
             rects[panel.name] = tuple(map(round, _moved(panel.rect, -left, -top)))
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
