@@ -57,11 +57,29 @@ class Wall(NamedTuple):
                              first=self.first - along, last=self.last - along)
 
 
+class Arc(NamedTuple):
+    """縁のうちの円弧。中心と半径、外向きの角度の始まりと、回る角度。
+
+    before と after は、始まりと終わりから、いちばん近い平らな膜までの道のり。
+    """
+
+    x: float
+    y: float
+    size: float
+    first: float
+    turn: float
+    before: float = math.inf
+    after: float = math.inf
+
+
 @dataclass(frozen=True)
 class Bubble:
     """泡 1 つ。中心 (x, y)、半径 radius の円を、膜 walls で切った形。
 
-    clear は、中の物と円の間に空けてある幅。
+    clear は、中の物と円の間に空けてある幅。arcs があれば、円の代わりに、
+    なめらかに続く円弧の並びを縁にする。座標は中心から測り、右回りに並べる。
+    held は、隣に押されていて動かない円弧か。そのとき radius は、揺れの速さと
+    光の大きさを決める目安になる。
     """
 
     x: float
@@ -69,6 +87,8 @@ class Bubble:
     radius: float
     walls: tuple = ()
     clear: float = 4.0
+    arcs: tuple = ()
+    held: tuple = ()
 
     def moved(self, dx, dy) -> "Bubble":
         return replace(self, x=self.x + dx, y=self.y + dy)
@@ -437,14 +457,3 @@ def press(drafts, loose, unit, clear, alone=()) -> list:
             other, int) else other))
         for wall, other in around if wall.far < draft.radius), clear)
         for draft, around in zip(drafts, walls)]
-
-
-def bare_length(one, other, unit) -> float:
-    """2 つの泡だけを並べたとき、触れていないのに平らになる長さの合計。"""
-    pair, total = (one, other), 0.0
-    for draft, around in zip(pair, _pressed(pair, (), unit, ())):
-        for wall, index in around:
-            touched = _touched(draft, wall, pair[index])
-            flat = _fitted(draft, touched)
-            total += flat.high - touched.high + touched.low - flat.low
-    return total

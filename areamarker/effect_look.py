@@ -338,7 +338,13 @@ class EffectLook:
         surface, shape, radius = self._surface, drawn.shape, drawn.shape.radius
         film, rim, ring, shine, glow = drawn.paths
 
-        def place(brush, degrees=0.0):
+        def spread(brush):
+            """中心から縁へ変わる色を、泡の横と縦の長さに合わせて置く。"""
+            wide, tall = shape.reach
+            surface.place_brush(brush, Matrix(wide, 0, 0, tall, shape.x, shape.y))
+            return brush
+
+        def place(brush, degrees):
             angle = math.radians(degrees)
             cos, sin = radius * math.cos(angle), radius * math.sin(angle)
             surface.place_brush(brush, Matrix(
@@ -346,7 +352,7 @@ class EffectLook:
             return brush
 
         if film is not None:
-            surface.fill_shape(film, place(self._film_of(color)))
+            surface.fill_shape(film, spread(self._film_of(color)))
         if rim is not None:
             _film, _edge, border, inner = self._brushes_of(color)
             if self._style.border_color is None:

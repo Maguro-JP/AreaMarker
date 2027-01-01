@@ -16,7 +16,7 @@ import math
 from dataclasses import replace
 from typing import NamedTuple
 
-from .bubble_walls import bend, vertices
+from .bubble_walls import Arc, bend, vertices
 from .frames import spaced
 
 # ここからの長さは、縦 1080 画素の画面での画素。
@@ -28,6 +28,8 @@ _MOST_SWING = 4.5       # 揺れで縁が動く幅の上限
 #: 平らな膜の、縁の線の太さの割合。分け合う膜は、両側の泡が半分ずつ描いて、
 #: 外の膜と同じ太さの 1 本にする。
 _SHARED_RIM, _PRESSED_RIM = 0.5, 0.6
+_SPACED = 36.0          # 円弧の縁に並べる点の、間隔の上限
+_STILL = 0.5            # 隣に押されて動かない所の目印にする、線の太さの割合
 _MET = 4.0              # 隣の泡が届いていない長さが、これより短ければ気にしない
 #: 分け合う膜が揺れで動く幅の上限（画素）と、膜の長さに対する割合の上限。
 _MOST_BOW, _BOW = 3.0, 0.05
@@ -122,21 +124,6 @@ def _room(wall, before, after, start, end) -> float:
         - _turn(first, before.last) - _turn(after.first, last)
 
 
-class _Arc(NamedTuple):
-    """縁のうちの円弧。中心と半径、外向きの角度の始まりと、回る角度。
-
-    before と after は、始まりと終わりから、いちばん近い平らな膜までの道のり。
-    """
-
-    x: float
-    y: float
-    size: float
-    first: float
-    turn: float
-    before: float = math.inf
-    after: float = math.inf
-
-
 def _rim(wall) -> float:
     return 1.0 if wall is None else _SHARED_RIM if wall.shared else _PRESSED_RIM
 
@@ -183,7 +170,12 @@ class BubbleShape:
         self._bows = []
         #: 分け合う膜ごとの (膜, samples の中の始まりと終わり)。
         self.flats = []
-        self.samples, self._arcs = self._trace(bubble.walls)
+        self.samples, self._arcs = self._follow(bubble.arcs, bubble.held) \
+            if bubble.arcs else self._trace(bubble.walls)
+        #: 中心から縁までの、横と縦の長さ。
+        self.reach = tuple(max(abs(sample[axis] - middle) for sample in self.samples)
+                           for axis, middle in enumerate((self.x, self.y))) \
+            if bubble.arcs else (self.radius, self.radius)
         #: 縁に、揺れる所があるか。
         self.moves = any(sample[5] or sample[6] for sample in self.samples)
         #: 光を置く点。左上の三日月、右下の淡い照り返し、筋の先の小さな点。
@@ -233,12 +225,15 @@ class BubbleShape:
             return self
         if radius < 2 * self.scale:
             return None
+        grown = radius / self.radius
         # 何も無い所から膨らむ間は、隣も同じ割合で膨らんでいる。
-        size = 1.0 if self._start[2] else radius / self.radius
+        size = 1.0 if self._start[2] else grown
         return BubbleShape(replace(
             self._bubble, x=x, y=y, radius=radius, walls=tuple(
                 wall.growing(size).moved(x - self.x, y - self.y)
-                for wall in self._bubble.walls)),
+                for wall in self._bubble.walls), arcs=tuple(
+                arc._replace(x=arc.x * grown, y=arc.y * grown, size=arc.size * grown)
+                for arc in self._bubble.arcs)),
             self._bounds, self.scale, self._title, self._phases)
 
     def _trace(self, walls) -> tuple:
@@ -247,7 +242,7 @@ class BubbleShape:
         corners = vertices(radius, walls)
         if not corners:
             count = 16 if radius < 200 * self.scale else 24
-            circle = _Arc(0.0, 0.0, radius, 0.0, _TAU)
+            circle = Arc(0.0, 0.0, radius, 0.0, _TAU)
             return tuple(self._sample(circle, _TAU * step / count)
                          for step in range(count)), (circle,)
         # sides[k] は corners[k - 1] から corners[k] まで、joints[k] はその次。
@@ -270,7 +265,7 @@ class BubbleShape:
             before, after = joints[index - 1], joints[index]
             lead, tail = loose[index]
             if wall is None:
-                bow(_Arc(0.0, 0.0, radius, before.last, room),
+                bow(Arc(0.0, 0.0, radius, before.last, room),
                     cornered=not before.size)
             else:
                 at = before.y * wall.nx - before.x * wall.ny
@@ -308,10 +303,32 @@ class BubbleShape:
                     1.0 if tail else _rim(wall), 1.0 if ahead else _rim(following)))
                 continue
             turn = (after.last - after.first) % _TAU
-            bow(_Arc(after.x, after.y, after.size, after.first,
+            bow(Arc(after.x, after.y, after.size, after.first,
                      # 端数で、ほんの少し戻ることがある。
                      turn if turn < 1.5 * math.pi else 0.0),
                 _rim(wall), _rim(following))
+        return self._loosen(path, arcs)
+
+    def _follow(self, outline, held) -> tuple:
+        """円弧の並び outline をたどった点と円弧。held の円弧の所は動かさない。"""
+        path, arcs = [], []
+        for arc, still in zip(outline, held):
+            start = len(path)
+            # 間隔が急に変わると、そこが角ばって見えるので、同じ長さで並べる。
+            count = max(2, math.ceil(arc.size * arc.turn / min(
+                0.35 * arc.size, _SPACED * self.scale)))
+            for step in range(count):
+                angle = arc.first + arc.turn * step / count
+                path.append((arc.x + arc.size * math.cos(angle),
+                             arc.y + arc.size * math.sin(angle), angle,
+                             _STILL if still else 1.0))
+            arcs.append((arc, start, len(path)))
+        samples, arcs = self._loosen(path, arcs)
+        return tuple((*sample[:4], 1.0, *sample[5:9], *sample[2:4], *sample[11:])
+                     for sample in samples), arcs
+
+    def _loosen(self, path, arcs) -> tuple:
+        """縁の点と円弧に、動きやすさを付ける。線の細い所は動かさない。"""
         # 平らな膜からの道のり。平らな所は動かさず、離れるほど動きやすくする。
         far = [0.0 if point[3] < 1 else math.inf for point in path]
         for order in (range(len(path)), range(len(path) - 1, -1, -1)) * 2:
@@ -336,7 +353,7 @@ class BubbleShape:
             size = max(self.radius, long)
             half = math.asin(long / (2 * size))
             out, along = wall.far - size * math.cos(half), (first + last) / 2
-            return _Arc(wall.nx * out - wall.ny * along,
+            return Arc(wall.nx * out - wall.ny * along,
                         wall.ny * out + wall.nx * along, size,
                         math.atan2(wall.ny, wall.nx) - half, 2 * half)
 
@@ -518,8 +535,8 @@ class Foam:
         left, top, right, bottom = panel.bounds
         #: 画面の外へはみ出す泡があるか。隣のモニターには描かない。
         self.beyond = any(
-            shape.x - shape.radius < left or shape.x + shape.radius > right
-            or shape.y - shape.radius < top or shape.y + shape.radius > bottom
+            shape.x - shape.reach[0] < left or shape.x + shape.reach[0] > right
+            or shape.y - shape.reach[1] < top or shape.y + shape.reach[1] > bottom
             for shape in self.shapes)
 
     def _join(self, scale) -> None:

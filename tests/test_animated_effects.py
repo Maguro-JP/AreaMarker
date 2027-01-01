@@ -654,7 +654,7 @@ class FoamLookTest(unittest.TestCase):
 
     def test_shape_setting_decides_the_number_of_bubbles(self):
         icons = [(40 + 76 * column, 100) for column in range(6)]
-        for shape, least, most in (("round", 2, 5), ("each", 6, 6)):
+        for shape, least, most in (("round", 1, 1), ("each", 6, 6)):
             scene = self.scene(*icons, bubble_shape=shape)
             surface = self.draw(scene)
             count = sum(len(body.shape.shapes) for sim in scene.sims.values()

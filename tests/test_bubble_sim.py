@@ -116,7 +116,7 @@ class WobbleTest(unittest.TestCase):
 
     def test_both_sides_of_a_shared_wall_move_together(self):
         box = [(300, 200 + 98 * row, 376, 285 + 98 * row) for row in range(3)]
-        (cluster,) = lay_bubbles([Members(tuple(box), (76, 98))], (), 24, SCREEN)
+        (cluster,) = lay_bubbles([Members(tuple(box), (76, 98))], (), 24, SCREEN, each=True)
         foam = Foam(panel(*cluster.bubbles))
         self.assertEqual(len(foam.shapes), 3)
         upper, lower = foam.shapes[:2]

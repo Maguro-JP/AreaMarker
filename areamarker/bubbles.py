@@ -4,14 +4,12 @@
 （画面の上では円）になり、くっついた泡の間の膜は平らになる。ここでは、エリアに
 入るアイコンの矩形から、その形に並んだ泡を作る。
 
-- 正方形に近いかたまりは 1 つの泡で囲む。細長い並びは、丸い泡がいくつか
-  くっついた形になる。分け方は、膜の長さと使う場所の合計が小さい物を選ぶ
+- エリア 1 つを、泡 1 つで包む。その形は bubble_round が決める
 - 名前は、入れても泡があまり大きくならず、隣ともぶつからない所に置く
-- 自分のエリアに入らないアイコンには、膜を掛けない。泡どうしが当たる所の形は
-  bubble_walls が決める
+- 自分のエリアに入らないアイコンには、膜を掛けない
 
-設定で、アイコン 1 個に泡 1 つの並べ方（each）も選べる。その場合も、当たる所は
-同じ決まりで仕切るので、並んだ泡は角の丸い升目に近い形になる。
+設定で、アイコン 1 個に泡 1 つの並べ方（each）も選べる。くっついた泡の間の膜の
+形は bubble_walls が決めるので、並んだ泡は角の丸い升目に近い形になる。
 
 描くことにも Windows にも関わらない、座標の計算だけを置く。座標は実画素で、
 y は下へ増える。
@@ -21,8 +19,9 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+from .bubble_round import wrap_areas
 from .bubble_walls import (
-    APART, LOOSE, Draft, bare_length, enclosing_circle, hull, nearest, parting, press,
+    APART, LOOSE, Draft, enclosing_circle, hull, nearest, parting, press,
 )
 from .frames import bounds_of, box_corners
 
@@ -37,21 +36,17 @@ _MEETING = math.radians(60)
 #: （半径がおよそ 58）なら 40 画素で、大きい泡ほど少なくする。
 _FULLEST = 48
 _UNEVEN = 6             # くっついた泡どうしの、足す幅の差の上限
+_RIM = 4                # 名前と泡の縁の間
 _NAME = 24              # 名前を書く余白の高さ
 _BLANK = 12             # アイコンの矩形の、絵の左右の空き
 
-#: 場所の広さを、膜の長さと比べる物差し（升目の大きさを 1 とする）。大きいほど
-#: 1 つの泡に多くのアイコンが入る。
+#: 場所の広さを、膜の長さと比べる物差し（升目の大きさを 1 とする）。
 _ROOMY = 1.0
-#: 隣に触れていないのに平らになる長さを、膜の長さの何倍に数えるか。
-_BARE = 8.0
 #: 名前を下に置くことの、上に置くことに比べた選ばれにくさ（膜の長さ）。
 _BELOW = 80
 # 名前の上か下に別の泡のアイコンが迫る所の、選ばれにくさ。そのアイコンの
 # 名前に見えてしまうため。
 _CROWDED = 160
-#: 分け方を全て試す、アイコンの数の上限。
-_SEARCHED = 14
 #: 名前を置く泡を、上から何番目まで調べるか。
 _NAMED = 12
 #: 膜で切られて残った広さを調べる向き。
@@ -61,7 +56,7 @@ _DIRECTIONS = tuple((math.cos(math.tau * step / 24), math.sin(math.tau * step / 
 
 @dataclass(frozen=True)
 class Cluster:
-    """エリア 1 つを包む泡の集まり。
+    """エリア 1 つを包む泡の集まり。bubbles が空なら、枠の形で描く。
 
     name_place は名前を書く範囲か None。name_below は、名前がアイコンの下に
     あるか（でなければ上）。
@@ -114,7 +109,7 @@ class _Wrap:
 
 
 class _Divider:
-    """エリア 1 つのアイコンを、1 つの泡で包むかたまりに分ける。
+    """エリア 1 つのアイコンの、かたまりごとの包み方を調べる。
 
     others は、包まないアイコンの形。screen は、泡の見える範囲。
     """
@@ -125,7 +120,7 @@ class _Divider:
         self._others, self._screen = others, screen
         self._clear, self._unit = clear, unit
         self._roomy = _ROOMY * sum(members.cell) / 2
-        self._wraps, self._plans, self._bares = {}, {}, {}
+        self._wraps = {}
 
     def wrap(self, part) -> _Wrap:
         """かたまり part（boxes の番号の組）を 1 つの泡で包んだとき。"""
@@ -165,89 +160,6 @@ class _Divider:
         return _Wrap(Draft(points, x, y, radius), blocked, (
             math.tau * radius + math.pi * radius ** 2 / self._roomy)
             / max(0.05, kept) ** 2)
-
-    def _bare(self, one, other) -> float:
-        """2 つのかたまりの間の、触れていないのに平らになる長さ。"""
-        key = one, other
-        if key not in self._bares:
-            self._bares[key] = bare_length(
-                self.wrap(one).draft, self.wrap(other).draft, self._unit)
-        return self._bares[key]
-
-    def _whole(self, part) -> tuple:
-        """part を分けずに包むときの (包めない数, 選ばれにくさ, かたまりの組)。"""
-        wrap = self.wrap(part)
-        return wrap.blocked, wrap.cost, (part,)
-
-    def _both(self, one, other) -> tuple:
-        """2 つの分け方を並べた物。形は _whole と同じ。"""
-        return one[0] + other[0], one[1] + other[1] + _BARE * sum(
-            self._bare(a, b) for a in one[2] for b in other[2]), one[2] + other[2]
-
-    def _cuts(self, part):
-        """縦か横に 2 つへ切り分けた組を、順に返す。"""
-        now = self.wrap(part)
-        for axis in (0, 1):
-            middles = {i: (self._boxes[i][axis] + self._boxes[i][axis + 2]) / 2
-                       for i in part}
-            order = sorted(part, key=lambda i: (middles[i], i))
-            for at in range(1, len(order)):
-                step = middles[order[at]] - middles[order[at - 1]]
-                if step < 0.35 * self._cell[axis]:      # 同じ列や段では切らない
-                    continue
-                halves = tuple(sorted(order[:at])), tuple(sorted(order[at:]))
-                # 離れた泡に分けてよいのは、間にほかの物があるときだけ。
-                if now.blocked or self._joined(*halves):
-                    yield halves
-
-    def _joined(self, one, other) -> bool:
-        """2 つのかたまりの泡が、少し膨らませればくっつくか。"""
-        return _short(self.wrap(one).draft, self.wrap(other).draft,
-                      self._unit) <= 2 * _SWELL * self._unit
-
-    def _plan(self, part) -> tuple:
-        """part のいちばんよい分け方。形は _whole と同じ。"""
-        if part not in self._plans:
-            plans = [self._whole(part)]
-            cuts = list(self._cuts(part))
-            if cuts and len(part) > _SEARCHED:
-                # 数が多いときは、2 つに分けたときの値打ちだけで切る所を決める。
-                best = min((self._both(*map(self._whole, halves))[:2], halves)
-                           for halves in cuts)
-                cuts = [best[1]] if best[0] < plans[0][:2] else []
-            plans += [self._both(*map(self._plan, halves)) for halves in cuts]
-            self._plans[part] = min(plans)
-        return self._plans[part]
-
-    def parts(self) -> list:
-        """分けたかたまり。1 つは、boxes の番号の組。"""
-        return self._connected(sorted(
-            self._plan(tuple(range(len(self._boxes))))[2]))
-
-    def _connected(self, parts) -> list:
-        """分けるうちに離れてしまった泡を、いちばん近い泡と 1 つに戻す。"""
-        def apart(one, other):
-            first, second = self.wrap(one).draft, self.wrap(other).draft
-            return math.hypot(first.x - second.x, first.y - second.y)
-
-        while len(parts) > 1:
-            group, todo = {parts[0]}, [parts[0]]
-            while todo:
-                part = todo.pop()
-                near = {other for other in parts
-                        if other not in group and self._joined(part, other)}
-                group |= near
-                todo += near
-            for _far, one, other in sorted(
-                    (apart(one, other), one, other) for one in group
-                    for other in parts if other not in group):
-                both = tuple(sorted(one + other))
-                if not self.wrap(both).blocked:
-                    parts = sorted({*parts, both} - {one, other})
-                    break
-            else:
-                break
-        return parts
 
 
 def _short(one, other, unit) -> float:
@@ -341,6 +253,56 @@ def _name_spot(members, parts, divider, busy, usable, pad, unit):
     return min(found)[4:] if found else None
 
 
+def _round_spot(members, others, screen, pad, unit):
+    """エリア全体の上か下の、名前を置く (範囲, 下か)。置けなければ None。
+
+    others は、ほかのアイコンの矩形。上を選び、そこがふさがっているか、別の
+    アイコンの名前に見えるほど近ければ、下にする。
+    """
+    if members.name_width <= 0:
+        return None
+    high, found = _NAME * unit, []
+    left, top, right, bottom = bounds_of(members.boxes)
+    half = min(members.name_width * high * 5 / 6 + 4 * unit,
+               right - left + 2 * pad) / 2
+    middle = min(max((left + right) / 2, screen[0] + half), screen[2] - half)
+    for below, y in ((False, top - high), (True, bottom)):
+        place = middle - half, y, middle + half, y + high
+        if screen[1] <= y <= screen[3] - high \
+                and not any(_overlap(place, box) for box in others):
+            near = place[0], y - high / 2, place[2], y + 1.5 * high
+            found.append((any(_overlap(near, box) for box in others), below, place))
+    return min(found)[:0:-1] if found else None
+
+
+def _lay_round(groups, loose, pad, screen, unit) -> list:
+    """エリア 1 つを、泡 1 つで包む。引数は lay_bubbles と同じ。"""
+    spots = [_round_spot(members, [*loose, *(
+        box for other in groups if other is not members for box in other.boxes)],
+        screen, pad, unit) for members in groups]
+    made = []
+    for one, spot in zip(wrap_areas([
+            (members.boxes, spot and spot[0], hull([
+                *(point for box in members.boxes for point in _icon_shape(box, unit)),
+                *(box_corners(spot[0]) if spot else ())]), members.whole)
+            for members, spot in zip(groups, spots)],
+            loose, 2 * unit + pad / 6, unit), spots):
+        place = None
+        if one and spot:
+            left, top, right, bottom = spot[0]
+            # 押された辺の近くは角の丸みで狭いので、縁から離して書く。
+            edge = _RIM * unit
+            top, bottom = max(top, one.bounds[1] + edge), min(bottom, one.bounds[3] - edge)
+            low, high = one.across(top, bottom)
+            half = min(right - left, high - low) / 2
+            middle = min(max((left + right) / 2, low + half), high - half)
+            if half > 0 and bottom - top > edge:
+                place = middle - half, top, middle + half, bottom
+        made.append(Cluster((one.bubble(),) if one else (), place,
+                            bool(place) and spot[1]))
+    return made
+
+
 def lay_bubbles(groups, loose, pad, screen, unit=1.0, each=False) -> list:
     """1 つのモニターの上の泡を、エリアごとに決める。
 
@@ -352,6 +314,8 @@ def lay_bubbles(groups, loose, pad, screen, unit=1.0, each=False) -> list:
     :param each: アイコンを 1 個ずつ別の泡で包むか。
     :returns: groups と同じ順の Cluster のリスト。
     """
+    if not each:
+        return _lay_round(groups, loose, pad, screen, unit)
     clear = 2 * unit + pad / 6
     busy = [*loose, *(box for members in groups for box in members.boxes)]
     loose = [_icon_shape(box, unit) for box in loose]
@@ -364,7 +328,7 @@ def lay_bubbles(groups, loose, pad, screen, unit=1.0, each=False) -> list:
                       if index != owner for shape in others)], screen, clear, unit)
         numbers = range(len(members.boxes))
         parts = [tuple(numbers)] if members.whole \
-            else [(index,) for index in numbers] if each else divider.parts()
+            else [(index,) for index in numbers]
         spot = _name_spot(members, parts, divider, busy, screen, pad, unit)
         if spot:
             busy.append(spot[1])
