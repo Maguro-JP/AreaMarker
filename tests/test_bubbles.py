@@ -146,6 +146,21 @@ class LayoutTest(unittest.TestCase):
                 self.assertLess(bubble.radius, 2.6 * single)
                 self.assertTrue(any(wall.shared for wall in bubble.walls))
 
+    def test_column_of_short_and_long_names_has_even_bubbles(self):
+        """名前の行数で間が少し空いても、1 つにまとめず、膨らませてくっつける。"""
+        for left in (0, 300):
+            for count in range(2, 10):
+                boxes = tuple(
+                    (left, 5 + 98 * i, left + 78, 75 + 98 * i + 15 * (i in (2, 3, 5)))
+                    for i in range(count))
+                (cluster,) = lay_bubbles([Members(boxes, (78, 98), 2.4)], (), 24, SCREEN)
+                sizes = [bubble.radius for bubble in cluster.bubbles]
+                self.assertEqual(len(sizes), count)
+                self.assertLess(max(sizes), 1.3 * min(sizes))
+                for one, two in zip(cluster.bubbles, cluster.bubbles[1:]):
+                    self.assertLess(math.dist((one.x, one.y), (two.x, two.y)),
+                                    one.radius + two.radius)
+
     def test_touching_bubbles_share_one_flat_wall(self):
         (cluster,) = lay("a", "a", each=True)
         upper, lower = cluster.bubbles

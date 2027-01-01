@@ -29,16 +29,17 @@ from .frames import bounds_of, box_corners
 # ここからの幅は、拡大率 100% のときの画素。
 _TOUCH = 8              # 矩形の重なりを、触れているだけとみなす幅
 _KISS = 3               # くっついて見えるために、円が重なる幅
+_SWELL = 8              # 隣の泡に届かせるために、半径を足してよい幅
 _NAME = 24              # 名前を書く余白の高さ
 _BLANK = 12             # アイコンの矩形の、絵の左右の空き
 
 #: 場所の広さを、膜の長さと比べる物差し（升目の大きさを 1 とする）。大きいほど
 #: 1 つの泡に多くのアイコンが入る。
-_ROOMY = 1.6
+_ROOMY = 1.0
 #: 隣に触れていないのに平らになる長さを、膜の長さの何倍に数えるか。
 _BARE = 8.0
 #: 名前を下に置くことの、上に置くことに比べた選ばれにくさ（膜の長さ）。
-_BELOW = 40
+_BELOW = 80
 #: 分け方を全て試す、アイコンの数の上限。
 _SEARCHED = 14
 #: 名前を置く泡を、上から何番目まで調べるか。
@@ -190,10 +191,9 @@ class _Divider:
                     yield halves
 
     def _joined(self, one, other) -> bool:
-        """2 つのかたまりの泡が、くっつくか。"""
-        first, second = self.wrap(one).draft, self.wrap(other).draft
-        return math.hypot(first.x - second.x, first.y - second.y) \
-            <= first.radius + second.radius - _KISS * self._unit
+        """2 つのかたまりの泡が、少し膨らませればくっつくか。"""
+        return _short(self.wrap(one).draft, self.wrap(other).draft,
+                      self._unit) <= 2 * _SWELL * self._unit
 
     def _plan(self, part) -> tuple:
         """part のいちばんよい分け方。形は _whole と同じ。"""
@@ -238,6 +238,25 @@ class _Divider:
             else:
                 break
         return parts
+
+
+def _short(one, other, unit) -> float:
+    """2 つの泡がくっついて見えるまでに、足りない長さ。"""
+    return math.hypot(one.x - other.x, one.y - other.y) + _KISS * unit \
+        - one.radius - other.radius
+
+
+def _swollen(drafts, unit) -> list:
+    """同じエリアの泡を、隣に少しだけ届かない所で膨らませてくっつける。"""
+    grown = [0.0] * len(drafts)
+    for index, one in enumerate(drafts):
+        for number, other in enumerate(drafts[:index]):
+            short = _short(one, other, unit)
+            if short <= 2 * _SWELL * unit:
+                for at in (index, number):
+                    grown[at] = max(grown[at], short / 2)
+    return [replace(draft, radius=draft.radius + more)
+            for draft, more in zip(drafts, grown)]
 
 
 def _overlap(one, other) -> bool:
@@ -309,10 +328,10 @@ def lay_bubbles(groups, loose, pad, screen, unit=1.0, each=False) -> list:
             spots.append((len(drafts) + spot[0], *spot[1:]))
         else:
             spots.append(None)
-        for index, part in enumerate(parts):
-            wrap = divider.around(part, spot[1]) \
-                if spot and spot[0] == index else divider.wrap(part)
-            drafts.append(replace(wrap.draft, owner=owner))
+        made = [replace((divider.around(part, spot[1]) if spot and spot[0] == index
+                         else divider.wrap(part)).draft, owner=owner)
+                for index, part in enumerate(parts)]
+        drafts += made if each else _swollen(made, unit)
 
     bubbles = press(drafts, loose, unit, clear, {
         owner for owner, members in enumerate(groups) if members.whole})

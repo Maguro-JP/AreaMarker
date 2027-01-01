@@ -613,7 +613,8 @@ class FoamLookTest(unittest.TestCase):
         return shape[:cut], shape[cut + 1:]
 
     def test_film_rim_and_lights_make_a_bubble(self):
-        surface = self.draw(self.scene())
+        # 名前に掛かる光は出さず、名前の幅はフォントで変わるので、名前を消す。
+        surface = self.draw(self.scene(name_enabled=False))
         film, rim, band, shine, glow = surface.named("shape")
         self.assertEqual(len(surface.named("spot")), 1)
         self.assertEqual(surface.named("line"), [])
