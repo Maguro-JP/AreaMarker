@@ -654,9 +654,14 @@ class FoamLookTest(unittest.TestCase):
 
     def test_shape_setting_decides_the_number_of_bubbles(self):
         icons = [(40 + 76 * column, 100) for column in range(6)]
-        for shape, least, most in (("round", 2, 5), ("each", 6, 6)):
-            surface = self.draw(self.scene(*icons, bubble_shape=shape))
-            self.assertTrue(least <= len(surface.named("shape")) / 5 <= most + 0.1)
+        for shape, least, most in (("round", 1, 1), ("each", 6, 6)):
+            scene = self.scene(*icons, bubble_shape=shape)
+            surface = self.draw(scene)
+            count = sum(len(body.shape.shapes) for sim in scene.sims.values()
+                        for body in sim.bodies)
+            self.assertTrue(least <= count <= most)
+            # 光は、隣にふさがれて置けない泡もある。膜と縁と虹の帯は必ず描く。
+            self.assertTrue(3 * count <= len(surface.named("shape")) <= 5 * count)
         surface = self.draw(self.scene(*icons, bubble_shape="frame"))
         self.assertEqual(len(surface.named("spot")), 1)
         self.assertTrue(surface.named("line"))

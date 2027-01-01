@@ -169,7 +169,7 @@ def _pinned(groups, layout):
         below = name_below(edges, place)
         foam = _render._get(group, "bubbles") \
             if layout.contents[home].look == "bubble" else None
-        if foam:
+        if foam and foam.bubbles:
             place, below = foam.name_place, foam.name_below
         dx, dy = -layout.left, -layout.top
         panel = replace(

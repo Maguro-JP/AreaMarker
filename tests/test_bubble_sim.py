@@ -16,10 +16,13 @@ def shape_of(radius=60.0, *walls, at=(500, 400), **options):
 
 
 def press(far, turn=0.0, half=None, shared=True):
-    """中心から far の所の膜。turn は向き（度）、half は平らな所の半分の長さ。"""
+    """中心から far の所の膜。turn は向き（度）、half は平らな所の半分の長さ。
+
+    分け合う膜の向こうには、同じ大きさの泡がある。
+    """
     angle = math.radians(turn)
     half = math.inf if half is None else half
-    return Wall(math.cos(angle), math.sin(angle), far, shared, -half, half)
+    return Wall(math.cos(angle), math.sin(angle), far, shared, -half, half, 5.0, 0.3, 2 * far)
 
 
 def area(points):
@@ -43,8 +46,10 @@ class OutlineTest(unittest.TestCase):
             self.assertEqual(rim, 1)
 
     def test_flat_wall_returns_to_the_circle_smoothly(self):
-        for walls in ((press(40),), (press(40, half=10),), (press(40), press(35, 90)),
-                      (press(30), press(30, 120), press(30, 240))):
+        """膜を分け合わない物の手前では、角を作らずに円へ戻る。"""
+        for walls in (((40,),), ((40, 0, 10),), ((40,), (35, 90)),
+                      ((30,), (30, 120), (30, 240))):
+            walls = [press(*wall, shared=False) for wall in walls]
             with self.subTest(walls=walls):
                 shape = shape_of(60, *walls)
                 samples = shape.samples
@@ -57,11 +62,26 @@ class OutlineTest(unittest.TestCase):
                     # 角の丸みより急には曲がらない。
                     self.assertLessEqual(turn * shape.corner, size * 1.1 + 0.01)
 
-    def test_shared_wall_has_a_thinner_rim(self):
-        thin, thick = (min(sample[4] for sample in shape_of(
-            60, press(40, shared=shared)).samples) for shared in (True, False))
-        self.assertLess(thin, thick)
-        self.assertLess(thick, 1)
+    def test_shared_wall_meets_the_circle_at_a_corner(self):
+        """3 枚の膜は、丸まらずに 1 つの点で出会う。"""
+        half = math.sqrt(60 ** 2 - 30 ** 2)
+        samples = shape_of(60, press(30)).samples
+        for end in (-half, half):
+            self.assertLess(min(math.dist(sample[:2], (530, 400 + end))
+                                for sample in samples), 0.01)
+        # 円の中心どうしの間が半径と同じなら、どの 2 枚の間も 120 度になる。
+        turns = [math.atan2(a[2] * b[3] - a[3] * b[2], a[2] * b[2] + a[3] * b[3])
+                 for a, b in zip(samples, samples[2:] + samples[:2])]
+        self.assertAlmostEqual(math.degrees(max(turns)), 60, delta=8)
+
+    def test_two_halves_of_a_shared_wall_make_one_rim(self):
+        """両側の泡が半分ずつ描いて、外の膜と同じ太さの 1 本になる。"""
+        shape = shape_of(60, press(30))
+        inner = shape.points(shape.samples, (0, 0, 0, 0), 0.0, 4.0)
+        self.assertAlmostEqual(max(x for x, _y in inner), 528, places=3)
+        self.assertAlmostEqual(min(x for x, _y in inner), 444, delta=1)
+        for x, y in inner:
+            self.assertLess(math.dist((x, y), (500, 400)), 56.01)
 
     def test_outline_does_not_depend_on_the_order_of_walls(self):
         walls = [press(40), press(35, 90), press(45, 200)]
@@ -85,14 +105,34 @@ class WobbleTest(unittest.TestCase):
             self.assertGreater(most, 0.3 * shape.swing)
             self.assertLessEqual(shape.swing, 4.8)
 
-    def test_flat_walls_stay_where_they_are(self):
-        shape = shape_of(60, press(40))
-        still = [index for index, sample in enumerate(shape.samples) if sample[4] < 0.5]
+    def test_pressed_walls_stay_where_they_are(self):
+        shape = shape_of(60, press(40, shared=False))
+        still = [index for index, sample in enumerate(shape.samples) if sample[4] < 0.61]
         self.assertTrue(still)
         for step in range(40):
             points = shape.points(shape.samples, shape.waves(step * 0.3))
             for index in still:
                 self.assertLess(math.dist(points[index], shape.samples[index][:2]), 0.6)
+
+    def test_both_sides_of_a_shared_wall_move_together(self):
+        box = [(300, 200 + 98 * row, 376, 285 + 98 * row) for row in range(3)]
+        (cluster,) = lay_bubbles([Members(tuple(box), (76, 98))], (), 24, SCREEN, each=True)
+        foam = Foam(panel(*cluster.bubbles))
+        self.assertEqual(len(foam.shapes), 3)
+        upper, lower = foam.shapes[:2]
+        edge = upper.y + upper.flats[0][0].far
+        seen = []
+        for step in range(40):
+            one, other = (shape.points(shape.samples, shape.waves(step * 0.3))
+                          for shape in (upper, lower))
+            middle = [min((point for point in line if abs(point[1] - edge) < 5),
+                          key=lambda point: abs(point[0] - upper.x))[1]
+                      for line in (one, other)]
+            self.assertAlmostEqual(*middle, delta=0.1)
+            seen.append(middle[0] - edge)
+        self.assertLess(min(seen), -0.5)
+        self.assertGreater(max(seen), 0.5)
+        self.assertLess(max(map(abs, seen)), 4)
 
     def test_big_bubbles_are_slower(self):
         small, usual, big = (shape_of(radius).pace for radius in (40, 62, 250))

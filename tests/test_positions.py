@@ -4,6 +4,8 @@ import os
 import unittest
 
 from areamarker.areas import DEFAULT_AREAS
+from areamarker.bubble_sim import BubbleShape
+from areamarker.frames import bounds_of
 from areamarker.monitors import Monitor
 from areamarker.positions import (
     PositionedItem,
@@ -238,7 +240,10 @@ class BubbleTest(unittest.TestCase):
             rule={"unit": "groups", "together": True},
             registered=[{"name": "G", "items": ["a", "c"]}])
         bubble, = made.bubbles
-        self.assertGreater(bubble.radius, 400)
+        left, _y, right, _bottom = bounds_of([
+            (*sample[:2], *sample[:2]) for sample in BubbleShape(
+                bubble, (0, 0, 1920, 1080)).samples])
+        self.assertGreater(right - left, 800)
 
 
 class RenderRectTest(unittest.TestCase):

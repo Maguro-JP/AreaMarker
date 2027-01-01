@@ -8,14 +8,14 @@
 #   (Release が無ければ作る)。
 #
 # 成果物:
-# - AreaMarker-<tag>-windows.zip (副)
-#   中身は PyInstaller の onedir 形式 (AreaMarker/AreaMarker.exe 一式)。
-# - AreaMarker-Setup-<版>.exe (主)
+# - AreaMarker-Setup-<版>.exe
 #   Inno Setup のインストーラー。同じ onedir 一式を Program Files へ
 #   入れ、スタートメニューとデスクトップのショートカットと
 #   アンインストーラーを登録する。スクリプトは installer/areamarker.iss。
 #   GUI の実起動確認は Windows 実機でしかできないため、ここでは
 #   exe の --help が終了コード 0 で終わることまでをスモーク確認とする。
+# - AreaMarker-<tag>-windows.zip (手動で、zip をオンにしたときだけ)
+#   中身は PyInstaller の onedir 形式 (AreaMarker/AreaMarker.exe 一式)。
 
 name: Release (Windows exe)
 
@@ -26,6 +26,10 @@ on:
         description: "添付先の Release タグ (例: v0.6.0)"
         required: true
         type: string
+      zip:
+        description: "インストーラーのほかに、exe 一式の zip も添付する"
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -120,8 +124,9 @@ jobs:
           }
           Write-Host "Built exe smoke check passed."
 
-      - name: Zip the build
+      - name: Zip the build (only on request)
         id: zip
+        if: ${{ inputs.zip }}
         shell: pwsh
         run: |
           $tag = "${{ steps.tag.outputs.tag }}"
@@ -157,7 +162,7 @@ jobs:
           "setup=$setup" >> $env:GITHUB_OUTPUT
           Write-Host "Created $setup"
 
-      - name: Attach zip and installer to the release
+      - name: Attach the files to the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -178,5 +183,6 @@ jobs:
           } elseif ($env:GITHUB_EVENT_NAME -ne "workflow_dispatch") {
             throw "Tag $tag not found."
           }
-          gh release create $tag $zip $setup --target $env:GITHUB_SHA --title $tag --generate-notes
-          if ($LASTEXITCODE -ne 0) { throw "Release with both assets could not be created." }
+          $files = @($setup, $zip) | Where-Object { $_ }
+          gh release create $tag $files --target $env:GITHUB_SHA --title $tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw "Release $tag could not be created." }

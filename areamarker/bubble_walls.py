@@ -1,8 +1,9 @@
 """並べた丸い泡が当たる所を、平らな膜で仕切る。
 
-くっついた泡の間の膜は平らになり、2 つの円の交わる所を通る。平らになるのは隣に
-触れている所だけで、その先は大きな丸みで円へ戻る。中の物を切らないように、膜は
-中の物どうしの間を通す。
+くっついた泡は、1 枚の膜を分け合う。膜は平らになり、2 つの円の交わる所を通って、
+そこで外の膜と角を作って出会う。中の物を切らないように、膜は中の物どうしの間を
+通す。ほかのエリアの泡や、囲まないアイコンとは膜を分け合わず、間を空ける。その
+手前の膜は、向かい合う所だけが平らになり、大きな丸みで円へ戻る。
 
 座標の計算だけを置く。座標は実画素で、y は下へ増える。
 """
@@ -15,7 +16,6 @@ from typing import NamedTuple
 # 拡大率 100% のときの幅（画素）。
 APART = 4               # 別のエリアの泡との間
 LOOSE = 3               # 囲まないアイコンとの間
-_SHARED = 0.4           # 同じエリアの泡との間の膜を、両側へよける幅
 
 
 class Wall(NamedTuple):
@@ -23,8 +23,11 @@ class Wall(NamedTuple):
 
     外向きの (nx, ny) と、泡の中心からの距離 far で決まる線の上にある。平らな
     のは low から high までで、中心から線へ下ろした足を 0 とし、(-ny, nx) の
-    向きに測る。その先は丸みを付けて円へ戻す。shared は、同じエリアの泡との
-    間の膜か。
+    向きに測る。その先は丸みを付けて円へ戻す。shared は、同じエリアの泡と
+    分け合う膜か。分け合う膜は、両側の泡で同じ場所にあり、次の値を持つ。
+    slack は、中の物に掛からずに膜が動ける幅。beat は、揺れの始まり（0 から 1）
+    で、両側で同じ。span は、膜の向きに測った 2 つの泡の中心の間。first と last
+    は、隣の泡が届いている範囲で、low と high と同じ測り方をする。
     """
 
     nx: float
@@ -33,19 +36,50 @@ class Wall(NamedTuple):
     shared: bool = False
     low: float = -math.inf
     high: float = math.inf
+    slack: float = 0.0
+    beat: float = 0.0
+    span: float = 0.0
+    first: float = -math.inf
+    last: float = math.inf
+
+    def growing(self, size) -> "Wall":
+        """両側の泡の半径が、どちらも size 倍（1 まで）のときの膜。"""
+        if not self.shared:
+            return self
+        half = self.span / 2
+        return self._replace(far=half + size ** 2 * (self.far - half))
 
     def moved(self, dx, dy) -> "Wall":
         """泡の中心が (dx, dy) だけ動いたときの、同じ場所の膜。"""
         along = self.nx * dy - self.ny * dx
         return self._replace(far=self.far - self.nx * dx - self.ny * dy,
-                             low=self.low - along, high=self.high - along)
+                             low=self.low - along, high=self.high - along,
+                             first=self.first - along, last=self.last - along)
+
+
+class Arc(NamedTuple):
+    """縁のうちの円弧。中心と半径、外向きの角度の始まりと、回る角度。
+
+    before と after は、始まりと終わりから、いちばん近い平らな膜までの道のり。
+    """
+
+    x: float
+    y: float
+    size: float
+    first: float
+    turn: float
+    before: float = math.inf
+    after: float = math.inf
 
 
 @dataclass(frozen=True)
 class Bubble:
     """泡 1 つ。中心 (x, y)、半径 radius の円を、膜 walls で切った形。
 
-    clear は、中の物と円の間に空けてある幅。
+    clear は、中の物と円の間に空けてある幅。arcs があれば、円の代わりに、
+    なめらかに続く円弧の並びを縁にする。座標は中心から測り、右回りに並べる。
+    held は、隣に押されていて動かない円弧か。そのとき radius は、揺れの速さと
+    光の大きさを決める目安になる。
     """
 
     x: float
@@ -53,6 +87,8 @@ class Bubble:
     radius: float
     walls: tuple = ()
     clear: float = 4.0
+    arcs: tuple = ()
+    held: tuple = ()
 
     def moved(self, dx, dy) -> "Bubble":
         return replace(self, x=self.x + dx, y=self.y + dy)
@@ -158,7 +194,7 @@ def vertices(radius, walls) -> list:
 
     found = []
     for index, (nx, ny, far, *_rest) in enumerate(walls):
-        if far >= radius:
+        if far >= radius - 1e-3:        # かすっているだけ
             continue
         half = math.sqrt(radius ** 2 - far ** 2)
         for side in (-half, half):
@@ -230,21 +266,22 @@ def nearest(points, x, y) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _aside(same, unit) -> float:
-    """泡と泡の間の膜を、片側によける幅。"""
-    return (_SHARED if same else APART / 2) * unit
+    """泡と泡の間の膜を、片側によける幅。同じエリアなら、1 枚を分け合う。"""
+    return 0.0 if same else APART / 2 * unit
 
 
 def _pressed(drafts, loose, unit, alone) -> list:
     """泡ごとの (膜, 向こうにある泡の番号かアイコンの形) の並び。"""
     walls = [[] for _ in drafts]
 
-    def add(index, nx, ny, at, same, other):
+    def add(index, nx, ny, at, same, other, *joined):
         draft = drafts[index]
         far = at - draft.x * nx - draft.y * ny
         if far < draft.radius:
             # 物どうしが重なっていて分けられない所でも、泡は無くさない。
             walls[index].append((
-                Wall(nx, ny, max(far, 0.15 * draft.radius), same), other))
+                Wall(nx, ny, max(far, 0.15 * draft.radius), same,
+                     -math.inf, math.inf, *joined), other))
 
     for i, one in enumerate(drafts):
         for j in range(i + 1, len(drafts)):
@@ -262,8 +299,11 @@ def _pressed(drafts, loose, unit, alone) -> list:
                 + (one.y + (other.y - one.y) * along / far) * ny
             at = min(max(at, near), end) if near <= end else (near + end) / 2
             aside = _aside(same, unit)
-            add(i, nx, ny, at - aside, same, j)
-            add(j, -nx, -ny, -at - aside, same, i)
+            joined = (max(0.0, min(at - near, end - at)), 43758.5453 * math.sin(
+                0.129898 * (one.x + other.x) + 0.78233 * (one.y + other.y)) % 1,
+                (other.x - one.x) * nx + (other.y - one.y) * ny) if same else ()
+            add(i, nx, ny, at - aside, same, j, *joined)
+            add(j, -nx, -ny, -at - aside, same, i, *joined)
         for points in () if one.owner in alone else loose:
             spot = nearest(points, one.x, one.y)
             if math.dist(spot, (one.x, one.y)) < one.radius:
@@ -271,6 +311,64 @@ def _pressed(drafts, loose, unit, alone) -> list:
                     spot[1] - one.y, spot[0] - one.x), LOOSE * unit / 2)
                 add(i, nx, ny, end - LOOSE * unit, False, points)
     return walls
+
+
+def _gather(drafts, walls) -> None:
+    """3 つの泡が集まる所で、3 枚の膜を 1 つの点に集める。
+
+    中の物をよけて動かした膜は、ほかの 2 枚と 1 点で交わらず、間に穴が空く。
+    いちばん離れた 2 つの泡の間の膜を、ほかの 2 枚の交わる点へ寄せる。
+    """
+    def place(index, other):
+        return next((at for at, (wall, there) in enumerate(walls[index])
+                     if there == other and wall.shared), None)
+
+    def line(index, other):
+        at = place(index, other)
+        if at is None:
+            return None
+        wall, draft = walls[index][at][0], drafts[index]
+        return wall.nx, wall.ny, wall.far + draft.x * wall.nx + draft.y * wall.ny
+
+    pairs = sorted(((math.hypot(drafts[j].x - one.x, drafts[j].y - one.y), i, j)
+                    for i, one in enumerate(drafts) for j in range(i + 1, len(drafts))
+                    if place(i, j) is not None), reverse=True)
+    for _far, i, j in pairs:
+        for k in range(len(drafts)):
+            first, second = (line(i, k), line(j, k)) if k not in (i, j) \
+                else (None, None)
+            if not first or not second:
+                continue
+            (ax, ay, a), (bx, by, b) = first, second
+            turn = ax * by - ay * bx
+            if abs(turn) < 0.1:
+                continue
+            x, y = (a * by - b * ay) / turn, (b * ax - a * bx) / turn
+            if any(math.hypot(x - drafts[n].x, y - drafts[n].y) >= drafts[n].radius
+                   for n in (i, j, k)):
+                continue
+            nx, ny, at = line(i, j)
+            toward = math.atan2(ny, nx)
+            for step in range(37):
+                turned = toward + (step + 1) // 2 * (-1) ** step * math.pi / 72
+                nx, ny = math.cos(turned), math.sin(turned)
+                near = max(px * nx + py * ny for px, py in drafts[i].points)
+                end = min(px * nx + py * ny for px, py in drafts[j].points)
+                at = x * nx + y * ny
+                if near <= at <= end:
+                    break
+            else:
+                continue
+            for index, other, way in ((i, j, 1), (j, i, -1)):
+                draft, to = drafts[index], drafts[other]
+                number = place(index, other)
+                walls[index][number] = walls[index][number][0]._replace(
+                    nx=way * nx, ny=way * ny,
+                    far=way * (at - draft.x * nx - draft.y * ny),
+                    slack=min(at - near, end - at),
+                    span=way * ((to.x - draft.x) * nx + (to.y - draft.y) * ny),
+                ), other
+            break
 
 
 def _reach(radius, walls, nx, ny) -> float:
@@ -316,7 +414,7 @@ def _touched(draft, wall, other) -> Wall:
         low, high = min(ends), max(ends)
     most = math.sqrt(max(0.0, draft.radius ** 2 - wall.far ** 2))
     return wall._replace(low=min(max(low, -most), 0.0),
-                         high=max(min(high, most), 0.0))
+                         high=max(min(high, most), 0.0), first=low, last=high)
 
 
 def _fitted(draft, wall) -> Wall:
@@ -352,20 +450,10 @@ def press(drafts, loose, unit, clear, alone=()) -> list:
     :param alone: ほかの物に掛かっても切らないエリアの番号。
     """
     walls = _pressed(drafts, loose, unit, alone)
+    _gather(drafts, walls)
     _relax(drafts, walls, unit)
     return [Bubble(draft.x, draft.y, draft.radius, tuple(
         _fitted(draft, _touched(draft, wall, drafts[other] if isinstance(
             other, int) else other))
         for wall, other in around if wall.far < draft.radius), clear)
         for draft, around in zip(drafts, walls)]
-
-
-def bare_length(one, other, unit) -> float:
-    """2 つの泡だけを並べたとき、触れていないのに平らになる長さの合計。"""
-    pair, total = (one, other), 0.0
-    for draft, around in zip(pair, _pressed(pair, (), unit, ())):
-        for wall, index in around:
-            touched = _touched(draft, wall, pair[index])
-            flat = _fitted(draft, touched)
-            total += flat.high - touched.high + touched.low - flat.low
-    return total

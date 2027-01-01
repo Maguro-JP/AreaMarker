@@ -136,30 +136,42 @@ class LayoutTest(unittest.TestCase):
                         self.assertLess(math.dist(point, (bubble.x, bubble.y)),
                                         bubble.radius)
 
-    def test_a_long_row_becomes_a_chain_of_bubbles(self):
-        """長い並びは、大きな円 1 つにも、長丸にもしない。"""
-        single = lay("a")[0].bubbles[0].radius
-        for rows in (["a"] * 9, ["a" * 9], ["aa"] * 9):
-            (cluster,) = lay(*rows)
-            self.assertGreater(len(cluster.bubbles), 2)
-            for bubble in cluster.bubbles:
-                self.assertLess(bubble.radius, 2.6 * single)
-                self.assertTrue(any(wall.shared for wall in bubble.walls))
+    def test_one_area_is_never_split(self):
+        """並びの長さや名前の行数が違っても、エリア 1 つは泡 1 つで包む。"""
+        for rows in (["a"] * 9, ["a" * 9], ["aa"] * 9, ["aa", "a", "a"],
+                     ["aaa", "a", "aa"]):
+            for name in (0, 2):
+                with self.subTest(rows=rows, name=name):
+                    (cluster,) = lay(*rows, name=name, top=100)
+                    bubble, = cluster.bubbles
+                    line = outline(bubble)
+                    for box in desk(rows, top=100)["a"]:
+                        for point in spots(box, 12):
+                            self.assertTrue(inside(point, line))
+        for count in range(1, 10):
+            boxes = tuple((300, 5 + 98 * i, 378, 75 + 98 * i + 15 * (i in (2, 3, 5)))
+                          for i in range(count))
+            (cluster,) = lay_bubbles([Members(boxes, (78, 98), 2.4)], (), 24, SCREEN)
+            self.assertEqual(len(cluster.bubbles), 1)
 
-    def test_column_of_short_and_long_names_has_even_bubbles(self):
-        """名前の行数で間が少し空いても、1 つにまとめず、膨らませてくっつける。"""
-        for left in (0, 300):
-            for count in range(2, 10):
-                boxes = tuple(
-                    (left, 5 + 98 * i, left + 78, 75 + 98 * i + 15 * (i in (2, 3, 5)))
-                    for i in range(count))
-                (cluster,) = lay_bubbles([Members(boxes, (78, 98), 2.4)], (), 24, SCREEN)
-                sizes = [bubble.radius for bubble in cluster.bubbles]
-                self.assertEqual(len(sizes), count)
-                self.assertLess(max(sizes), 1.3 * min(sizes))
-                for one, two in zip(cluster.bubbles, cluster.bubbles[1:]):
-                    self.assertLess(math.dist((one.x, one.y), (two.x, two.y)),
-                                    one.radius + two.radius)
+    def test_a_long_bubble_swells_evenly_without_corners(self):
+        (cluster,) = lay("a", "a", "a", "a", "a", "a", top=100)
+        bubble, = cluster.bubbles
+        line = outline(bubble)
+        left, top, right, bottom = (pick(values) for pick, values in zip(
+            (min, min, max, max), [*zip(*line)] * 2))
+        x0, y0, x1, y1 = 0, 100, 76, 100 + 5 * 98 + 85
+        gaps = (x0 - left, y0 - top, right - x1, bottom - y1)
+        self.assertLess(max(gaps) - min(gaps), 2)
+        self.assertGreater(min(gaps), 15)
+        samples = BubbleShape(bubble, SCREEN).samples
+        for one, two in zip(samples, samples[1:] + samples[:1]):
+            self.assertLess(math.acos(min(1, one[2] * two[2] + one[3] * two[3])), 0.5)
+
+    def test_area_around_others_falls_back_to_its_frame(self):
+        """ほかのアイコンが並びの中に入り込んでいたら、枠の形で描く。"""
+        (cluster,) = lay("aaa", "axa", "aaa", name=2)
+        self.assertEqual((cluster.bubbles, cluster.name_place), ((), None))
 
     def test_touching_bubbles_share_one_flat_wall(self):
         (cluster,) = lay("a", "a", each=True)
@@ -168,14 +180,37 @@ class LayoutTest(unittest.TestCase):
         self.assertTrue(one.shared and other.shared)
         self.assertAlmostEqual(one.nx, -other.nx)
         self.assertAlmostEqual(one.ny, -other.ny)
-        # 2 つの膜は同じ線の上にあり、間はほとんど空かない。
-        gap = (upper.y + one.far) - (lower.y - other.far)
-        self.assertTrue(-1 <= gap <= 0, gap)
+        # 2 つの膜は同じ線の上にあり、間は空かない。
+        self.assertAlmostEqual(upper.y + one.far, lower.y - other.far)
         # 2 つの円の交わる所を通る。
         half = math.sqrt(upper.radius ** 2 - one.far ** 2)
         self.assertAlmostEqual(half, math.sqrt(
             lower.radius ** 2 - other.far ** 2), delta=1)
         self.assertAlmostEqual(one.high, half, delta=2)
+
+    def test_outer_and_shared_films_meet_at_120_degrees(self):
+        """3 枚の膜は、どの 2 枚の間も 120 度で出会うときに釣り合う。"""
+        for rows in (("a", "a", "a", "a"), ("aaaa",)):
+            (cluster,) = lay(*rows, each=True, top=300)
+            for one, two in zip(cluster.bubbles, cluster.bubbles[1:]):
+                far = math.dist((one.x, one.y), (two.x, two.y))
+                angle = math.degrees(math.acos(
+                    (one.radius ** 2 + two.radius ** 2 - far ** 2)
+                    / (2 * one.radius * two.radius)))
+                self.assertAlmostEqual(angle, 60, delta=3)
+
+    def test_no_hole_where_three_bubbles_meet(self):
+        for rows, name in ((("aa", "a"), 0), (("aa", "a", "a"), 3), (("aaa", "aaa"), 0)):
+            with self.subTest(rows=rows, name=name):
+                (cluster,) = lay(*rows, each=True, name=name)
+                lines = [outline(bubble) for bubble in cluster.bubbles]
+                for x in range(66, 88):
+                    for y in range(78, 112):
+                        # 膜の線の真上は、どちらの中でもないことがある。
+                        self.assertTrue(any(
+                            inside((x + dx, y + dy), line) for line in lines
+                            for dx, dy in ((0.03, 0.01), (-0.4, 0.3), (0.3, -0.4))),
+                            (x, y))
 
     def test_bubbles_of_different_areas_keep_apart(self):
         one, other = lay("ab")
@@ -202,8 +237,8 @@ class LayoutTest(unittest.TestCase):
     def test_a_group_kept_together_is_one_bubble_over_everything(self):
         one, other = lay("a..b..a", whole=True)
         bubble, = one.bubbles
-        self.assertEqual(bubble.walls, ())
-        self.assertGreater(bubble.radius, 3 * CELL[0])
+        across = [x for x, _y in outline(bubble)]
+        self.assertGreater(max(across) - min(across), 7 * CELL[0])
         self.assertEqual(other.bubbles[0].walls, ())
 
     def test_display_scale_changes_only_the_size(self):
@@ -226,6 +261,18 @@ class NameTest(unittest.TestCase):
         for boxes in desk(rows, top=top).values():
             for box in boxes:
                 self.assertFalse(overlap(place, box))
+
+    def test_name_keeps_away_from_icons_of_other_bubbles(self):
+        """別の泡のアイコンの真下に名前を書くと、そのアイコンの名前に見える。"""
+        for count in range(2, 10):
+            boxes = tuple((0, 5 + 98 * i, 78, 75 + 98 * i + 15 * (i in (2, 3)))
+                          for i in range(count))
+            (cluster,) = lay_bubbles([Members(boxes, (78, 98), 2.4)], (), 24, SCREEN)
+            self.assertTrue(cluster.name_below)
+            self.assertGreaterEqual(cluster.name_place[1], boxes[-1][3])
+            (cluster,) = lay_bubbles(
+                [Members(boxes, (78, 98), 2.4)], (), 24, SCREEN, each=True)
+            self.assertGreaterEqual(cluster.name_place[1], boxes[-1][3])
 
     def test_name_sits_above_the_icons_inside_the_bubble(self):
         for rows in (("aa", "aa"), ("aaaaa",), ("a", "a", "a")):
@@ -299,11 +346,14 @@ class AnyDeskTest(unittest.TestCase):
                     for bubble in group["bubbles"].bubbles]
 
     def test_icons_are_inside_their_own_bubbles_only(self):
-        for rows, shape, icons, groups, made in self.scenes(24):
+        for rows, shape, icons, groups, made in self.scenes(48):
             lines = [(owner, [sample[:2] for sample in form.samples])
                      for owner, _bubble, form in made]
-            owners = {name: index for index, group in enumerate(groups)
+            # 泡で包めずに枠の形で描くエリアは、frames の試験で見る。
+            framed = {name for group in groups if not group["bubbles"].bubbles
                       for name in group["items"]}
+            owners = {name: index for index, group in enumerate(groups)
+                      for name in group["items"] if name not in framed}
             with self.subTest(rows=rows, shape=shape):
                 for icon in icons:
                     own = owners.get(icon["name"])
@@ -314,20 +364,45 @@ class AnyDeskTest(unittest.TestCase):
                         found = {owner for owner, line in lines if inside(point, line)}
                         self.assertEqual(found, set() if own is None else {own})
 
+    def test_one_bubble_for_one_area(self):
+        areas = framed = 0
+        for _rows, shape, _icons, groups, made in self.scenes(48):
+            if shape == "round":
+                areas += len(groups)
+                framed += len(groups) - len(made)
+                self.assertEqual(len({owner for owner, *_rest in made}), len(made))
+        self.assertLess(framed, 0.05 * areas)
+
+    def test_bubbles_of_different_areas_never_overlap(self):
+        for rows, shape, _icons, _groups, made in self.scenes(24):
+            lines = [(owner, [sample[:2] for sample in form.samples])
+                     for owner, _bubble, form in made]
+            with self.subTest(rows=rows, shape=shape):
+                for owner, line in lines:
+                    for other, there in lines:
+                        self.assertFalse(owner != other and any(
+                            inside(point, there) for point in line))
+
     def test_outline_is_round_or_pressed_and_never_dented(self):
         for rows, shape, _icons, _groups, made in self.scenes(24):
             with self.subTest(rows=rows, shape=shape):
                 for _owner, bubble, form in made:
                     turned, samples = 0.0, form.samples
+                    joined = any(wall.shared for wall in bubble.walls)
                     for one, two in zip(samples, samples[1:] + samples[:1]):
                         x, y = one[0] - bubble.x, one[1] - bubble.y
-                        self.assertLess(math.hypot(x, y), bubble.radius + 0.01)
+                        if not bubble.arcs:
+                            self.assertLess(math.hypot(x, y),
+                                            bubble.radius + (8 if joined else 0.01))
                         for wall in bubble.walls:
-                            self.assertLess(
-                                x * wall.nx + y * wall.ny, wall.far + 0.01)
+                            # 隣の泡が届いていない所は、膜より外へ膨らむ。
+                            self.assertLess(x * wall.nx + y * wall.ny,
+                                            wall.far + (16 if wall.shared else 8
+                                                        if joined else 0.01))
                         bent = math.atan2(one[2] * two[3] - one[3] * two[2],
                                           one[2] * two[2] + one[3] * two[3])
-                        self.assertGreater(bent, -1e-6)
+                        # へこんでよいのは、隣と分け合う膜の端の角だけ。
+                        self.assertGreater(bent, -0.2 if joined else -1e-6)
                         turned += bent
                     self.assertAlmostEqual(turned, math.tau, places=4)
 

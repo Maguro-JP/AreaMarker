@@ -517,17 +517,17 @@ def arc(corner, before, after, radius, steps, power=2.0) -> list:
     return made
 
 
-def spaced(length, fine, coarse=math.inf) -> list:
+def spaced(length, fine, coarse=math.inf, times=3) -> list:
     """長さ length の辺に置く点の、端からの距離を返す。両端は含めない。
 
     端では fine、中ほどでは coarse までの間隔にする。間隔が急に変わると、点を
-    つないだ曲線が端で行き過ぎるので、隣の 3 倍までずつ広げる。
+    つないだ曲線が端で行き過ぎるので、隣の times 倍までずつ広げる。
     """
     ends, at, step = [], 0.0, fine
-    while step < coarse and 2 * at + 3 * step <= length:
+    while step < coarse and 2 * at + times * step <= length:
         at += step
         ends.append(at)
-        step *= 3
+        step *= times
     step = min(step, coarse)
     count = max(1, math.ceil((length - 2 * at) / step))
     return [*ends, *(at + (length - 2 * at) * index / count
