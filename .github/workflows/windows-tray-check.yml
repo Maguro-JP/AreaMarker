@@ -23,6 +23,7 @@ on:
       - 'areamarker/d2d.py'
       - 'areamarker/dpi.py'
       - 'areamarker/effect_*.py'
+      - 'areamarker/bubble*.py'
       - 'areamarker/positions.py'
       - 'areamarker/grouping.py'
       - 'areamarker/frames.py'
