@@ -3,9 +3,9 @@ name: addd4e
 role: session
 repo: AreaMarker
 state: 作業中
-at: 2027-01-02 03:30（日本時間）
-ts: 1798828221
-left: 1
+at: 2027-01-02 15:05（日本時間）
+ts: 1798869951
+left: 2
 taken_by: 
 taken_at: 
 ---
@@ -20,18 +20,16 @@ taken_at:
 - 控え（checkpoint.py）は無い
 
 ## リポジトリ
-- ブランチ: claude/installer-only-1798826295
-- 先頭のコミット: d9ad71d
-- push していないコミット: 0
+- ブランチ: claude/same-kind-default-1798869605
+- 先頭のコミット: 96cde86
+- push していないコミット: 1
 - コミットしていない変更: 0 ファイル
 
 ## 残っている物
-- 未実装の指示: 2 件
+- 未実装の指示: 1 件
   - 文は載せていない（検査に当たったか、非公開の名前の一覧を作れない。そのセッションの directives.py --open で読む）
 - 直していないバグ: 0 件
-- この 7 日にフックに差し戻された数: 27（done_check.py 9、reread_check.py 6、background_first.py 5、pr_gate.py 3、fanout_gate.py 2、ci_gate.py 1、ci_merge_gate.py 1）
+- この 7 日にフックに差し戻された数: 31（done_check.py 10、reread_check.py 8、background_first.py 5、pr_gate.py 3、fanout_gate.py 2、ci_gate.py 1、ci_merge_gate.py 1、terms_check.py 1）
 
 ## main に入っていない作業のブランチ
-- 1 本、合計 2 コミット（main と比べた。新しい順）
-  - claude/installer-only-1798826295: 先に 2 コミット、最後のコミットは 2027-01-02 03:22
-- 扱い: 捨てない・黙って上書きしない。先のコミットのタイトルと差分を読み、今の main に入っている物と入っていない物を分ける
+- 無し
