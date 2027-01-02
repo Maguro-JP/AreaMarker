@@ -436,17 +436,37 @@ class Desktop:
         return image
 
     def right_click(self, x, y):
-        """撮った画像の (x, y) で右クリックし、出たメニューを閉じる。"""
+        """撮った画像の (x, y) で右クリックする。メニューは close_menu で閉じる。"""
         user = self._user
         user.SetCursorPos(x + self.origin[0], y + self.origin[1])
         time.sleep(0.2)
         user.mouse_event(0x0008, 0, 0, 0, 0)
         time.sleep(0.06)
         user.mouse_event(0x0010, 0, 0, 0, 0)
-        time.sleep(0.15)
-        user.keybd_event(0x1B, 0, 0, 0)
-        user.keybd_event(0x1B, 0, 0x0002, 0)
-        time.sleep(0.2)
+
+    def close_menu(self, x, y):
+        """(x, y) の右クリックで出るメニューを待ち、閉じる。出たら True。
+
+        最初の 1 回は、出るまでに 1 秒ほど掛かる。早く Esc を押すと、あとから
+        出て残る。
+        """
+        def shown(wanted, seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                # メニューは、押した所の右下へ広がる。
+                if self._is_desktop(x + 20, y + 20, {}) != wanted:
+                    return True
+                time.sleep(0.1)
+            return False
+
+        opened = shown(True, 5)
+        for _ in range(5):
+            self._user.keybd_event(0x1B, 0, 0, 0)
+            self._user.keybd_event(0x1B, 0, 0x0002, 0)
+            if shown(False, 1):
+                break
+        time.sleep(0.3)         # 消えるときの動きが終わるまで
+        return opened
 
     def _is_desktop(self, x, y, known):
         hwnd = self._user.WindowFromPoint(
@@ -689,14 +709,19 @@ def _check_click(mode, desktop, wallpaper, out, visible, rect):
                     for speed in body.speeds), default=0.0)
 
     calm = swing()
-    desktop.right_click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    place = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    desktop.right_click(*place)
+    time.sleep(0.3)
     image, moved = _grab(desktop, out, f"{mode}-8-clicked"), swing()
+    problems = [] if desktop.close_menu(*place) \
+        else ["右クリックのメニューが出ません"]
     left = border_shares(image, rect, visible, fineness(desktop.primary))
     print(f"{mode}: clicked border {left} swing {calm:.1f} -> {moved:.1f}",
           flush=True)
     if mode == "jelly":
-        return [] if moved > 2 * calm + 1 else ["右クリックでゼリーが揺れません"]
-    problems = []
+        if moved <= 2 * calm + 1:
+            problems.append("右クリックでゼリーが揺れません")
+        return problems
     if any((value or 0.0) > 1 - EDGE_MIN for value in left):
         problems.append(f"右クリックで泡が割れません（四辺 {left}）")
     time.sleep(1.5)
