@@ -55,6 +55,9 @@ class SurfaceTest(unittest.TestCase):
         self.sink = FakeCom(self.log, "sink", {
             5: (None, [d2d.Point, c_uint32],
                 lambda start, kind: self.seen.update(begin=(start.x, start.y, kind))),
+            6: (None, [POINTER(d2d.Point), c_uint32],
+                lambda ends, count: self.seen.update(
+                    lines=[(ends[i].x, ends[i].y) for i in range(count)])),
             7: (None, [POINTER(d2d.Bezier), c_uint32],
                 lambda _segments, count: self.seen.update(beziers=count)),
             8: (None, [c_uint32], lambda end: self.seen.update(end=end)),
@@ -172,6 +175,12 @@ class SurfaceTest(unittest.TestCase):
         self.assertEqual((self.seen["beziers"], self.seen["end"]), (4, 1))
         surface.release_shape(shape)
         self.assertEqual(self.released("path"), 1)
+
+    def test_sharp_shape_is_made_of_straight_lines(self):
+        self.surface().closed_curve([(1, 2), (5, 2), (5, 6), (1, 6)], sharp=True)
+        self.assertEqual(self.seen["begin"], (1, 2, 0))
+        self.assertEqual(self.seen["lines"], [(5, 2), (5, 6), (1, 6)])
+        self.assertNotIn("beziers", self.seen)
 
     def test_kept_ring_is_two_figures_and_goes_with_the_surface(self):
         """次のコマでも使う形。面が作り直されるか、要らなくなれば手放す。"""

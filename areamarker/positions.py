@@ -33,7 +33,7 @@ from .effect_sim import MAX_BULGE, USUAL_HEIGHT
 from .frames import lay_frames
 from .grouping import (
     DEFAULT_GROUPING, clusters, find_groups, may_cover, normalize_grouping,
-    normalize_groups, one_frame,
+    normalize_groups,
 )
 from .monitors import Monitor, home_of
 from .scan import KIND_OTHER
@@ -179,12 +179,13 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
     :param names: エリアの名前を出すか。出すなら、書く余白を空ける。
     :param hidden: 見せないエリアの名前。そのアイコンも、見せないグループの
         アイコンも、枠の付かないアイコンと同じに扱う。
-    :param bubble_shape: 泡の形（config.BUBBLE_SHAPES のどれか）。
+    :param bubble_shape: 泡の形（config.BUBBLE_SHAPES のどれか）。None なら、
+        泡を決めない（動かない画像に描くとき）。
     :returns: ``{"name", "color", "kind", "items", "rect", "edges",
         "name_place"}`` のマッピングのリスト。``items`` は物の名前のリスト、
         ``rect`` は枠を囲む ``(x0, y0, x1, y1)``。``edges`` と
         ``name_place`` は frames.Frame を参照。登録したグループには
-        ``"registered": True`` も付く。泡の形が ``"frame"`` でなければ、
+        ``"registered": True`` も付く。泡の形があれば、
         丸い泡の集まり ``"bubbles"``（bubbles.Cluster）も付く。並びは
         矩形の上端・左端の順（読み順）。
     """
@@ -268,17 +269,14 @@ def areas_from_positions(items_with_xy, monitors=(), areas=DEFAULT_AREAS,
         made = [{**look, "rect": frame.rect, "edges": frame.edges,
                  "name_place": frame.name_place}
                 for (*_rest, look), frame in zip(here, frames)]
-        if bubble_shape != "frame":
+        if bubble_shape:
             shown = {index for indexes, *_rest in here for index in indexes}
             clusters_here = lay_bubbles(
-                [Members(tuple(boxes[index] for index in indexes),
-                         cells[indexes[0]], width,
-                         one_frame(keys[indexes[0]], rule))
+                [Members(tuple(boxes[index] for index in indexes), width)
                  for (indexes, *_rest), width in zip(here, widths)],
                 [box for index, box in enumerate(boxes)
                  if homes[index] == home and index not in shown],
-                pads[home], monitor.usable, monitor.scale,
-                bubble_shape == "each")
+                pads[home], monitor.usable, monitor.scale, bubble_shape == "each")
             made = [{**group, "bubbles": cluster}
                     for group, cluster in zip(made, clusters_here)]
         groups += made

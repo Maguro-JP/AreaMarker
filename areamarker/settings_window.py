@@ -141,6 +141,7 @@ class SettingsWindow:
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "name_enabled", "watch_interval",
             "animation_enabled", "animated_effect", "bubble_shape",
+            "corner_shape",
             "animation_frames")}
         self.v["items_enabled"] = self.var(values["items_enabled"], "list")
         self.v["video_fps"] = self.var(self.video_fps)

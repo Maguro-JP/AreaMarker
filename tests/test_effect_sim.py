@@ -3,7 +3,6 @@ import dataclasses
 import math
 import unittest
 
-from areamarker.bubbles import _icon_shape
 from areamarker.d2d import smooth_segments
 from areamarker.effect_sim import (
     CORNER_ROOM, INWARD, MAX_STEP, MODES, AreaPanel, EffectSim,
@@ -160,38 +159,23 @@ class OutlineTest(unittest.TestCase):
                     self.assertLessEqual(y, 1078)
 
     def test_icons_at_the_edge_of_the_screen_stay_inside(self):
-        """画面の角に置いたアイコンでも、角の丸みで外へ出るのは数画素まで。
-
-        泡の丸みは、絵の左右や名前の端の、何も無い隅を通ってよい。
-        """
+        """画面の角に置いたアイコンでも、角の丸みで外へ出るのは数画素まで。"""
         def missing(mode, x, y):
             sim = running(mode, panel(
                 rect=(max(0, x - 24), max(0, y - 24), x + 100, y + 124)))
-            box = x, y, x + 76, y + 100
-            held = _icon_shape(box, 1) if mode == "bubble" else shrunk_edge(box, 0)
             worst = 0
             for _ in range(60):
                 sim.step(0.05)
                 outline = drawn(sim.outline(sim.bodies[0]))
                 worst = max([worst] + [
                     min(math.dist(point, edge) for edge in outline)
-                    for point in held
+                    for point in shrunk_edge((x, y, x + 76, y + 100), 0)
                     if not inside(point, outline)])
             return worst
         for mode in MODES:
             for (x, y), most in (((21, 2), 1), ((13, 2), 2.5), ((0, 0), 5.5)):
                 with self.subTest(mode=mode, icon=(x, y)):
                     self.assertLess(missing(mode, x, y), most)
-
-    def test_pressed_corners_of_a_bubble_are_rounder_than_jelly(self):
-        """余白の無い角でも、泡は四角く見えない。"""
-        def chipped(mode):
-            shape = running(mode, panel(rect=(300, 300, 452, 496), edges=tuple(
-                (x, y, 2, 2) for x, y in ((300, 300), (452, 300), (452, 496),
-                                          (300, 496))))).bodies[0].shape
-            return min(math.dist((x, y), corner) for x, y, *_rest in shape.outline
-                       for corner in ((300, 300), (452, 300), (452, 496), (300, 496)))
-        self.assertGreater(chipped("bubble"), 1.3 * chipped("jelly"))
 
     def test_corner_pressed_to_the_edge_of_the_screen_stays_round(self):
         for mode in MODES:

@@ -53,6 +53,7 @@ from .areas import DEFAULT_AREAS
 from .config import (
     ANIMATED_EFFECTS,
     BUBBLE_SHAPES,
+    CORNER_SHAPES,
     CONFIG_FILENAME,
     DEFAULT_OUTPUT,
     MONITOR_MODES,
@@ -61,6 +62,7 @@ from .config import (
     animated_effect,
     background_video,
     bubble_shape,
+    corner_shape,
     items_enabled,
     load_config,
     monitor_key,
@@ -135,6 +137,11 @@ def _animated_effect(value) -> str:
 
 def _bubble_shape(value) -> str:
     return bubble_shape({"bubble_shape": value})
+
+
+def _corner_shape(value) -> str:
+    return corner_shape({"corner_shape": value})
+
 
 # フォトフレームの既定値。areamarker.json では photoframe 節に
 # まとめて保存する（実行側＝班Lと共通の形）。
@@ -1137,6 +1144,7 @@ def default_settings() -> dict:
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animated_effect": "off",
         "bubble_shape": BUBBLE_SHAPES[0],
+        "corner_shape": CORNER_SHAPES[0],
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
@@ -1151,7 +1159,7 @@ def load_settings(path=None) -> dict:
     """areamarker.json から設定画面用の設定一式を読み込む。
 
     width / height / output / colors / monitors / name_enabled /
-    items_enabled / bubble_shape / grouping / groups は config.load_config の
+    items_enabled / bubble_shape / corner_shape / grouping / groups は config.load_config の
     検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
     ファイルが無ければ既定値、JSON が壊れていれば ValueError
     （config 側と同じ扱い）。
@@ -1165,6 +1173,7 @@ def load_settings(path=None) -> dict:
     settings["name_enabled"] = name_enabled(cfg)
     settings["items_enabled"] = items_enabled(cfg)
     settings["bubble_shape"] = cfg["bubble_shape"]
+    settings["corner_shape"] = cfg["corner_shape"]
     settings["grouping"] = cfg["grouping"]
     settings["groups"] = cfg["groups"]
     for name, color in cfg["colors"].items():
@@ -1405,6 +1414,7 @@ def settings_to_config(settings: dict) -> dict:
         ),
         "animated_effect": _animated_effect(settings.get("animated_effect")),
         "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
+        "corner_shape": _corner_shape(settings.get("corner_shape")),
         "animation_frames": int(
             settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES)
         ),
@@ -1552,6 +1562,7 @@ def form_values(settings: dict) -> dict:
         ),
         "animated_effect": _animated_effect(settings.get("animated_effect")),
         "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
+        "corner_shape": _corner_shape(settings.get("corner_shape")),
         "animation_frames": str(
             int(settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES))
         ),
@@ -1619,6 +1630,7 @@ def settings_from_form(values: dict) -> dict:
         "animation_enabled": bool(values.get("animation_enabled", True)),
         "animated_effect": _animated_effect(values.get("animated_effect")),
         "bubble_shape": _bubble_shape(values.get("bubble_shape")),
+        "corner_shape": _corner_shape(values.get("corner_shape")),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
 
@@ -1653,7 +1665,8 @@ def sample_config(values: dict) -> dict:
     kept = ("colors", "area_enabled", "area_opacity", "fill_enabled",
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "monitors", "name_enabled", "items_enabled",
-            "grouping", "groups", "animated_effect", "bubble_shape", "output")
+            "grouping", "groups", "animated_effect", "bubble_shape",
+            "corner_shape", "output")
     used = {**base, **{key: values[key] for key in kept if key in values}}
     for key, parse in _SAMPLE_PARSERS.items():
         try:

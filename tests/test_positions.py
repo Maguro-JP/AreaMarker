@@ -229,7 +229,7 @@ class BubbleTest(unittest.TestCase):
         self.assertEqual([len(made.bubbles) for made in self.bubbles()], [1, 1])
         self.assertEqual([len(made.bubbles) for made in self.bubbles(
             bubble_shape="each")], [2, 1])
-        self.assertEqual(self.bubbles(bubble_shape="frame"), [None, None])
+        self.assertEqual(self.bubbles(bubble_shape=None), [None, None])
 
     def test_name_has_a_place_only_when_it_is_shown(self):
         self.assertTrue(all(made.name_place for made in self.bubbles()))

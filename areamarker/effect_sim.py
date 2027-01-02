@@ -44,16 +44,6 @@ USUAL_PAD = 24.0
 # この約 3 分の 1 になり、縁ぎりぎりに置いたアイコンも数画素の差で収まる。
 EDGE_RADIUS = 14.0
 
-# 泡の枠の角では、アイコンの空いている隅の分だけ、丸みを大きくする。上の角は
-# 絵の左右の空きと、名前が始まるまでの高さ。下の角は、名前の下の段の、端の空き。
-# 余白が _NAMED_PAD より高い辺には、エリアの名前が入るので、大きくしない。
-_BLANKS = {TOP: (12.0, 36.0), BOTTOM: (8.0, 9.0)}
-_NAMED_PAD = 11.0
-# アイコンの矩形の縁にある、絵も文字も無い幅。
-_SLACK = 2.5
-# 泡の枠の、へこんだ角の丸み。
-_DENT_RADIUS = 24.0
-
 #: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
 USUAL_HEIGHT = 1080
 
@@ -197,25 +187,11 @@ class AreaShape:
                 # へこんだ角の丸みは枠の外へ出るので、外の空きで決める。
                 dents.add(index)
                 spare = (min(rooms[index - 1], rooms[index]),) * 2
-            across, down = (max(0.0, room * CORNER_ROOM / USUAL_PAD - self.inward)
-                            for room in spare)
-            kept, least = [(across, down)], EDGE_RADIUS
-            before, after = self._sides[index - 1], self._sides[index]
-            if not jelly and index in dents:
-                least = _DENT_RADIUS
-            elif not jelly:
-                # 横の辺の余白が先に来るようにそろえる。
-                level = before if before in _BLANKS else after
-                pad = pads[index - 1 if before == level else index]
-                near, side = (across, down) if before == level else (down, across)
-                if pad < _NAMED_PAD * scale:
-                    wide, tall = _BLANKS[level]
-                    near, side = near + _SLACK * scale, side + _SLACK * scale
-                    kept = [(near, side + wide * scale), (near + tall * scale, side)]
-            radii.append(min(_roundest(
-                *point, least * scale,
+            radii.append(_roundest(
+                *(max(0.0, room * CORNER_ROOM / USUAL_PAD - self.inward)
+                  for room in spare), EDGE_RADIUS * scale,
                 min(0.45 * short, 0.48 * lengths[index - 1],
-                    0.48 * lengths[index])) for point in kept))
+                    0.48 * lengths[index])))
         #: これより深く内側へ寄せると、張り出した角がとがる。
         self.deepest = 0.8 * min(radius for index, radius in enumerate(radii)
                                  if index not in dents)

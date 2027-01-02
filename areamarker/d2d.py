@@ -123,6 +123,7 @@ _BRUSH_SET_TRANSFORM = 5
 _BITMAP_COPY_FROM_MEMORY = 10
 _PATH_OPEN = 17
 _SINK_BEGIN_FIGURE = 5
+_SINK_ADD_LINES = 6
 _SINK_ADD_BEZIERS = 7
 _SINK_END_FIGURE = 8
 _SINK_CLOSE = 9
@@ -367,8 +368,10 @@ class Surface:
         if self._owned.pop(id(pointer), None) is not None:
             _release(pointer)
 
-    def closed_curve(self, points, hole=None, keep=False):
+    def closed_curve(self, points, hole=None, keep=False, sharp=False):
         """点の並びをなめらかにつないだ、閉じた形を作る。
+
+        sharp なら、点の間をまっすぐな線でつなぎ、角を残す。
 
         hole を渡すと、その点をつないだ形を中からくり抜く。そのコマだけで
         使う形は release_shape() で手放す。次のコマでも使うなら keep を付けて
@@ -381,12 +384,15 @@ class Surface:
             _check(_method(path, _PATH_OPEN, _HRESULT, POINTER(c_void_p))(byref(sink)),
                    "形を作れません")
             begin = _method(sink, _SINK_BEGIN_FIGURE, None, Point, c_uint32)
-            add = _method(sink, _SINK_ADD_BEZIERS, None, POINTER(Bezier), c_uint32)
+            add = _method(sink, _SINK_ADD_LINES, None, POINTER(Point), c_uint32) \
+                if sharp else _method(
+                    sink, _SINK_ADD_BEZIERS, None, POINTER(Bezier), c_uint32)
             close = _method(sink, _SINK_END_FIGURE, None, c_uint32)
             # 塗り方の既定は、重なった所を抜く（D2D1_FILL_MODE_ALTERNATE）。
             for line in (points, hole):
                 if line:
-                    segments = smooth_segments(line)
+                    segments = (Point * (len(line) - 1))(*line[1:]) if sharp \
+                        else smooth_segments(line)
                     begin(Point(*line[0]), 0)
                     add(segments, len(segments))
                     close(1)

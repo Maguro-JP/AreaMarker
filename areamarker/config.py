@@ -10,9 +10,10 @@
 - animation_enabled: フェードアニメーションを使うかどうか（真偽値、既定は有効）
 - animated_effect: リアルタイム演出（"off" / "bubble" = 泡 /
   "jelly" = ゼリー、既定は "off"）
-- bubble_shape: 泡の形。"round" = 近いアイコンをまとめて丸い泡で包む /
-  "each" = アイコンを 1 個ずつ丸い泡で包む / "frame" = 丸くせず、枠の形に
-  沿わせる。既定は "round"
+- bubble_shape: 泡の形。"round" = エリア 1 つを 1 つの円で包む /
+  "each" = アイコンを 1 個ずつ丸い泡で包む。既定は "round"
+- corner_shape: 動かない枠の角。"square" = 角張った四角 / "round" = 角の丸い
+  四角。既定は "square"
 - background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
   拡張子（.mp4 等）のパスなら動画の背景として扱う。無ければ、デスクトップの
   表示では利用者の Windows の壁紙、build / apply の画像では濃い単色になる
@@ -68,7 +69,10 @@ DEFAULT_BORDER_OPACITY = 78
 ANIMATED_EFFECTS = ("off", "bubble", "jelly")
 
 #: 泡の形として選べる値。先頭が既定。
-BUBBLE_SHAPES = ("round", "each", "frame")
+BUBBLE_SHAPES = ("round", "each")
+
+#: 動かない枠の角として選べる値。先頭が既定。
+CORNER_SHAPES = ("square", "round")
 
 #: モニターごとに選べる内容。inherit は全体の設定に従い、areas は動かない
 #: エリア、off は何も描かずに利用者の壁紙をそのまま見せる。
@@ -110,6 +114,7 @@ def default_config() -> dict:
         "animation_enabled": DEFAULT_ANIMATION_ENABLED,
         "animated_effect": "off",
         "bubble_shape": BUBBLE_SHAPES[0],
+        "corner_shape": CORNER_SHAPES[0],
         "background": None,
         "video_fps": None,
         "name_enabled": True,
@@ -235,6 +240,7 @@ def load_config(path=None) -> dict:
         cfg["animation_enabled"] = enabled
     cfg["animated_effect"] = animated_effect(data)
     cfg["bubble_shape"] = bubble_shape(data)
+    cfg["corner_shape"] = corner_shape(data)
     background = data.get("background")
     if isinstance(background, str) and background:
         cfg["background"] = background
@@ -338,6 +344,14 @@ def bubble_shape(cfg: dict) -> str:
     if isinstance(value, str) and value in BUBBLE_SHAPES:
         return value
     return BUBBLE_SHAPES[0]
+
+
+def corner_shape(cfg: dict) -> str:
+    """設定から、動かない枠の角を取り出す。知らない値や未設定なら既定に倒す。"""
+    value = cfg.get("corner_shape")
+    if isinstance(value, str) and value in CORNER_SHAPES:
+        return value
+    return CORNER_SHAPES[0]
 
 
 def background(cfg: dict):

@@ -48,13 +48,14 @@ class AreaStyle:
     """設定から決まる、塗りと縁の強さ。
 
     fill は塗りの濃さの倍率で、設定が無いときの濃さを 1 とする（0 は塗らない）。
-    border は縁の不透明度（0〜1。0 は描かない）。
+    border は縁の不透明度（0〜1。0 は描かない）。radius は、動かない枠の角の丸み。
     """
 
     fill: float
     border: float
     border_width: float
     border_color: tuple | None
+    radius: int = 0
 
     @property
     def visible(self) -> bool:
@@ -77,11 +78,12 @@ class AreaStyle:
             fill=fill / usual if cfg["fill_enabled"] else 0.0,
             border=border / 255 if cfg["border_enabled"] and width > 0 else 0.0,
             border_width=float(width),
-            border_color=color and color[:3])
+            border_color=color and color[:3],
+            radius=_render.corner_radius(cfg))
 
 
 class StillLook:
-    """動かないエリアを、壁紙のファイルと同じ見た目の、角の丸い枠で描く。"""
+    """動かないエリアを、壁紙のファイルと同じ見た目の枠で描く。"""
 
     def __init__(self, surface, style):
         self._surface = surface
@@ -97,7 +99,7 @@ class StillLook:
     def draw(self, panel, opacity=1.0) -> None:
         """panel 1 つを描く。opacity は、現れたり消えたりする途中の濃さ。"""
         style, usual = self._style, _render.DEFAULT_CONFIG
-        radius = usual["radius"] * max(1.0, panel.scale)
+        radius = style.radius * max(1.0, panel.scale)
         if style.fill > 0:
             alpha = min(1.0, usual["fill_alpha"] / 255 * style.fill)
             self._shape(panel, radius, 0.0,
@@ -117,7 +119,8 @@ class StillLook:
                 (left + inset, top + inset, right - inset, bottom - inset),
                 max(0.0, radius - inset), brush, width)
             return
-        path = surface.closed_curve(_outline(panel.edges, radius, inset))
+        path = surface.closed_curve(
+            _outline(panel.edges, radius, inset), sharp=radius <= 0)
         try:
             if width is None:
                 surface.fill_shape(path, brush)
@@ -285,11 +288,11 @@ class EffectLook:
     def _shape_bubble(self, shape, waves) -> _Drawn:
         """泡 1 つを描く形を作る。"""
         style, scale, radius = self._style, shape.scale, shape.radius
-        width = min(style.border_width, shape.corner) if style.border > 0 else 0.0
+        width = min(style.border_width, 0.3 * radius) if style.border > 0 else 0.0
 
         def ring(near, far=None):
             """縁から near だけ寄せた線の内側。far を渡すと、far までの帯。"""
-            lines = [shape.points(shape.samples, waves, *inset)
+            lines = [shape.points(shape.samples, waves, inset)
                      for inset in (near, far) if inset is not None]
             return self._surface.closed_curve(*lines, keep=True)
 
@@ -306,12 +309,12 @@ class EffectLook:
 
         depth = width + 0.05 * radius
         rainbow = width and style.border_color is None \
-            and width + 3 * scale < shape.corner
+            and width + 3 * scale < 0.3 * radius
         return _Drawn(shape, waves, (
-            ring((0.0,)) if style.fill > 0 else None,
-            ring((0.0,), (0.0, width)) if width else None,
+            ring(0.0) if style.fill > 0 else None,
+            ring(0.0, width) if width else None,
             # 縁の内側に、色のずれた細い帯をもう 1 本重ねる。
-            ring((0.0, width + 1.2 * scale), (0.0, width + 2.8 * scale))
+            ring(width + 1.2 * scale, width + 2.8 * scale)
             if rainbow else None,
             crescent(shape.shine, min(0.085 * radius, 9 * scale)),
             crescent(shape.glow, min(0.06 * radius, 7 * scale))),
@@ -338,13 +341,7 @@ class EffectLook:
         surface, shape, radius = self._surface, drawn.shape, drawn.shape.radius
         film, rim, ring, shine, glow = drawn.paths
 
-        def spread(brush):
-            """中心から縁へ変わる色を、泡の横と縦の長さに合わせて置く。"""
-            wide, tall = shape.reach
-            surface.place_brush(brush, Matrix(wide, 0, 0, tall, shape.x, shape.y))
-            return brush
-
-        def place(brush, degrees):
+        def place(brush, degrees=0.0):
             angle = math.radians(degrees)
             cos, sin = radius * math.cos(angle), radius * math.sin(angle)
             surface.place_brush(brush, Matrix(
@@ -352,7 +349,7 @@ class EffectLook:
             return brush
 
         if film is not None:
-            surface.fill_shape(film, spread(self._film_of(color)))
+            surface.fill_shape(film, place(self._film_of(color)))
         if rim is not None:
             _film, _edge, border, inner = self._brushes_of(color)
             if self._style.border_color is None:

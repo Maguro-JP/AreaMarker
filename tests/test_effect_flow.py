@@ -144,6 +144,7 @@ class SavedKeysTest(FlowTestCase):
             border_color="#123456", border_width="7", border_opacity=30,
             background="back.png", animation_enabled=False, animation_frames="5",
             name_enabled=False, items_enabled=False, bubble_shape="each",
+            corner_shape="round",
             monitors={"x": {"mode": "video", "background": "a.mp4"}},
         )
         values["colors"]["アプリ"] = "#010203"
@@ -170,13 +171,20 @@ class SavedKeysTest(FlowTestCase):
             self.assertEqual(config.load_config(self.path)["animated_effect"], "off")
 
     def test_unknown_bubble_shape_falls_back_to_round(self):
-        for value, expected in (("each", "each"), ("frame", "frame"), ("square", "round"),
+        for value, expected in (("each", "each"), ("frame", "round"), ("square", "round"),
                                 (3, "round"), (None, "round"), (["each"], "round")):
             self.path.write_text(json.dumps({"bubble_shape": value}), encoding="utf-8")
             self.assertEqual(config.load_config(self.path)["bubble_shape"], expected)
             self.assertEqual(settings.load_settings(self.path)["bubble_shape"], expected)
         self.path.write_text("{}", encoding="utf-8")
         self.assertEqual(config.load_config(self.path)["bubble_shape"], "round")
+
+    def test_corner_is_square_unless_round_is_chosen(self):
+        for value, expected in (("round", "round"), ("square", "square"),
+                                ("jelly", "square"), (None, "square"), ([], "square")):
+            self.path.write_text(json.dumps({"corner_shape": value}), encoding="utf-8")
+            self.assertEqual(config.load_config(self.path)["corner_shape"], expected)
+            self.assertEqual(settings.load_settings(self.path)["corner_shape"], expected)
 
     def test_photo_and_video_come_before_effect(self):
         base = {"animated_effect": "bubble"}

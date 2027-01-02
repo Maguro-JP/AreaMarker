@@ -38,11 +38,11 @@ _VIDEO_TYPES = ("動画ファイル", " ".join(f"*{ext}" for ext in VIDEO_EXTENS
 _LOOKS = {"off": "動かない", "bubble": "泡", "jelly": "ゼリー"}
 #: 泡の形の (札の名前, 選んだときに出す説明)。
 _BUBBLES = {
-    "round": ("まとめて丸く", "本物の泡に、いちばん近い形です。エリア 1 つを"
-              "泡 1 つで包み、隣に当たった所だけが平らになります。"),
+    "round": ("まとめて丸く", "エリア 1 つを、いつもまん丸の泡 1 つで包みます。"
+              "近くの泡とは重なります。"),
     "each": ("1 個ずつ丸く", "アイコンを 1 個ずつ、小さな泡で包みます。"),
-    "frame": ("並びに合わせる", "丸くせず、アイコンの並びに沿った形で包みます。"),
 }
+_CORNERS = {"square": "角張った四角", "round": "角の丸い四角"}
 _WIDGET_NAMES = {"clock": "時計", "calendar": "カレンダー",
                  "sysinfo": "システム情報", "memo": "メモ",
                  _settings.WIDGET_TYPE_PLUGIN: "自作のプラグイン"}
@@ -51,8 +51,8 @@ _WIDGET_NAMES = {"clock": "時計", "calendar": "カレンダー",
 # ---------------------------------------------------------------- 絵
 
 @lru_cache(maxsize=64)
-def _look_picture(mode, width, height, scale, shape="round"):
-    return thumbnail(mode, (width / scale, height / scale), scale, shape)
+def _look_picture(mode, width, height, scale, shape="round", corner="square"):
+    return thumbnail(mode, (width / scale, height / scale), scale, shape, corner)
 
 
 def _theme_picture(name, width, height) -> Image.Image:
@@ -326,6 +326,13 @@ class LookPage(Page):
                 "bubble", w, h, scale, shape))
             for value, (label, _note) in _BUBBLES.items()], v["bubble_shape"],
             (3,), ui_id="bubble_shape").pack(fill="x")
+        self.corners = tk.Frame(card, bg=ui.SURFACE)
+        ui.Text(self.corners, "枠の角").pack(fill="x", pady=(0, px(6)))
+        self.cards(self.corners, [
+            ui.Choice(value, label, lambda w, h, corner=value: _look_picture(
+                "areas", w, h, scale, corner=corner))
+            for value, label in _CORNERS.items()], v["corner_shape"],
+            (3,), ui_id="corner_shape").pack(fill="x")
         self.bubble_note = Note(self.bubbles)
         self.bubble_note.pack(fill="x", pady=(px(8), 0))
         self.priority = Note(card)
@@ -411,9 +418,13 @@ class LookPage(Page):
         self.background.refresh()
         # どこかのモニターで泡を使うときだけ、形を選ばせる。
         self.bubble_note.show(_BUBBLES[values["bubble_shape"]][1])
-        _show_when(self.bubbles, "bubble" in (values["animated_effect"], *(
-            row["mode"] for row in values["monitor_rows"])),
-            fill="x", pady=(px(14), 0), after=self.looks)
+        modes = [row["mode"] for row in values["monitor_rows"]]
+        _show_when(self.bubbles, "bubble" in (values["animated_effect"], *modes),
+                   fill="x", pady=(px(14), 0), after=self.looks)
+        # 同じく、動かない枠を使うときだけ、角を選ばせる。動画と写真の上も同じ枠。
+        _show_when(self.corners, values["animated_effect"] == "off"
+                   or not {"areas", "video", "photo"}.isdisjoint(modes),
+                   fill="x", pady=(px(14), 0), after=self.looks)
         cfg = self.window.sample_cfg
         note = _settings.effect_priority_note({**cfg, "monitors": {}}).strip()
         self.priority.show(note)

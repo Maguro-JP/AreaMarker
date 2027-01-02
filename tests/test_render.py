@@ -143,6 +143,33 @@ class RenderWallpaperTest(unittest.TestCase):
         self.assertFalse(differs(image, unnamed, (100, 225, 500, 400)))
         self.assertFalse(differs(image, unnamed, (100, 100, 300, 224)))
 
+    def test_corners_are_square_unless_round_is_chosen(self):
+        corners = (100, 100), (500, 100), (500, 250), (300, 250), (300, 400), (100, 400)
+        straight = {"name": "A", "color": "#ff0000", "items": ["x"],
+                    "rect": (100, 100, 500, 400)}
+        bent = {**straight, "edges": tuple((*corner, 9, 9) for corner in corners)}
+        empty = render_wallpaper([], 600, 500, {"show_empty_message": False})
+        for area in (straight, bent):
+            for look, seen in (({}, True), ({"corner_shape": "square"}, True),
+                               ({"corner_shape": "round"}, False)):
+                image = render_wallpaper([area], 600, 500, look)
+                for x, y in ((101, 101), (498, 101), (101, 398)):
+                    with self.subTest(look=look, bent="edges" in area, at=(x, y)):
+                        self.assertEqual(
+                            image.getpixel((x, y)) != empty.getpixel((x, y)), seen)
+
+    def test_sharp_line_has_no_gap_at_an_inner_corner(self):
+        corners = (100, 100), (500, 100), (500, 250), (300, 250), (300, 400), (100, 400)
+        image = render_wallpaper([{
+            "name": "A", "color": "#ff0000", "items": ["x"], "rect": (100, 100, 500, 400),
+            "edges": tuple((*corner, 9, 9) for corner in corners),
+        }], 600, 500, {"border_width": 6})
+        line = image.getpixel((100, 300))
+        for spot in ((295, 245), (295, 250), (300, 245), (300, 250), (295, 300), (400, 245)):
+            self.assertEqual(image.getpixel(spot), line, spot)
+        for spot in ((294, 244), (294, 300), (400, 244), (301, 251)):
+            self.assertNotEqual(image.getpixel(spot), line, spot)
+
     def test_name_stands_between_the_line_and_the_icons(self):
         """線の太さに関わらず、名前がアイコンに重ならず、線にも掛からないこと。"""
         rect = x0, y0, x1, y1 = 100, 100, 500, 400

@@ -177,12 +177,13 @@ class _Gradient:
 class _Curve:
     """面の画素で表した閉じた形。線の太さの分だけ広げた形も作る。
 
-    hole は、中をくり抜く形の点。
+    hole は、中をくり抜く形の点。sharp は、角のある折れ線か。
     """
 
-    def __init__(self, points, hole=None):
+    def __init__(self, points, hole=None, sharp=False):
         self.points = points
         self.hole = hole
+        self._sharp = sharp
         self._sides = None
 
     def widened(self, half) -> tuple:
@@ -193,8 +194,16 @@ class _Curve:
             (bx, by), (x, y) = points[-2], points[-1]
             for nx, ny in points:
                 area += x * ny - nx * y
-                dx, dy = nx - bx, ny - by
-                size = math.hypot(dx, dy) or 1.0
+                if self._sharp:
+                    # 角では、両側の辺を同じだけ動かした線の、交わる所へ寄せる。
+                    (ax, ay), (cx, cy) = (
+                        (dx / math.hypot(dx, dy), dy / math.hypot(dx, dy))
+                        for dx, dy in ((x - bx, y - by), (nx - x, ny - y)))
+                    size = 1 + ax * cx + ay * cy
+                    dx, dy = ax + cx, ay + cy
+                else:
+                    dx, dy = nx - bx, ny - by
+                    size = math.hypot(dx, dy) or 1.0
                 sides.append((dy / size, -dx / size))
                 bx, by, x, y = x, y, nx, ny
             sides.append(sides.pop(0))
@@ -293,17 +302,22 @@ class Canvas:
     def discard(self, thing) -> None:
         """手放す物は無い。使われなくなれば、Python が片付ける。"""
 
-    def closed_curve(self, points, hole=None, keep=False):
-        """点をなめらかにつないだ形。hole の中は、くり抜く。
+    def closed_curve(self, points, hole=None, keep=False, sharp=False):
+        """点をなめらかに（sharp ならまっすぐに）つないだ形。hole の中は、くり抜く。
 
         今の変換で画素に直すので、同じ変換のまま描くこと。
         """
-        return _Curve(self._smooth(points), hole and self._smooth(hole))
+        join = self._placed if sharp else self._smooth
+        return _Curve(join(points), hole and join(hole), sharp)
+
+    def _placed(self, points) -> list:
+        """今の変換で、画素に直した点。"""
+        a, b, c, d, e, f = self._world
+        return [(x * a + y * c + e, x * b + y * d + f) for x, y in points]
 
     def _smooth(self, points) -> list:
         """d2d.smooth_segments と同じ曲線を通る、細かい折れ線。"""
-        a, b, c, d, e, f = self._world
-        points = [(x * a + y * c + e, x * b + y * d + f) for x, y in points]
+        points = self._placed(points)
         made = []
         (bx, by), (sx, sy), (ex, ey) = points[-1], points[0], points[1]
         for index in range(len(points)):
@@ -404,10 +418,10 @@ class Canvas:
         zoom = self._zoom[0]
 
         def ring(reach):
-            """辺を reach 画素だけ外へ動かした、角の丸い矩形。"""
+            """辺を reach 画素だけ外へ動かした矩形と、角の丸み。"""
             x0, y0, x1, y1 = (value * zoom for value in rect)
             return ([(x0 - reach, y0 - reach), (x1 + reach, y1 + reach)],
-                    max(0.0, radius * zoom + reach))
+                    max(0.0, radius * zoom + reach) if radius else 0.0)
 
         half = 0.0 if width is None else width * zoom / 2
 
@@ -417,8 +431,12 @@ class Canvas:
                 (x0, y0), (x1, y1) = place(corners)
                 # 右と下の端の画素は塗る範囲に入るので、1 画素手前にする。
                 if x1 - 1 >= x0 and y1 - 1 >= y0:
-                    pen.rounded_rectangle((x0, y0, x1 - 1, y1 - 1),
-                                          round_by * self._fine, fill=value)
+                    place_at = (x0, y0, x1 - 1, y1 - 1)
+                    if round_by:
+                        pen.rounded_rectangle(
+                            place_at, round_by * self._fine, fill=value)
+                    else:
+                        pen.rectangle(place_at, fill=value)
                 if not half:
                     break
 
@@ -1025,17 +1043,19 @@ def _unreadable(path, kind) -> str:
             f"別の{kind}を選んでください。")
 
 
-def thumbnail(look, size=(160, 90), scale=1.0, shape="round") -> Image.Image:
+def thumbnail(look, size=(160, 90), scale=1.0, shape="round",
+              corner="square") -> Image.Image:
     """見た目 look（THUMBNAIL_LOOKS のどれか）のカードに載せる RGB 画像。
 
     大きさは size × scale 画素。どの環境でも同じ絵になる。小さくて読めない
-    ので、エリアの名前は描かない。shape は泡の形（config.BUBBLE_SHAPES）。
+    ので、エリアの名前は描かない。shape は泡の形（config.BUBBLE_SHAPES）、
+    corner は枠の角（config.CORNER_SHAPES）。
     """
     if look not in THUMBNAIL_LOOKS:
         raise ValueError(f"知らない見た目です: {look!r}")
     desk = _Desk(size, scale, _CARD_VIEW, _CARD_ICONS, False)
     cfg = {"name_enabled": False, "area_opacity": 30, "animated_effect": "off",
-           "bubble_shape": shape,
+           "bubble_shape": shape, "corner_shape": corner,
            "colors": {area.name: "#ff7a1a" for area in DEFAULT_AREAS}}
     content = _config.MonitorContent(
         None if look == "off" else

@@ -407,6 +407,13 @@ class CurveTest(unittest.TestCase):
             self.assertLess(min(math.dist(point, (60, 100)) for point in points), 9)
             self.assertGreater(min(math.dist(point, (0, 0)) for point in points), 6)
 
+    def test_square_corners_are_kept(self):
+        bent = [(0, 0, 9, 9), (60, 0, 9, 9), (60, 100, 9, 9), (400, 100, 9, 9),
+                (400, 240, 9, 9), (0, 240, 9, 9)]
+        self.assertEqual(rounded(bent, 0), [edge[:2] for edge in bent])
+        self.assertEqual(rounded(bent, 0, 2), [
+            (2, 2), (58, 2), (58, 102), (398, 102), (398, 238), (2, 238)])
+
 
 class RenamedTest(unittest.TestCase):
     """拡張子の表示を切り替えて名前が変わっても、同じアイコンとみなすこと。"""

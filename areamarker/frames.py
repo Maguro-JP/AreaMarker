@@ -549,10 +549,17 @@ def rounded(edges, radius, inset=0.0) -> list:
     """角を radius で丸めた輪郭を、inset だけ内側へ寄せた点の並びで返す。
 
     点をなめらかな曲線でつないでも、折れ線でつないでも、同じ形に見える
-    細かさにする。
+    細かさにする。radius が 0 なら角の
+    点だけを返すので、折れ線でつなぐ。
     """
     corners = [edge[:2] for edge in edges]
     sides = [edge_side(*pair) for pair in zip(corners, corners[1:] + corners[:1])]
+    if radius <= 0:
+        made = []
+        for index, (x, y) in enumerate(corners):
+            (ax, ay), (bx, by) = map(outward_of, (sides[index - 1], sides[index]))
+            made.append((x - inset * (ax + bx), y - inset * (ay + by)))
+        return made
     lengths = [math.dist(*pair) for pair in zip(corners, corners[1:] + corners[:1])]
     radii = [min(radius, 0.5 * min(lengths[index - 1], length))
              for index, length in enumerate(lengths)]

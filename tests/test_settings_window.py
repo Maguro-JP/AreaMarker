@@ -353,12 +353,13 @@ class SampleTest(WindowTestCase):
             window.root.update()
             self.assertTrue(page.bubbles.winfo_manager())
             notes = [page.bubble_note.message]
-            for shape in ("each", "frame"):
+            for shape in ("each", "round"):
                 self.find(window, "bubble_shape").choose(shape)
                 window.root.update()
                 notes.append(page.bubble_note.message)
                 self.assertEqual(window.sample_cfg["bubble_shape"], shape)
-            self.assertEqual(len(set(notes)), 3)
+            self.assertEqual(len(set(notes)), 2)
+            self.find(window, "bubble_shape").choose("each")
             self.find(window, "animated_effect").choose("jelly")
             window.root.update()
             self.assertFalse(page.bubbles.winfo_manager())
@@ -370,17 +371,32 @@ class SampleTest(WindowTestCase):
             self.assertTrue(page.bubbles.winfo_manager())
             # 「モニター」のページの絵も、選んだ形になる。
             self.assertEqual(window.pages["monitor"].look_of(1),
-                             ("bubble", "frame"))
+                             ("bubble", "each"))
             cards = window.pages["monitor"].panels[1].cards
             bubble = next(c for c in cards.choices if c.value == "bubble")
             self.assertEqual(
                 bubble.image(144, 81).tobytes(),
                 settings_pages._look_picture(
-                    "bubble", 144, 81, 1.0, "frame").tobytes())
+                    "bubble", 144, 81, 1.0, "each").tobytes())
             self.assertTrue(window.save())
 
         self.open(inspect)
-        self.assertEqual(self.saved()["bubble_shape"], "frame")
+        self.assertEqual(self.saved()["bubble_shape"], "each")
+
+    def test_corner_is_offered_only_where_still_areas_are_used(self):
+        def inspect(window):
+            page = window.pages["look"]
+            self.assertTrue(page.corners.winfo_manager())
+            self.find(window, "corner_shape").choose("round")
+            window.root.update()
+            self.assertEqual(window.sample_cfg["corner_shape"], "round")
+            self.find(window, "animated_effect").choose("jelly")
+            window.root.update()
+            self.assertFalse(page.corners.winfo_manager())
+            self.assertTrue(window.save())
+
+        self.open(inspect)
+        self.assertEqual(self.saved()["corner_shape"], "round")
 
     def test_sample_rests_when_nothing_moves_and_when_hidden(self):
         def inspect(window):

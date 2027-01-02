@@ -229,8 +229,7 @@ def icon_layers(before, after, rect):
 def outline_share(image, outline, visible, scale=1.0):
     """丸い泡の縁の点のうち、近くに枠の色がある割合。見えなければ None。
 
-    outline は bubble_sim.BubbleShape.samples の並び。ほかの泡とくっつく
-    平らな膜は線が細いので見ない。
+    outline は bubble_sim.BubbleShape.samples の並び。
     """
     reach = round(ROUND_REACH * scale)
     mask = border_mask(image)
@@ -240,8 +239,8 @@ def outline_share(image, outline, visible, scale=1.0):
         return 0 <= x < mask.width and 0 <= y < mask.height \
             and mask.getpixel((x, y))
 
-    for x, y, nx, ny, rim, *_rest in outline:
-        if rim == 1 and 0 <= x < visible.width and 0 <= y < visible.height \
+    for x, y, nx, ny, *_rest in outline:
+        if 0 <= x < visible.width and 0 <= y < visible.height \
                 and visible.getpixel((int(x), int(y))):
             found.append(any(
                 drawn(round(x + nx * step), round(y + ny * step))
