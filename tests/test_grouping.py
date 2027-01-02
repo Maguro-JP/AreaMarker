@@ -78,10 +78,11 @@ class DirectionTest(unittest.TestCase):
         between = desk((0, 0), (2, 0), (1, 0), kinds=("app", "app", "image"))
         self.assertEqual(together(between, unit="kind", gap=1), ["a", "b", "c"])
 
-    def test_kinds_stay_apart_when_asked(self):
+    def test_kinds_stay_apart_unless_asked(self):
         icons = desk((0, 0), (1, 0), (2, 0), kinds=("app", "app", "image"))
-        self.assertEqual(together(icons), ["abc"])
+        self.assertEqual(together(icons), ["ab", "c"])
         self.assertEqual(together(icons, unit="kind"), ["ab", "c"])
+        self.assertEqual(together(icons, unit="near"), ["abc"])
 
     def test_single_icons_can_be_left_out(self):
         icons = desk((0, 0), (1, 0), (5, 5))

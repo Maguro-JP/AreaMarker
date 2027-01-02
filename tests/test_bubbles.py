@@ -328,7 +328,7 @@ class AnyDeskTest(unittest.TestCase):
 
     KINDS = {"a": "app", "b": "image", "c": "folder", "x": None}
 
-    def scenes(self, count):
+    def scenes(self, count, unit="kind"):
         """(並び, 泡の形, エリアの一覧, 泡ごとの (エリアの番号, 泡, 縁))。"""
         monitor = Monitor(*SCREEN, id="m", primary=True)
         for seed in range(count):
@@ -339,7 +339,8 @@ class AnyDeskTest(unittest.TestCase):
                      for x, y, right, bottom in boxes]
             for shape in ("round", "each"):
                 groups = areas_from_positions(
-                    icons, [monitor], bubble_shape=shape, hidden=("その他",))
+                    icons, [monitor], bubble_shape=shape, hidden=("その他",),
+                    rule={"unit": unit})
                 yield rows, shape, icons, groups, [
                     (index, bubble, BubbleShape(bubble, SCREEN))
                     for index, group in enumerate(groups)
@@ -365,13 +366,15 @@ class AnyDeskTest(unittest.TestCase):
                         self.assertEqual(found, set() if own is None else {own})
 
     def test_one_bubble_for_one_area(self):
-        areas = framed = 0
-        for _rows, shape, _icons, groups, made in self.scenes(48):
-            if shape == "round":
-                areas += len(groups)
-                framed += len(groups) - len(made)
-                self.assertEqual(len({owner for owner, *_rest in made}), len(made))
-        self.assertLess(framed, 0.05 * areas)
+        # 種類が入り乱れた並びほど、丸では包めず、枠の形になるエリアが増える。
+        for unit, most in (("near", 0.05), ("kind", 0.08)):
+            areas = framed = 0
+            for _rows, shape, _icons, groups, made in self.scenes(48, unit):
+                if shape == "round":
+                    areas += len(groups)
+                    framed += len(groups) - len(made)
+                    self.assertEqual(len({owner for owner, *_rest in made}), len(made))
+            self.assertLess(framed, most * areas)
 
     def test_bubbles_of_different_areas_never_overlap(self):
         for rows, shape, _icons, _groups, made in self.scenes(24):
@@ -401,14 +404,22 @@ class AnyDeskTest(unittest.TestCase):
                                                         if joined else 0.01))
                         bent = math.atan2(one[2] * two[3] - one[3] * two[2],
                                           one[2] * two[2] + one[3] * two[3])
-                        # へこんでよいのは、隣と分け合う膜の端の角だけ。
-                        self.assertGreater(bent, -0.2 if joined else -1e-6)
+                        # へこんでよいのは、隣と分け合う膜の端の角と、1 個ずつの
+                        # 泡が 2 方向から押されたときの、膜どうしの角（5 度ほど）だけ。
+                        self.assertGreater(bent, -0.2 if joined else -0.1
+                                           if shape == "each" else -1e-6)
                         turned += bent
                     self.assertAlmostEqual(turned, math.tau, places=4)
 
     def test_bubbles_are_flat_only_where_they_touch(self):
+        # 種類で分けると、辺の一部だけが隣に触れる並びが増える。
+        for unit, most in (("near", 0.01), ("kind", 0.05)):
+            self.assertLess(self.bare_share(unit), most)
+
+    def bare_share(self, unit) -> float:
+        """平らなのに、どこにも触れていない縁の割合。"""
         bare = total = 0.0
-        for _rows, _shape, _icons, _groups, made in self.scenes(24):
+        for _rows, _shape, _icons, _groups, made in self.scenes(24, unit):
             lines = [[sample[:2] for sample in form.samples]
                      for _owner, _bubble, form in made]
             for number, (_owner, _bubble, form) in enumerate(made):
@@ -427,7 +438,7 @@ class AnyDeskTest(unittest.TestCase):
                             bare += size / 4
         self.assertGreater(total, 50000)
         # 囲まないアイコンに押された所も、ここでは「触れていない」に入る。
-        self.assertLess(bare / total, 0.01)
+        return bare / total
 
 
 if __name__ == "__main__":

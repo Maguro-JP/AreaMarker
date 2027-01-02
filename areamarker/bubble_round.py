@@ -19,6 +19,7 @@ from .frames import bounds_of
 
 # 拡大率 100% のときの幅（画素）。
 _BEND = 34              # 角の丸みの上限
+_SHARPER = 3            # 辺を中へ 1 画素寄せるごとに、丸みを減らす幅
 _BLANK = 4              # アイコンの矩形の、左右の端の空き
 _TIGHT = 6              # 隣に押されたときに、アイコンの矩形の中へ寄せてよい幅
 _STEP = 1.5             # 一度に寄せる幅
@@ -103,7 +104,10 @@ class _Round:
                 (Arc(0.0, 0.0, radius + self.clear, 0.0, math.tau), None)]
         else:
             x0, y0, x1, y1 = self.box
-            bend = min(_BEND * self.unit, 0.4 * (x1 - x0), 0.4 * (y1 - y0))
+            # 中へ寄せた辺の角では、名前の端が丸みの外へ出ないように小さくする。
+            tight = min(0.0, *self.out)
+            bend = min(_BEND * self.unit + _SHARPER * tight,
+                       0.4 * (x1 - x0), 0.4 * (y1 - y0))
             out = [value - bend for value in self.out]
             rect = (x0 - out[_LEFT], y0 - out[_TOP],
                     x1 + out[_RIGHT], y1 + out[_BOTTOM])
