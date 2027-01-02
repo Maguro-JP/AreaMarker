@@ -436,7 +436,7 @@ areamarker effect --style jelly
 ## 今後
 
 Release には、Windows 用のインストーラー（`AreaMarker-Setup-<版>.exe`）を
-添付しています。このコードの版は 1.5.2 です。exe 一式入りの zip は、1.5.0 までの
+添付しています。このコードの版は 1.5.3 です。exe 一式入りの zip は、1.5.0 までの
 Release に付いています。その後は、Actions の「Release (Windows exe)」を手動で
 動かすときに `zip` をオンにした版にだけ付きます。
 ゆくゆくは AIOS のデスクトップランチャーの拡張として組み込み、
