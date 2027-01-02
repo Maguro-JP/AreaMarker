@@ -54,6 +54,7 @@ from .config import (
     ANIMATED_EFFECTS,
     BUBBLE_SHAPES,
     CORNER_SHAPES,
+    DEFAULT_JELLY_FIRMNESS,
     CONFIG_FILENAME,
     DEFAULT_OUTPUT,
     MONITOR_MODES,
@@ -62,8 +63,10 @@ from .config import (
     animated_effect,
     background_video,
     bubble_shape,
+    click_effect,
     corner_shape,
     items_enabled,
+    jelly_firmness,
     load_config,
     monitor_key,
     monitors_config,
@@ -1145,6 +1148,8 @@ def default_settings() -> dict:
         "animated_effect": "off",
         "bubble_shape": BUBBLE_SHAPES[0],
         "corner_shape": CORNER_SHAPES[0],
+        "jelly_firmness": DEFAULT_JELLY_FIRMNESS,
+        "click_effect": True,
         "animation_frames": DEFAULT_ANIMATION_FRAMES,
     }
 
@@ -1159,8 +1164,9 @@ def load_settings(path=None) -> dict:
     """areamarker.json から設定画面用の設定一式を読み込む。
 
     width / height / output / colors / monitors / name_enabled /
-    items_enabled / bubble_shape / corner_shape / grouping / groups は config.load_config の
-    検証を通し、監視とアニメーションと見た目のキーは生の JSON から読む。
+    items_enabled / bubble_shape / corner_shape / jelly_firmness /
+    click_effect / grouping / groups は config.load_config の検証を通し、
+    監視とアニメーションと見た目のキーは生の JSON から読む。
     ファイルが無ければ既定値、JSON が壊れていれば ValueError
     （config 側と同じ扱い）。
     """
@@ -1174,6 +1180,8 @@ def load_settings(path=None) -> dict:
     settings["items_enabled"] = items_enabled(cfg)
     settings["bubble_shape"] = cfg["bubble_shape"]
     settings["corner_shape"] = cfg["corner_shape"]
+    settings["jelly_firmness"] = cfg["jelly_firmness"]
+    settings["click_effect"] = cfg["click_effect"]
     settings["grouping"] = cfg["grouping"]
     settings["groups"] = cfg["groups"]
     for name, color in cfg["colors"].items():
@@ -1415,6 +1423,8 @@ def settings_to_config(settings: dict) -> dict:
         "animated_effect": _animated_effect(settings.get("animated_effect")),
         "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
         "corner_shape": _corner_shape(settings.get("corner_shape")),
+        "jelly_firmness": jelly_firmness(settings),
+        "click_effect": click_effect(settings),
         "animation_frames": int(
             settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES)
         ),
@@ -1563,6 +1573,8 @@ def form_values(settings: dict) -> dict:
         "animated_effect": _animated_effect(settings.get("animated_effect")),
         "bubble_shape": _bubble_shape(settings.get("bubble_shape")),
         "corner_shape": _corner_shape(settings.get("corner_shape")),
+        "jelly_firmness": jelly_firmness(settings),
+        "click_effect": click_effect(settings),
         "animation_frames": str(
             int(settings.get("animation_frames", DEFAULT_ANIMATION_FRAMES))
         ),
@@ -1631,6 +1643,9 @@ def settings_from_form(values: dict) -> dict:
         "animated_effect": _animated_effect(values.get("animated_effect")),
         "bubble_shape": _bubble_shape(values.get("bubble_shape")),
         "corner_shape": _corner_shape(values.get("corner_shape")),
+        "jelly_firmness": parse_opacity(
+            values.get("jelly_firmness", DEFAULT_JELLY_FIRMNESS), "ゼリーの硬さ"),
+        "click_effect": bool(values.get("click_effect", True)),
         "animation_frames": parse_frames(values.get("animation_frames", "")),
     }
 
@@ -1666,7 +1681,7 @@ def sample_config(values: dict) -> dict:
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "monitors", "name_enabled", "items_enabled",
             "grouping", "groups", "animated_effect", "bubble_shape",
-            "corner_shape", "output")
+            "corner_shape", "jelly_firmness", "click_effect", "output")
     used = {**base, **{key: values[key] for key in kept if key in values}}
     for key, parse in _SAMPLE_PARSERS.items():
         try:

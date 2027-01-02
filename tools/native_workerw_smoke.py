@@ -435,6 +435,19 @@ class Desktop:
                 f"撮った大きさ {image.size} が画面 {self.size} と違います")
         return image
 
+    def right_click(self, x, y):
+        """撮った画像の (x, y) で右クリックし、出たメニューを閉じる。"""
+        user = self._user
+        user.SetCursorPos(x + self.origin[0], y + self.origin[1])
+        time.sleep(0.2)
+        user.mouse_event(0x0008, 0, 0, 0, 0)
+        time.sleep(0.06)
+        user.mouse_event(0x0010, 0, 0, 0, 0)
+        time.sleep(0.15)
+        user.keybd_event(0x1B, 0, 0, 0)
+        user.keybd_event(0x1B, 0, 0x0002, 0)
+        time.sleep(0.2)
+
     def _is_desktop(self, x, y, known):
         hwnd = self._user.WindowFromPoint(
             self._w.POINT(x + self.origin[0], y + self.origin[1]))
@@ -594,6 +607,7 @@ def _observe_effect(mode, desktop, session, before, out, rects):
     print(f"{mode}: area {first} drawn {border_box(frames[-1])}", flush=True)
     if not border_fits(found):
         problems.append(f"エリアが {first} に描かれていません（四辺 {found}）")
+    problems += _check_click(mode, desktop, wallpaper, out, visible, first)
 
     count = wallpaper.frame_count
     problems += _check_update(mode, desktop, wallpaper, out, visible, rects)
@@ -664,6 +678,32 @@ def _observe_video(mode, desktop, session, before, out, rects):
     found = border_shares(last, rects[0], visible, fineness(desktop.primary))
     if not border_fits(found):
         problems.append(f"動画の上にエリアがありません（四辺 {found}）")
+    return problems
+
+
+def _check_click(mode, desktop, wallpaper, out, visible, rect):
+    """エリアを本物の右クリックで押し、泡は割れて戻り、ゼリーは揺れるか。"""
+    def swing():
+        """ばねの揺れの、いちばん速い所。"""
+        return max((abs(speed) for body in wallpaper._scene.sims[mode].bodies
+                    for speed in body.speeds), default=0.0)
+
+    calm = swing()
+    desktop.right_click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    image, moved = _grab(desktop, out, f"{mode}-8-clicked"), swing()
+    left = border_shares(image, rect, visible, fineness(desktop.primary))
+    print(f"{mode}: clicked border {left} swing {calm:.1f} -> {moved:.1f}",
+          flush=True)
+    if mode == "jelly":
+        return [] if moved > 2 * calm + 1 else ["右クリックでゼリーが揺れません"]
+    problems = []
+    if any((value or 0.0) > 1 - EDGE_MIN for value in left):
+        problems.append(f"右クリックで泡が割れません（四辺 {left}）")
+    time.sleep(1.5)
+    image, found = _wait_for_border(desktop, rect, visible, 3)
+    image.save(out / f"{mode}-9-back.png")
+    if not border_fits(found):
+        problems.append(f"割れた泡が戻りません（四辺 {found}）")
     return problems
 
 

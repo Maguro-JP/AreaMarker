@@ -14,6 +14,10 @@
   "each" = アイコンを 1 個ずつ丸い泡で包む。既定は "round"
 - corner_shape: 動かない枠の角。"square" = 角張った四角 / "round" = 角の丸い
   四角。既定は "square"
+- jelly_firmness: ゼリーの硬さ（0〜100）。小さいほど柔らかく、大きく、
+  ゆっくり揺れる。既定は 50
+- click_effect: デスクトップで右クリックした泡を割り、ゼリーを揺らすか。
+  既定は True
 - background: 背景の指定。画像のパスならエリアの後ろに敷き、動画の
   拡張子（.mp4 等）のパスなら動画の背景として扱う。無ければ、デスクトップの
   表示では利用者の Windows の壁紙、build / apply の画像では濃い単色になる
@@ -74,6 +78,9 @@ BUBBLE_SHAPES = ("round", "each")
 #: 動かない枠の角として選べる値。先頭が既定。
 CORNER_SHAPES = ("square", "round")
 
+#: ゼリーの硬さ（0〜100）の既定値
+DEFAULT_JELLY_FIRMNESS = 50
+
 #: モニターごとに選べる内容。inherit は全体の設定に従い、areas は動かない
 #: エリア、off は何も描かずに利用者の壁紙をそのまま見せる。
 MONITOR_MODES = ("inherit", "areas", "bubble", "jelly", "video", "photo", "off")
@@ -115,6 +122,8 @@ def default_config() -> dict:
         "animated_effect": "off",
         "bubble_shape": BUBBLE_SHAPES[0],
         "corner_shape": CORNER_SHAPES[0],
+        "jelly_firmness": DEFAULT_JELLY_FIRMNESS,
+        "click_effect": True,
         "background": None,
         "video_fps": None,
         "name_enabled": True,
@@ -241,6 +250,8 @@ def load_config(path=None) -> dict:
     cfg["animated_effect"] = animated_effect(data)
     cfg["bubble_shape"] = bubble_shape(data)
     cfg["corner_shape"] = corner_shape(data)
+    cfg["jelly_firmness"] = jelly_firmness(data)
+    cfg["click_effect"] = click_effect(data)
     background = data.get("background")
     if isinstance(background, str) and background:
         cfg["background"] = background
@@ -344,6 +355,21 @@ def bubble_shape(cfg: dict) -> str:
     if isinstance(value, str) and value in BUBBLE_SHAPES:
         return value
     return BUBBLE_SHAPES[0]
+
+
+def jelly_firmness(cfg: dict) -> int:
+    """設定から、ゼリーの硬さを取り出す。正しくない値や未設定なら既定に倒す。"""
+    value = cfg.get("jelly_firmness")
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and 0 <= value <= 100:
+        return value
+    return DEFAULT_JELLY_FIRMNESS
+
+
+def click_effect(cfg: dict) -> bool:
+    """右クリックで泡を割り、ゼリーを揺らすか。未設定なら True。"""
+    value = cfg.get("click_effect")
+    return value if isinstance(value, bool) else True
 
 
 def corner_shape(cfg: dict) -> str:

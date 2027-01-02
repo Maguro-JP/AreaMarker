@@ -398,6 +398,46 @@ class SampleTest(WindowTestCase):
         self.open(inspect)
         self.assertEqual(self.saved()["corner_shape"], "round")
 
+    def test_firmness_and_touch_are_offered_only_for_what_they_change(self):
+        def inspect(window):
+            page = window.pages["look"]
+            for look, firmness, touch in (("off", False, False),
+                                          ("bubble", False, True),
+                                          ("jelly", True, True)):
+                self.find(window, "animated_effect").choose(look)
+                window.root.update()
+                with self.subTest(look=look):
+                    self.assertEqual(bool(page.jelly.winfo_manager()), firmness)
+                    self.assertEqual(bool(page.touch.winfo_manager()), touch)
+            window.v["jelly_firmness"].set(90)
+            window.v["click_effect"].set(False)
+            window.root.update()
+            self.assertEqual(window.sample_cfg["jelly_firmness"], 90)
+            self.assertFalse(window.sample_cfg["click_effect"])
+            self.assertTrue(window.save())
+
+        self.open(inspect)
+        self.assertEqual(self.saved()["jelly_firmness"], 90)
+        self.assertIs(self.saved()["click_effect"], False)
+
+    def test_right_click_on_the_sample_pops_the_bubble(self):
+        def inspect(window):
+            self.find(window, "animated_effect").choose("bubble")
+            window.root.update()
+            sim = window.preview._scene.sims["bubble"]
+            for _ in range(30):
+                sim.step(0.05)
+            bubble = sim.bodies[0].shape.shapes[0]
+            wide, high = window.preview._desk.view
+            size, edge = window.preview.size, window.picture._margin
+            window.picture.event_generate(
+                "<Button-3>", x=round(bubble.x * size[0] / wide) + edge,
+                y=round(bubble.y * size[1] / high) + edge)
+            window.root.update()
+            self.assertLess(bubble.size_at(sim.time)[2], bubble.radius)
+
+        self.open(inspect)
+
     def test_sample_rests_when_nothing_moves_and_when_hidden(self):
         def inspect(window):
             self.pump(window, lambda: not window.drawing)

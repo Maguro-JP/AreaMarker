@@ -25,7 +25,10 @@ import time
 from dataclasses import dataclass, field, replace
 
 from . import render as _render
-from .config import animation_enabled, animation_frames, monitor_content
+from .config import (
+    animation_enabled, animation_frames, click_effect, jelly_firmness,
+    monitor_content,
+)
 from .effect_look import AreaStyle, EffectLook, StillLook
 from .effect_sim import MODES, USUAL_HEIGHT, AreaPanel, EffectSim
 from .frames import bounds_of, name_below
@@ -363,7 +366,9 @@ class EffectScene:
 
     def __init__(self, layout, config=None, seed=None):
         config = config or {}
-        self.sims = {mode: EffectSim(mode, seed) for mode in MODES}
+        firmness = jelly_firmness(config)
+        self.sims = {mode: EffectSim(mode, seed, firmness) for mode in MODES}
+        self._touchable = click_effect(config)
         self._still = ()         # 動かないエリア
         self._leaving = ()       # 消えていく途中の、動かないエリア
         self._arriving = frozenset()     # 現れる途中のエリアと文字
@@ -466,6 +471,14 @@ class EffectScene:
         if content.background == "photo":
             return "photo", (monitor.width, monitor.height)
         return None
+
+    def poke(self, x, y) -> bool:
+        """面の (x, y) に触れる。泡は割れ、ゼリーは揺れる。
+
+        何も無い所と、触れても動かさない設定のときは False。
+        """
+        return self._touchable and self._style.visible and any(
+            sim.poke(x, y) for sim in self.sims.values())
 
     def advance(self, seconds) -> None:
         for sim in self.sims.values():

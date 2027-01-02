@@ -635,6 +635,30 @@ class FoamLookTest(unittest.TestCase):
             self.assertTrue(all(
                 math.dist(point, (x, y)) < max(sizes) for point in light[1]))
 
+    def test_touched_bubble_leaves_only_drops_and_comes_back(self):
+        scene = self.scene(name_enabled=False)
+        surface = self.draw(scene)
+        bubble, = self.groups[0]["bubbles"].bubbles
+        self.assertFalse(scene.poke(5, 5))
+        self.assertTrue(scene.poke(bubble.x, bubble.y))
+        # 穴の広がる途中は、膜と縁の残りが見える。
+        popping = self.draw(scene, 0.05, surface)
+        self.assertEqual(len(popping.named("shape")), 2)
+        sprayed = self.draw(scene, 0.25, surface)
+        self.assertEqual(sprayed.named("shape"), [])
+        self.assertGreater(len(sprayed.named("spot")), 10)
+        self.assertEqual(self.draw(scene, 0.7, surface).named("spot"), [])
+        self.assertEqual(len(self.draw(scene, 1.5, surface).named("shape")), 5)
+
+    def test_touch_does_nothing_when_turned_off_or_invisible(self):
+        for config in ({"click_effect": False},
+                       {"fill_enabled": False, "border_enabled": False}):
+            with self.subTest(config=config):
+                scene = self.scene(**config)
+                self.draw(scene)
+                bubble, = self.groups[0]["bubbles"].bubbles
+                self.assertFalse(scene.poke(bubble.x, bubble.y))
+
     def test_film_is_clear_in_the_middle(self):
         """中を見通せて、膜を斜めに見る縁ほど色が濃い。"""
         alphas = [color[3] for color in

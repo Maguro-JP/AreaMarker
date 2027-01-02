@@ -82,6 +82,9 @@ _GWL_STYLE = -16
 _GWL_EXSTYLE = -20
 _GW_HWNDPREV = 3
 _LWA_ALPHA = 0x00000002
+_GA_ROOT = 2
+_SM_SWAPBUTTON = 23
+_VK_LBUTTON, _VK_RBUTTON = 0x01, 0x02
 _RDW_ALL = 0x0001 | 0x0004 | 0x0080   # INVALIDATE | ERASE | ALLCHILDREN
 _RGN_OR = 2
 _QS_ALLINPUT = 0x04FF
@@ -289,6 +292,14 @@ def _user32():
     user32.SetWindowRgn.argtypes = [
         wintypes.HWND, wintypes.HANDLE, wintypes.BOOL,
     ]
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
     user32.PostThreadMessageW.argtypes = [
         wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
     ]
@@ -352,6 +363,39 @@ def _class_name(user32, hwnd):
     buffer = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buffer, 256)
     return buffer.value
+
+
+class _RightButton:
+    """デスクトップの右クリックを見張る。
+
+    ボタンの状態を読むだけで、押した知らせは奪わない。デスクトップのメニューは
+    いつもどおり出る。
+    """
+
+    def __init__(self, user32):
+        self._user32 = user32
+        self._held = False
+
+    def pressed(self):
+        """前に呼んでから、デスクトップで押されたら、仮想画面での (x, y)。"""
+        from ctypes import byref, wintypes
+
+        user32 = self._user32
+        # 読めるのは左右を入れ替える前のボタンなので、設定に合わせて選ぶ。
+        state = user32.GetAsyncKeyState(
+            _VK_LBUTTON if user32.GetSystemMetrics(_SM_SWAPBUTTON)
+            else _VK_RBUTTON)
+        held, self._held = self._held, bool(state & 0x8000)
+        # 下の桁は、見ていない間に押して離されたことを表す。
+        if not (state & 1 or (self._held and not held)):
+            return None
+        point = wintypes.POINT()
+        if not user32.GetCursorPos(byref(point)):
+            return None
+        root = user32.GetAncestor(user32.WindowFromPoint(point), _GA_ROOT)
+        if not root or _class_name(user32, root) not in ("Progman", "WorkerW"):
+            return None          # ほかのアプリの窓の上
+        return point.x, point.y
 
 
 def _has_defview_child(user32, hwnd):
@@ -1120,6 +1164,7 @@ class LiveWallpaper:
         pacer = FramePacer(_dwm_flush, clock)
         self._check_at = clock()
         last = None         # 前の動くコマの時刻。止まっていたあとは None
+        button = _RightButton(user32)
 
         def rest(seconds):
             user32.MsgWaitForMultipleObjectsEx(
@@ -1130,6 +1175,7 @@ class LiveWallpaper:
             # 親が Explorer の窓なので、メッセージを溜めるとデスクトップの
             # 操作まで待たせる。毎回空にする。
             _dispatch_messages(user32)
+            pressed = button.pressed()
             now = clock()
             if now >= self._check_at:
                 self._check_at = now + _CHECK_INTERVAL
@@ -1139,6 +1185,9 @@ class LiveWallpaper:
                 last = None         # 休んだ時間は、動きを進めない
                 continue
             changed = self._take_layers()
+            if pressed is not None:
+                layout = self._scene.layout
+                self._scene.poke(pressed[0] - layout.left, pressed[1] - layout.top)
             changed = self._take_live(now) or changed or self._repaint
             moving = self._scene.moving
             if changed or moving:

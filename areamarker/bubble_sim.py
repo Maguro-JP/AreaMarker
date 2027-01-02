@@ -14,6 +14,8 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+from .burst import AWAY
+
 # ここからの長さは、縦 1080 画素の画面での画素。
 _USUAL_RADIUS = 62.0    # アイコン 1 個を包む泡の半径。揺れの速さの物差し
 _MOST_SWING = 4.5       # 揺れで縁が動く幅の上限
@@ -80,6 +82,11 @@ class BubbleShape:
         else:
             self._start = self.x, self.y, 0.0
             self._born = time + _LATE * self._phases[0] / _TAU
+
+    def pop(self, time) -> None:
+        """time に割れた泡にする。間を置いて、また膨らむ。"""
+        self._start = self.x, self.y, 0.0
+        self._born = time + AWAY
 
     def size_at(self, time) -> tuple:
         """膨らむ途中の (中心の x, y, 半径)。"""
@@ -160,6 +167,11 @@ class BubbleShape:
             out = c2 * p2 + s2 * q2 + c3 * p3 + s3 * q3 - depth
             made.append((x + nx * out, y + ny * out))
         return made
+
+    def outline(self, time, count=72) -> list:
+        """今の縁を、細かい点の並びで返す。"""
+        return self.points([self._sample(_TAU * step / count)
+                            for step in range(count)], self.waves(time))
 
 
 class Foam:

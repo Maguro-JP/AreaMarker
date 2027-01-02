@@ -114,6 +114,64 @@ class ChoosePlaceTest(unittest.TestCase):
         self.assertIsNone(livewall.choose_place(100, 0, [], []))
 
 
+class FakeMouse:
+    """右クリックの見張りが使う分だけの user32。"""
+
+    def __init__(self, states, window="Progman", swapped=False):
+        self.states, self.window, self.swapped = list(states), window, swapped
+        self.asked = []
+
+    def GetSystemMetrics(self, number):
+        return int(self.swapped and number == 23)
+
+    def GetAsyncKeyState(self, key):
+        self.asked.append(key)
+        return self.states.pop(0)
+
+    def GetCursorPos(self, place):
+        place._obj.x, place._obj.y = -30, 40
+        return 1
+
+    def WindowFromPoint(self, point):
+        return 7
+
+    def GetAncestor(self, hwnd, which):
+        return 8 if self.window else None
+
+    def GetClassNameW(self, hwnd, buffer, size):
+        buffer.value = self.window
+
+
+class RightButtonTest(unittest.TestCase):
+    DOWN, TAPPED = -0x8000, 1
+
+    def presses(self, mouse):
+        button = livewall._RightButton(mouse)
+        return [button.pressed() for _ in range(len(mouse.states))]
+
+    def test_one_press_is_told_once(self):
+        self.assertEqual(
+            self.presses(FakeMouse([0, self.DOWN | 1, self.DOWN, self.DOWN, 0, 0])),
+            [None, (-30, 40), None, None, None, None])
+
+    def test_quick_press_between_two_looks_is_not_missed(self):
+        self.assertEqual(self.presses(FakeMouse([0, self.TAPPED, 0])),
+                         [None, (-30, 40), None])
+
+    def test_press_on_another_window_is_ignored(self):
+        for window, seen in (("WorkerW", True), ("CabinetWClass", False),
+                             ("#32768", False), ("", False)):
+            with self.subTest(window=window):
+                found = self.presses(FakeMouse([self.DOWN], window))
+                self.assertEqual(found != [None], seen)
+
+    def test_swapped_buttons_follow_the_setting(self):
+        for swapped, key in ((False, 2), (True, 1)):
+            mouse = FakeMouse([0], swapped=swapped)
+            self.presses(mouse)
+            self.assertEqual(mouse.asked, [key])
+
+
 class NonWindowsTest(unittest.TestCase):
     """Windows 以外では例外なく ok=False が返ること。"""
 

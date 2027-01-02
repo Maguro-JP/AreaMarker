@@ -157,6 +157,7 @@ class EffectLook:
         self._style = style
         self._brushes = {}
         self._films = {}
+        self._drops = {}         # 割れた泡の色 -> (しずく, 膜) の筆
         self._drawn = {}         # bubble_sim.BubbleShape -> _Drawn
         self._glint = surface.radial_brush(
             ((0, (*_WHITE, 0.95)), (0.45, (*_WHITE, 0.60)), (1, (*_WHITE, 0))))
@@ -233,8 +234,10 @@ class EffectLook:
         for body in sim.bodies:
             if isinstance(body.shape, Foam):
                 self._draw_foam(sim, body)
-            else:
+            elif body.size > 0:
                 self._draw_body(sim, body)
+        for burst in sim.bursts:
+            self._draw_burst(burst, sim.time)
         self._surface.transform()
 
     def _place(self, brush, shape, degrees=0.0) -> None:
@@ -259,14 +262,15 @@ class EffectLook:
         due = []
         for index, shape in enumerate(shapes):
             drawn = self._drawn.get(shape)
+            radius = shape.size_at(time)[2]
             if drawn is None:
                 far = math.inf
-            elif drawn.shape is shape:
+            elif drawn.shape is shape and radius == shape.radius:
                 far = sum(abs(new - old) for new, old in zip(
                     shape.waves(time), drawn.waves)) / shape.scale
             else:
-                # 膨らむ途中。膨らみきったら、揺れを付けるために必ず作り直す。
-                radius = shape.size_at(time)[2]
+                # 割れたか、膨らむ途中。膨らみきったら、揺れを付けるために
+                # 必ず作り直す。
                 far = max(_SEEN if radius == shape.radius else 0.0, abs(
                     radius - (drawn.shape.radius if drawn.shape else 0.0)))
             if far >= _SEEN:
@@ -366,6 +370,33 @@ class EffectLook:
             surface.transform(Matrix(size, 0, 0, size, x, y))
             surface.fill_ellipse(_UNIT_CIRCLE, self._glint)
             surface.transform()
+
+    def _draw_burst(self, burst, time) -> None:
+        """割れた泡。縮んでいく膜と、飛び散るしずく。"""
+        surface, style, scale = self._surface, self._style, burst.scale
+        left, top, right, bottom = burst.clip
+        color = burst.color if style.border_color is None else style.border_color
+        if color not in self._drops:
+            paint = _unit(color)
+            self._drops[color] = (
+                surface.solid_brush((*_tint(paint, _WHITE, 0.55), 0.85)),
+                surface.solid_brush((*_tint(paint, _WHITE, 0.25), 0.26)))
+        drop, film = self._drops[color]
+        surface.push_clip(left, top, right - left, bottom - top)
+        surface.transform()
+        for width, brush in ((None, film), (2.5 * scale, drop)):
+            rest = burst.film(time, width)
+            if rest is not None:
+                path = surface.closed_curve(*rest, sharp=True)
+                try:
+                    surface.fill_shape(path, brush)
+                finally:
+                    surface.release_shape(path)
+        for x, y, size in burst.drops(time):
+            surface.transform(Matrix(size, 0, 0, size, x, y))
+            surface.fill_ellipse(_UNIT_CIRCLE, drop)
+        surface.transform()
+        surface.pop_clip()
 
     # -- 枠の形の泡とゼリー -----------------------------------------------
 

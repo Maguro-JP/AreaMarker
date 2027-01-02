@@ -3,7 +3,7 @@ import math
 import random
 import unittest
 
-from areamarker.bubbles import Members, enclosing_circle, hull, lay_bubbles
+from areamarker.bubbles import Bubble, Members, enclosing_circle, hull, lay_bubbles
 from areamarker.monitors import Monitor
 from areamarker.positions import areas_from_positions
 
@@ -40,6 +40,15 @@ def corners(box, depth=0):
 def overlap(one, other) -> bool:
     return one[0] < other[2] and other[0] < one[2] \
         and one[1] < other[3] and other[1] < one[3]
+
+
+class BubbleTest(unittest.TestCase):
+    def test_hull_keeps_only_the_outer_corners(self):
+        self.assertEqual(sorted(hull([(0, 0), (4, 0), (4, 4), (0, 4), (2, 2), (2, 0)])),
+                         [(0, 0), (0, 4), (4, 0), (4, 4)])
+
+    def test_moved_bubble_keeps_its_size(self):
+        self.assertEqual(Bubble(10, 20, 30, 5.0).moved(-3, 4), Bubble(7, 24, 30, 5.0))
 
 
 class CircleTest(unittest.TestCase):

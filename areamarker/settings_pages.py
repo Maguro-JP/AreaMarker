@@ -43,6 +43,14 @@ _BUBBLES = {
     "each": ("1 個ずつ丸く", "アイコンを 1 個ずつ、小さな泡で包みます。"),
 }
 _CORNERS = {"square": "角張った四角", "round": "角の丸い四角"}
+
+
+def _firmness(value) -> str:
+    """ゼリーの硬さの数に、感じの分かる言葉を添える。"""
+    words = ("とても柔らかい", "柔らかめ", "ふつう", "硬め", "とても硬い")
+    return f"{words[min(4, int(value) // 20)]}（{int(value)}）"
+
+
 _WIDGET_NAMES = {"clock": "時計", "calendar": "カレンダー",
                  "sysinfo": "システム情報", "memo": "メモ",
                  _settings.WIDGET_TYPE_PLUGIN: "自作のプラグイン"}
@@ -333,6 +341,14 @@ class LookPage(Page):
                 "areas", w, h, scale, corner=corner))
             for value, label in _CORNERS.items()], v["corner_shape"],
             (3,), ui_id="corner_shape").pack(fill="x")
+        self.jelly = ui.Slider(
+            card, "ゼリーの硬さ", v["jelly_firmness"], formatter=_firmness,
+            ui_id="jelly_firmness")
+        self.touch = ui.Toggle(
+            card, "右クリックで割る・揺らす", v["click_effect"],
+            helper="泡は割れてまた膨らみ、ゼリーは揺れます。メニューも"
+                   "いつもどおり出ます。見本でも試せます。",
+            ui_id="click_effect")
         self.bubble_note = Note(self.bubbles)
         self.bubble_note.pack(fill="x", pady=(px(8), 0))
         self.priority = Note(card)
@@ -419,6 +435,11 @@ class LookPage(Page):
         # どこかのモニターで泡を使うときだけ、形を選ばせる。
         self.bubble_note.show(_BUBBLES[values["bubble_shape"]][1])
         modes = [row["mode"] for row in values["monitor_rows"]]
+        used = {values["animated_effect"], *modes}
+        _show_when(self.touch, not used.isdisjoint({"bubble", "jelly"}),
+                   fill="x", pady=(px(14), 0), after=self.looks)
+        _show_when(self.jelly, "jelly" in used,
+                   fill="x", pady=(px(14), 0), after=self.looks)
         _show_when(self.bubbles, "bubble" in (values["animated_effect"], *modes),
                    fill="x", pady=(px(14), 0), after=self.looks)
         # 同じく、動かない枠を使うときだけ、角を選ばせる。動画と写真の上も同じ枠。

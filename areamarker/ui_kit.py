@@ -937,6 +937,10 @@ class Picture(tk.Canvas):
         if marks:
             self._draw_marks()
 
+    def place_of(self, x, y) -> tuple:
+        """このウィジェットの (x, y) が、絵のどこに当たるか。"""
+        return x - self._margin, y - self._margin
+
     def _draw_marks(self):
         arm, line = self.theme.px(14), self.theme.px(2)
         right = self.pixel_size[0] + self._margin * 2

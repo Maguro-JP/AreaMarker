@@ -713,6 +713,8 @@ class _Desk:
             0, 0, *self.view, (self.monitor,), (content,))
         scene = EffectScene(layout, cfg, seed)
         if sims is not None:
+            for mode, sim in scene.sims.items():
+                sims[mode].firmness = sim.firmness
             scene.sims = sims
         layer = area_layer(self._colored(cfg), layout, cfg)
         # 縦 1080 画素の画面の一部とみなすので、揺れや光の大きさは等倍にする。
@@ -871,6 +873,13 @@ class Preview:
             self._scene.advance(dt)
             self._last = self._desk.draw(self._scene, self._wallpaper)
         return self._last
+
+    def poke(self, x, y) -> bool:
+        """frame() の画像の (x, y) に触れる。泡は割れ、ゼリーは揺れる。"""
+        if self._scene is None:
+            return False
+        wide, high = self._desk.view
+        return self._scene.poke(x * wide / self.size[0], y * high / self.size[1])
 
     def resize(self, size) -> None:
         """大きさを変える。size は __init__ と同じ、画面の上での大きさ。
