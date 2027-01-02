@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 
 from areamarker.animated_effects import EffectScene, ScreenLayout, area_layer
 from areamarker.bubble_sim import BubbleShape
-from areamarker.bubble_walls import Bubble
+from areamarker.bubbles import Bubble
 from areamarker.config import items_enabled, monitor_content, name_enabled
 from areamarker.effect_sim import MODES, AreaPanel, EffectSim
 from areamarker.monitors import Monitor

@@ -82,6 +82,7 @@ DEFAULT_CONFIG = {
     "gap": 24,                    # gap between panels
     "padding": 20,                # inner padding of a panel
     "radius": 24,                 # corner radius of a panel
+    "corner_shape": "square",     # "square" ignores the radius, "round" uses it
     "fill_alpha": 56,             # translucency of the panel fill
     "outline_alpha": 200,         # translucency of the panel outline
     "outline_width": 3,
@@ -462,6 +463,11 @@ def line_width(cfg):
     return int(cfg["outline_width"] if width is None else width)
 
 
+def corner_radius(cfg) -> int:
+    """設定から決まる、枠の角の丸み（画素）。角張った四角なら 0。"""
+    return int(cfg["radius"]) if cfg["corner_shape"] == "round" else 0
+
+
 def draw_name(draw, place, name, cfg, size, scale=1.0, below=False, lined=True):
     """アイコンを囲むエリアの名前を、余白の範囲 place に描く。
 
@@ -594,7 +600,7 @@ def render_wallpaper(groups, width, height, config=None):
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
-    radius = int(cfg["radius"])
+    radius = corner_radius(cfg)
     for x0, y0, x1, y1, _name, color, _items, group in placed:
         fill = color + (fill_alpha,) if cfg["fill_enabled"] else None
         outline = None
@@ -608,8 +614,18 @@ def render_wallpaper(groups, width, height, config=None):
         look = {"fill": fill, "outline": outline,
                 "width": line_width(cfg) if outline is not None else 1}
         edges = _get(group, "edges", default=())
-        if len(edges) > 4:
+        if len(edges) > 4 and radius:
             odraw.polygon(rounded(edges, radius), **look)
+        elif len(edges) > 4:
+            if fill is not None:
+                odraw.polygon(rounded(edges, 0), fill=fill)
+            if outline is not None:
+                # 太い線の多角形は、へこむ角が欠けるので、内側を抜いた形で塗る。
+                line = Image.new("L", image.size, 0)
+                pen = ImageDraw.Draw(line)
+                pen.polygon(rounded(edges, 0), fill=255)
+                pen.polygon(rounded(edges, 0, look["width"]), fill=0)
+                odraw.bitmap((0, 0), line, fill=outline)
         else:
             odraw.rounded_rectangle([x0, y0, x1, y1], radius=radius, **look)
     image = Image.alpha_composite(image.convert("RGBA"), overlay) \

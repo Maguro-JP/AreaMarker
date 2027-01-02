@@ -144,6 +144,7 @@ class SavedKeysTest(FlowTestCase):
             border_color="#123456", border_width="7", border_opacity=30,
             background="back.png", animation_enabled=False, animation_frames="5",
             name_enabled=False, items_enabled=False, bubble_shape="each",
+            corner_shape="round", jelly_firmness=80, click_effect=False,
             monitors={"x": {"mode": "video", "background": "a.mp4"}},
         )
         values["colors"]["アプリ"] = "#010203"
@@ -170,13 +171,33 @@ class SavedKeysTest(FlowTestCase):
             self.assertEqual(config.load_config(self.path)["animated_effect"], "off")
 
     def test_unknown_bubble_shape_falls_back_to_round(self):
-        for value, expected in (("each", "each"), ("frame", "frame"), ("square", "round"),
+        for value, expected in (("each", "each"), ("frame", "round"), ("square", "round"),
                                 (3, "round"), (None, "round"), (["each"], "round")):
             self.path.write_text(json.dumps({"bubble_shape": value}), encoding="utf-8")
             self.assertEqual(config.load_config(self.path)["bubble_shape"], expected)
             self.assertEqual(settings.load_settings(self.path)["bubble_shape"], expected)
         self.path.write_text("{}", encoding="utf-8")
         self.assertEqual(config.load_config(self.path)["bubble_shape"], "round")
+
+    def test_corner_is_square_unless_round_is_chosen(self):
+        for value, expected in (("round", "round"), ("square", "square"),
+                                ("jelly", "square"), (None, "square"), ([], "square")):
+            self.path.write_text(json.dumps({"corner_shape": value}), encoding="utf-8")
+            self.assertEqual(config.load_config(self.path)["corner_shape"], expected)
+            self.assertEqual(settings.load_settings(self.path)["corner_shape"], expected)
+
+    def test_wrong_firmness_and_click_setting_fall_back(self):
+        for key, usual, cases in (
+                ("jelly_firmness", 50, ((0, 0), (100, 100), (101, 50), (-1, 50),
+                                        (True, 50), ("80", 50), (None, 50))),
+                ("click_effect", True, ((False, False), (True, True), (0, True),
+                                        ("no", True), (None, True)))):
+            for value, expected in cases:
+                with self.subTest(key=key, value=value):
+                    self.path.write_text(json.dumps({key: value}), encoding="utf-8")
+                    self.assertIs(type(config.load_config(self.path)[key]), type(usual))
+                    self.assertEqual(config.load_config(self.path)[key], expected)
+                    self.assertEqual(settings.load_settings(self.path)[key], expected)
 
     def test_photo_and_video_come_before_effect(self):
         base = {"animated_effect": "bubble"}

@@ -229,8 +229,7 @@ def icon_layers(before, after, rect):
 def outline_share(image, outline, visible, scale=1.0):
     """丸い泡の縁の点のうち、近くに枠の色がある割合。見えなければ None。
 
-    outline は bubble_sim.BubbleShape.samples の並び。ほかの泡とくっつく
-    平らな膜は線が細いので見ない。
+    outline は bubble_sim.BubbleShape.samples の並び。
     """
     reach = round(ROUND_REACH * scale)
     mask = border_mask(image)
@@ -240,8 +239,8 @@ def outline_share(image, outline, visible, scale=1.0):
         return 0 <= x < mask.width and 0 <= y < mask.height \
             and mask.getpixel((x, y))
 
-    for x, y, nx, ny, rim, *_rest in outline:
-        if rim == 1 and 0 <= x < visible.width and 0 <= y < visible.height \
+    for x, y, nx, ny, *_rest in outline:
+        if 0 <= x < visible.width and 0 <= y < visible.height \
                 and visible.getpixel((int(x), int(y))):
             found.append(any(
                 drawn(round(x + nx * step), round(y + ny * step))
@@ -436,6 +435,39 @@ class Desktop:
                 f"撮った大きさ {image.size} が画面 {self.size} と違います")
         return image
 
+    def right_click(self, x, y):
+        """撮った画像の (x, y) で右クリックする。メニューは close_menu で閉じる。"""
+        user = self._user
+        user.SetCursorPos(x + self.origin[0], y + self.origin[1])
+        time.sleep(0.2)
+        user.mouse_event(0x0008, 0, 0, 0, 0)
+        time.sleep(0.06)
+        user.mouse_event(0x0010, 0, 0, 0, 0)
+
+    def close_menu(self, x, y):
+        """(x, y) の右クリックで出るメニューを待ち、閉じる。出たら True。
+
+        最初の 1 回は、出るまでに 1 秒ほど掛かる。早く Esc を押すと、あとから
+        出て残る。
+        """
+        def shown(wanted, seconds):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                # メニューは、押した所の右下へ広がる。
+                if self._is_desktop(x + 20, y + 20, {}) != wanted:
+                    return True
+                time.sleep(0.1)
+            return False
+
+        opened = shown(True, 5)
+        for _ in range(5):
+            self._user.keybd_event(0x1B, 0, 0, 0)
+            self._user.keybd_event(0x1B, 0, 0x0002, 0)
+            if shown(False, 1):
+                break
+        time.sleep(0.3)         # 消えるときの動きが終わるまで
+        return opened
+
     def _is_desktop(self, x, y, known):
         hwnd = self._user.WindowFromPoint(
             self._w.POINT(x + self.origin[0], y + self.origin[1]))
@@ -595,6 +627,7 @@ def _observe_effect(mode, desktop, session, before, out, rects):
     print(f"{mode}: area {first} drawn {border_box(frames[-1])}", flush=True)
     if not border_fits(found):
         problems.append(f"エリアが {first} に描かれていません（四辺 {found}）")
+    problems += _check_click(mode, desktop, wallpaper, out, visible, first)
 
     count = wallpaper.frame_count
     problems += _check_update(mode, desktop, wallpaper, out, visible, rects)
@@ -665,6 +698,37 @@ def _observe_video(mode, desktop, session, before, out, rects):
     found = border_shares(last, rects[0], visible, fineness(desktop.primary))
     if not border_fits(found):
         problems.append(f"動画の上にエリアがありません（四辺 {found}）")
+    return problems
+
+
+def _check_click(mode, desktop, wallpaper, out, visible, rect):
+    """エリアを本物の右クリックで押し、泡は割れて戻り、ゼリーは揺れるか。"""
+    def swing():
+        """ばねの揺れの、いちばん速い所。"""
+        return max((abs(speed) for body in wallpaper._scene.sims[mode].bodies
+                    for speed in body.speeds), default=0.0)
+
+    calm = swing()
+    place = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+    desktop.right_click(*place)
+    time.sleep(0.3)
+    image, moved = _grab(desktop, out, f"{mode}-8-clicked"), swing()
+    problems = [] if desktop.close_menu(*place) \
+        else ["右クリックのメニューが出ません"]
+    left = border_shares(image, rect, visible, fineness(desktop.primary))
+    print(f"{mode}: clicked border {left} swing {calm:.1f} -> {moved:.1f}",
+          flush=True)
+    if mode == "jelly":
+        if moved <= 2 * calm + 1:
+            problems.append("右クリックでゼリーが揺れません")
+        return problems
+    if any((value or 0.0) > 1 - EDGE_MIN for value in left):
+        problems.append(f"右クリックで泡が割れません（四辺 {left}）")
+    time.sleep(1.5)
+    image, found = _wait_for_border(desktop, rect, visible, 3)
+    image.save(out / f"{mode}-9-back.png")
+    if not border_fits(found):
+        problems.append(f"割れた泡が戻りません（四辺 {found}）")
     return problems
 
 

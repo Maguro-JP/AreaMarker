@@ -141,6 +141,7 @@ class SettingsWindow:
             "border_enabled", "border_color", "border_width", "border_opacity",
             "background", "name_enabled", "watch_interval",
             "animation_enabled", "animated_effect", "bubble_shape",
+            "corner_shape", "jelly_firmness", "click_effect",
             "animation_frames")}
         self.v["items_enabled"] = self.var(values["items_enabled"], "list")
         self.v["video_fps"] = self.var(self.video_fps)
@@ -337,6 +338,7 @@ class SettingsWindow:
             self.picture.destroy()
         self.picture = ui.Picture(self.stage, *size, ui_id="sample")
         self.picture.pack()
+        self.picture.bind("<Button-3>", self._poke)
         self._shown = None
         self._show_sample()
         self._draw()
@@ -468,6 +470,12 @@ class SettingsWindow:
     def focused(self) -> bool:
         """このウィンドウを使っている途中か。"""
         return self.root.tk.call("focus") != ""
+
+    def _poke(self, event):
+        """見本の泡を割り、ゼリーを揺らす。止めてある間は何もしない。"""
+        if self.moving.get() and self.preview.poke(
+                *self.picture.place_of(event.x, event.y)):
+            self.wake()
 
     def _draw(self):
         """見本を、前に描いてからの時間だけ進めて映す。"""

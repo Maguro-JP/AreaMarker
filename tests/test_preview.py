@@ -381,6 +381,19 @@ class CanvasTest(unittest.TestCase):
         self.assertEqual(canvas.image.getpixel((9, 20)), (128, 128, 128))
         self.assertEqual(canvas.image.getpixel((20, 20)), (0, 0, 0))
 
+    def test_sharp_line_keeps_its_width_and_corners(self):
+        canvas = self.canvas()
+        shape = canvas.closed_curve(
+            [(10, 10), (30, 10), (30, 20), (20, 20), (20, 30), (10, 30)], sharp=True)
+        canvas.draw_shape(shape, canvas.solid_brush((1, 1, 1, 1)), 4)
+        # 端の外の画素は、細かく描いて縮めるときに、わずかに色が付くことがある。
+        self.assertEqual(canvas.image.convert("L").point(
+            lambda value: 255 * (value > 127)).getbbox(), (8, 8, 32, 32))
+        for spot in ((8, 8), (31, 8), (31, 21), (21, 21), (18, 18), (21, 31), (8, 20)):
+            self.assertGreater(canvas.image.getpixel(spot)[0], 127, spot)
+        for spot in ((12, 12), (22, 22), (17, 25)):
+            self.assertLess(canvas.image.getpixel(spot)[0], 128, spot)
+
     def test_opacity_of_a_brush(self):
         canvas = self.canvas()
         brush = canvas.solid_brush((1, 0, 0, 0.5))

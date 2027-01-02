@@ -214,7 +214,7 @@ class PositionedBuildTest(PipelineTest):
             for n in range(4)]})
         with mock.patch("areamarker.monitors.list_monitors",
                         return_value=[Monitor(0, 0, 1920, 1080, primary=True)]):
-            for shape, count in (("round", 1), ("each", 4), ("frame", None)):
+            for shape, count in (("round", 1), ("each", 4)):
                 group, = cli._positioned_groups(
                     [], {}, {"bubble_shape": shape}, icons=icons)
                 made = group.get("bubbles")

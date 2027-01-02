@@ -367,7 +367,7 @@ class FakeSurface:
         self.faded = opacity
 
     def rounded_rect(self, rect, radius, brush, width=None):
-        self.calls.append(("round", rect, brush, self.faded, width))
+        self.calls.append(("round", rect, brush, self.faded, width, radius))
 
     def draw_cover(self, image, size, *rect):
         self.calls.append(("cover", size, rect))
@@ -409,7 +409,7 @@ class FakeSurface:
     def radial_brush(self, stops, **_where):
         return self._brush(*(color for _at, color in stops))
 
-    def closed_curve(self, points, hole=None, keep=False):
+    def closed_curve(self, points, hole=None, keep=False, sharp=False):
         shape = (*points, None, *hole) if hole else tuple(points)
         if keep:
             self.kept.append(shape)
@@ -537,6 +537,11 @@ class LookTest(unittest.TestCase):
         self.assertEqual(self.draw(
             "off", fill_enabled=False, border_enabled=False).named("round"), [])
 
+    def test_still_corners_follow_the_setting(self):
+        for corner, radius in ((None, 0), ("square", 0), ("round", 24)):
+            fill, _line = self.draw("off", corner_shape=corner or "square").named("round")
+            self.assertEqual(fill[5], radius, corner)
+
     def test_bent_frame_is_drawn_as_it_is(self):
         """L 字の枠は、へこんだ所を塗らない。"""
         edges = ((40, 40, 24, 9), (120, 40, 24, 9), (120, 100, 9, 9),
@@ -630,6 +635,30 @@ class FoamLookTest(unittest.TestCase):
             self.assertTrue(all(
                 math.dist(point, (x, y)) < max(sizes) for point in light[1]))
 
+    def test_touched_bubble_leaves_only_drops_and_comes_back(self):
+        scene = self.scene(name_enabled=False)
+        surface = self.draw(scene)
+        bubble, = self.groups[0]["bubbles"].bubbles
+        self.assertFalse(scene.poke(5, 5))
+        self.assertTrue(scene.poke(bubble.x, bubble.y))
+        # 穴の広がる途中は、膜と縁の残りが見える。
+        popping = self.draw(scene, 0.05, surface)
+        self.assertEqual(len(popping.named("shape")), 2)
+        sprayed = self.draw(scene, 0.25, surface)
+        self.assertEqual(sprayed.named("shape"), [])
+        self.assertGreater(len(sprayed.named("spot")), 10)
+        self.assertEqual(self.draw(scene, 0.7, surface).named("spot"), [])
+        self.assertEqual(len(self.draw(scene, 1.5, surface).named("shape")), 5)
+
+    def test_touch_does_nothing_when_turned_off_or_invisible(self):
+        for config in ({"click_effect": False},
+                       {"fill_enabled": False, "border_enabled": False}):
+            with self.subTest(config=config):
+                scene = self.scene(**config)
+                self.draw(scene)
+                bubble, = self.groups[0]["bubbles"].bubbles
+                self.assertFalse(scene.poke(bubble.x, bubble.y))
+
     def test_film_is_clear_in_the_middle(self):
         """中を見通せて、膜を斜めに見る縁ほど色が濃い。"""
         alphas = [color[3] for color in
@@ -660,11 +689,8 @@ class FoamLookTest(unittest.TestCase):
             count = sum(len(body.shape.shapes) for sim in scene.sims.values()
                         for body in sim.bodies)
             self.assertTrue(least <= count <= most)
-            # 光は、隣にふさがれて置けない泡もある。膜と縁と虹の帯は必ず描く。
+            # 光は、置けない泡もある。膜と縁と虹の帯は必ず描く。
             self.assertTrue(3 * count <= len(surface.named("shape")) <= 5 * count)
-        surface = self.draw(self.scene(*icons, bubble_shape="frame"))
-        self.assertEqual(len(surface.named("spot")), 1)
-        self.assertTrue(surface.named("line"))
 
     def test_bubbles_grow_and_their_shapes_are_let_go(self):
         scene, surface = self.scene(), FakeSurface()

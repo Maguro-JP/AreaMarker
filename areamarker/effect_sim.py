@@ -25,6 +25,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, replace
 
 from .bubble_sim import Foam
+from .burst import AWAY, Burst
 from .frames import (
     BOTTOM, LEFT, RIGHT, TOP, arc, box_corners, edge_side, spaced,
 )
@@ -43,16 +44,6 @@ USUAL_PAD = 24.0
 # 余白の無い角の丸み（拡大率 1 のときの画素）。角の欠けは対角の向きで
 # この約 3 分の 1 になり、縁ぎりぎりに置いたアイコンも数画素の差で収まる。
 EDGE_RADIUS = 14.0
-
-# 泡の枠の角では、アイコンの空いている隅の分だけ、丸みを大きくする。上の角は
-# 絵の左右の空きと、名前が始まるまでの高さ。下の角は、名前の下の段の、端の空き。
-# 余白が _NAMED_PAD より高い辺には、エリアの名前が入るので、大きくしない。
-_BLANKS = {TOP: (12.0, 36.0), BOTTOM: (8.0, 9.0)}
-_NAMED_PAD = 11.0
-# アイコンの矩形の縁にある、絵も文字も無い幅。
-_SLACK = 2.5
-# 泡の枠の、へこんだ角の丸み。
-_DENT_RADIUS = 24.0
 
 #: 縦（横長でないときは横）がこの画素数の画面を、細かさ 1 とする。
 USUAL_HEIGHT = 1080
@@ -82,6 +73,17 @@ _DRIFT = ((0.45, 0.55), (1.0, 0.80), (0.70, -0.95), (0.40, 1.25))
 _SPRINGS = ((8.0, 0.55, 0.40, 2.1), (9.0, 1.00, 1.00, 4.2),
             (13.0, 0.50, 0.60, 6.1), (17.0, 0.25, 0.30, 7.7))
 _DAMPING = 0.10
+#: ゼリーの硬さの範囲と、ふつうの硬さ。
+FIRMNESS, USUAL_FIRMNESS = (0, 100), 50
+# いちばん硬いゼリーの、ふつうの硬さに比べた、揺れの速さ・大きさ・収まり
+# やすさの倍率。いちばん柔らかいゼリーでは、逆数にする。
+_FIRM_PACE, _FIRM_HEIGHT, _FIRM_DAMPING = 1.7, 0.45, 1.8
+#: 触れられたゼリーの揺れの、置き直したときに比べた大きさ。
+_POKED = 1.7
+# 波の高さの合計の上限。輪郭が外へ出てよい幅に対する割合。
+_MOST_WAVES = 1.5
+#: 割れた泡が、元の大きさまで膨らむ秒数（枠の形の泡）。
+_REGROWING = 0.6
 
 # 光の筋と点が、輪郭からどこまで内側に届くか。小さなエリアでは縮む。
 LIGHT_DEPTH = 17.0
@@ -197,25 +199,11 @@ class AreaShape:
                 # へこんだ角の丸みは枠の外へ出るので、外の空きで決める。
                 dents.add(index)
                 spare = (min(rooms[index - 1], rooms[index]),) * 2
-            across, down = (max(0.0, room * CORNER_ROOM / USUAL_PAD - self.inward)
-                            for room in spare)
-            kept, least = [(across, down)], EDGE_RADIUS
-            before, after = self._sides[index - 1], self._sides[index]
-            if not jelly and index in dents:
-                least = _DENT_RADIUS
-            elif not jelly:
-                # 横の辺の余白が先に来るようにそろえる。
-                level = before if before in _BLANKS else after
-                pad = pads[index - 1 if before == level else index]
-                near, side = (across, down) if before == level else (down, across)
-                if pad < _NAMED_PAD * scale:
-                    wide, tall = _BLANKS[level]
-                    near, side = near + _SLACK * scale, side + _SLACK * scale
-                    kept = [(near, side + wide * scale), (near + tall * scale, side)]
-            radii.append(min(_roundest(
-                *point, least * scale,
+            radii.append(_roundest(
+                *(max(0.0, room * CORNER_ROOM / USUAL_PAD - self.inward)
+                  for room in spare), EDGE_RADIUS * scale,
                 min(0.45 * short, 0.48 * lengths[index - 1],
-                    0.48 * lengths[index])) for point in kept))
+                    0.48 * lengths[index])))
         #: これより深く内側へ寄せると、張り出した角がとがる。
         self.deepest = 0.8 * min(radius for index, radius in enumerate(radii)
                                  if index not in dents)
@@ -390,6 +378,15 @@ def _same_place(one, other) -> bool:
         math.dist(a[:2], b[:2]) < 0.5 for a, b in zip(first, second))
 
 
+def _holds(outline, x, y) -> bool:
+    """点の並びで囲んだ形の中に、(x, y) があるか。"""
+    inside = False
+    for (x0, y0), (x1, y1) in zip(outline, (*outline[1:], outline[0])):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
+
+
 class Body:
     """エリア 1 つの、今の揺れ。"""
 
@@ -397,6 +394,8 @@ class Body:
         self.phases = tuple(rng.uniform(0, _TAU) for _ in range(5))
         self.modes = [0.0] * (2 * len(_WAVES))      # 波の高さ（cos, sin の順）
         self.speeds = [0.0] * (2 * len(_WAVES))
+        self.back = -math.inf    # 割れた枠の形の泡が、膨らみ始める時刻
+        self.size = 1.0          # 膨らむ途中の大きさの割合
         self.place(panel, mode, time, before)
 
     def place(self, panel, mode, time=None, before=()) -> None:
@@ -409,15 +408,18 @@ class Body:
 class EffectSim:
     """全てのエリアの揺れを、実際の経過時間で進める。
 
-    seed を渡すと毎回同じ動きになる（試験用）。
+    seed を渡すと毎回同じ動きになる（試験用）。firmness はゼリーの硬さで、
+    FIRMNESS の範囲の数。途中で変えてもよい。
     """
 
-    def __init__(self, mode, seed=None):
+    def __init__(self, mode, seed=None, firmness=USUAL_FIRMNESS):
         if mode not in MODES:
             raise ValueError(f"知らない演出です: {mode!r}")
         self.mode = mode
         self.time = 0.0
+        self.firmness = firmness
         self.bodies: list[Body] = []
+        self.bursts: list[Burst] = []
         self._rng = random.Random(seed)
 
     def update(self, panels) -> None:
@@ -484,17 +486,60 @@ class EffectSim:
 
     def shift(self, dx, dy) -> None:
         """座標の原点が動いたぶん、全てのエリアをずらす。揺れは変えない。"""
+        self.bursts = []
         for body in self.bodies:
             body.place(body.panel.moved(dx, dy), self.mode)
 
-    def _push(self, body, moved) -> None:
-        """ゼリーを「ぷるん」と揺らす。moved は動いた向き。"""
+    def _firm(self, most) -> float:
+        """硬さから決まる倍率。most は、いちばん硬いときの値。"""
+        low, high = FIRMNESS
+        return most ** ((self.firmness - USUAL_FIRMNESS) * 2 / (high - low))
+
+    def poke(self, x, y) -> bool:
+        """(x, y) に触れる。泡は割れ、ゼリーは揺れる。何も無ければ False。
+
+        重なっている所では、手前の物に触れる。
+        """
+        for body in reversed(self.bodies):
+            panel = body.panel
+            if isinstance(body.shape, Foam):
+                left, top, right, bottom = panel.bounds
+                if not (left <= x < right and top <= y < bottom):
+                    continue
+                for shape in reversed(body.shape.shapes):
+                    now = shape.now(self.time)
+                    if now is not None and math.dist(
+                            (x, y), (now.x, now.y)) < now.radius:
+                        self._burst(panel, now.outline(self.time), (x, y))
+                        shape.pop(self.time)
+                        return True
+            elif body.size > 0:
+                outline = self.outline(body)
+                if not _holds(outline, x, y):
+                    continue
+                if self.mode == "jelly":
+                    middle = body.shape.center
+                    self._push(body, (middle[0] - x, middle[1] - y), _POKED)
+                else:
+                    self._burst(panel, outline, (x, y))
+                    body.back, body.size = self.time + AWAY, 0.0
+                return True
+        return False
+
+    def _burst(self, panel, outline, spot) -> None:
+        self.bursts.append(Burst(outline, spot, panel.color, panel.bounds,
+                                 panel.scale, self.time, self._rng))
+
+    def _push(self, body, moved, power=1.0) -> None:
+        """ゼリーを「ぷるん」と揺らす。moved は動いた向き、power は強さ。"""
         if self.mode != "jelly":
             return
         rng = self._rng
         distance = math.hypot(*moved)
+        kick = body.shape.kick * power * self._firm(_FIRM_HEIGHT) \
+            * self._firm(_FIRM_PACE)
         for index, (omega, share, _idle, _rate) in enumerate(_SPRINGS):
-            speed = body.shape.kick * share * omega
+            speed = kick * share * omega
             if index == 0:
                 # 動いた向きへ行き過ぎて戻る。動いていなければ揺らさない。
                 turn = (-moved[1] / distance, moved[0] / distance) \
@@ -513,14 +558,23 @@ class EffectSim:
             return
         dt = min(float(dt), MAX_STEP)
         self.time += dt
+        self.bursts = [
+            burst for burst in self.bursts if not burst.over(self.time)]
         if self.mode == "jelly":
             self._ring(dt)
+            return
+        for body in self.bodies:
+            if body.size < 1:
+                part = (self.time - body.back) / _REGROWING
+                body.size = 1 - (1 - min(1.0, max(0.0, part))) ** 3
 
     def _ring(self, dt) -> None:
         """ばねの揺れを進める。式の解を使うので、刻み方で結果が変わらない。"""
+        damping = _DAMPING * self._firm(_FIRM_DAMPING)
         for index, (omega, *_rest) in enumerate(_SPRINGS):
-            fade = _DAMPING * omega
-            swing = omega * math.sqrt(1 - _DAMPING ** 2)
+            omega *= self._firm(_FIRM_PACE)
+            fade = damping * omega
+            swing = omega * math.sqrt(1 - damping ** 2)
             left = math.exp(-fade * dt)
             cos, sin = left * math.cos(swing * dt), left * math.sin(swing * dt)
             for body in self.bodies:
@@ -544,12 +598,20 @@ class EffectSim:
                             idle * share * math.sin(angle))
             return breath, heights
         heights = list(body.modes)
+        idle *= self._firm(_FIRM_HEIGHT)
         for index, (_omega, _share, share, rate) in enumerate(_SPRINGS):
             phase = phases[index]
             # 強まったり弱まったりさせ、同じ揺れの繰り返しに見せない。
             size = idle * share * (0.7 + 0.3 * math.sin(0.47 * time + 3 * phase))
             heights[2 * index] += size * math.sin(rate * time + phase)
             heights[2 * index + 1] += size * math.sin(0.83 * rate * time + 2 * phase)
+        # 大きく揺れるときは、波の全体を同じ割合で抑える。点ごとに限りで止める
+        # だけでは、山の頂が平らになり、輪郭がごつごつする。
+        total = sum(map(abs, heights))
+        most = _MOST_WAVES * body.shape.outward
+        if total:
+            part = most * math.tanh(total / most) / total
+            heights = [height * part for height in heights]
         return 0.0, heights
 
     def bend(self, body, samples) -> list:
@@ -582,6 +644,11 @@ class EffectSim:
             made.append((
                 min(max(x + mx * push - ux * depth, left + depth), right - depth),
                 min(max(y + my * push - uy * depth, top + depth), bottom - depth)))
+        if body.size < 1:
+            # 割れた泡が、また膨らむ途中。
+            size, (across, down) = body.size, body.shape.center
+            return [(across + (x - across) * size, down + (y - down) * size)
+                    for x, y in made]
         return made
 
     def outline(self, body, inset=0.0) -> list:
