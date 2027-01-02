@@ -220,6 +220,12 @@ def wrap_areas(areas, loose, clear, unit) -> list:
     icons = [(owner, trimmed(box)) for owner, (boxes, *_rest) in enumerate(areas)
              for box in boxes] + [(-1, trimmed(box)) for box in loose]
     bound = [index for index, (*_rest, free) in enumerate(areas) if not free]
+    for index in bound:
+        # ほかのアイコンが割り込んだ並びは、どう縮めても包めない。先に外して、
+        # 隣のエリアを巻き込まないようにする。
+        made[index].lost = any(
+            owner != index and (owner < 0 or not areas[owner][-1])
+            and not made[index].facing(box) for owner, box in icons)
 
     def larger(indexes):
         """枠の形にする方。入っているアイコンの多い方。"""

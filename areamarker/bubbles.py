@@ -256,7 +256,7 @@ def _name_spot(members, parts, divider, busy, usable, pad, unit):
 def _round_spot(members, others, screen, pad, unit):
     """エリア全体の上か下の、名前を置く (範囲, 下か)。置けなければ None。
 
-    others は、ほかのアイコンの矩形。上を選び、そこがふさがっているか、別の
+    others は、ほかのアイコンと、先に決めた名前の矩形。上を選び、そこがふさがっているか、別の
     アイコンの名前に見えるほど近ければ、下にする。
     """
     if members.name_width <= 0:
@@ -265,6 +265,10 @@ def _round_spot(members, others, screen, pad, unit):
     left, top, right, bottom = bounds_of(members.boxes)
     half = min(members.name_width * high * 5 / 6 + 4 * unit,
                right - left + 2 * pad) / 2
+    beside = (left + right) / 2 - half, top, (left + right) / 2 + half, bottom
+    if 2 * half > right - left and any(_overlap(beside, box) for box in others):
+        # 名前が並びより広いと、泡が隣の並びの側へ出て、膜を通せなくなる。
+        half = (right - left) / 2
     middle = min(max((left + right) / 2, screen[0] + half), screen[2] - half)
     for below, y in ((False, top - high), (True, bottom)):
         place = middle - half, y, middle + half, y + high
@@ -277,9 +281,14 @@ def _round_spot(members, others, screen, pad, unit):
 
 def _lay_round(groups, loose, pad, screen, unit) -> list:
     """エリア 1 つを、泡 1 つで包む。引数は lay_bubbles と同じ。"""
-    spots = [_round_spot(members, [*loose, *(
-        box for other in groups if other is not members for box in other.boxes)],
-        screen, pad, unit) for members in groups]
+    spots = []
+    for members in groups:
+        # 上のエリアの下の名前と、下のエリアの上の名前が、同じ隙間に入ると、
+        # どちらの泡も間に膜を通せない。
+        spots.append(_round_spot(members, [
+            *loose, *(spot[0] for spot in spots if spot),
+            *(box for other in groups if other is not members for box in other.boxes)],
+            screen, pad, unit))
     made = []
     for one, spot in zip(wrap_areas([
             (members.boxes, spot and spot[0], hull([

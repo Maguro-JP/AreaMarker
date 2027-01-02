@@ -168,6 +168,22 @@ class LayoutTest(unittest.TestCase):
         for one, two in zip(samples, samples[1:] + samples[:1]):
             self.assertLess(math.acos(min(1, one[2] * two[2] + one[3] * two[3])), 0.5)
 
+    def test_plain_rows_stay_round_next_to_other_areas(self):
+        """四角い並びは、隣に何があっても枠の形にしない。"""
+        for rows in (("ab", "c", "c", "c", "c", "b"), ("aa", "bb", "cc"),
+                     ("aacc", "aacc", "abbb"), ("aa", "ba", "bcc", "bcc"),
+                     ("a", "b", "c", "b", "a")):
+            letters = sorted(set("".join(rows)))
+            for name in (0, 2, 4):
+                with self.subTest(rows=rows, name=name):
+                    for letter, cluster in zip(letters, lay(*rows, name=name)):
+                        boxes = desk(rows)[letter]
+                        x0, y0 = (min(box[at] for box in boxes) for at in (0, 1))
+                        x1, y1 = (max(box[at] for box in boxes) for at in (2, 3))
+                        mixed = any(overlap((x0, y0, x1, y1), box) for other in letters
+                                    if other != letter for box in desk(rows)[other])
+                        self.assertEqual(len(cluster.bubbles), 0 if mixed else 1)
+
     def test_area_around_others_falls_back_to_its_frame(self):
         """ほかのアイコンが並びの中に入り込んでいたら、枠の形で描く。"""
         (cluster,) = lay("aaa", "axa", "aaa", name=2)
