@@ -45,7 +45,7 @@ _NOTCH = 0.6
 _SLIT = 0.15
 
 DEFAULT_GROUPING = {
-    "unit": "near",
+    "unit": "kind",
     "horizontal": True,
     "vertical": True,
     "diagonal": False,

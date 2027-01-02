@@ -84,7 +84,7 @@ class AreasFromPositionsTest(unittest.TestCase):
         groups = areas_from_positions([
             PositionedItem("folder-a", "folder", 100, 100),
             PositionedItem("a.lnk", "app", 180, 100),
-        ])
+        ], rule={"unit": "near"})
         self.assertEqual(groups[0]["kind"], "app")
 
     def test_groups_sorted_by_position(self):
@@ -107,7 +107,8 @@ class AreasFromPositionsTest(unittest.TestCase):
         item_a = Item(name="a.lnk", kind="app", path="/x/a.lnk")
         item_b = Item(name="b.txt", kind="document", path="/x/b.txt")
         groups = areas_from_positions([(item_a, 100, 100),
-                                       (item_b, 176, 100)])
+                                       (item_b, 176, 100)],
+                                      rule={"unit": "near"})
         self.assertEqual(len(groups), 1)
         self.assertEqual(sorted(groups[0]["items"]), ["a.lnk", "b.txt"])
 

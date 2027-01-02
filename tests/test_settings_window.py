@@ -962,6 +962,7 @@ class PagesTest(WindowTestCase):
                         window.preview._desk._colored(window.sample_cfg)}
 
             page = window.pages["group"]
+            page.v["unit"].set("near")
             self.assertIn("ab", frames())
             page.v["diagonal"].set(True)
             self.assertIn("abcd", frames())
