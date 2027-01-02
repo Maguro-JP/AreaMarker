@@ -149,11 +149,25 @@ class _Round:
             or any(_inside(self.points, x, y) for x, y in other.line(margin))
 
     def facing(self, box) -> list:
-        """box に向いた辺。box が並びの中に入り込んでいれば空。"""
+        """box に向いた辺を、間の広い順に。box が並びの中に入り込んでいれば空。"""
         x0, y0, x1, y1 = self.box
         apart = (y0 - box[3], box[0] - x1, box[1] - y1, x0 - box[2])
-        return [side for side, far in enumerate(apart)
-                if far > -2 * _TIGHT * self.unit]
+        return sorted((side for side, far in enumerate(apart)
+                       if far > -2 * _TIGHT * self.unit),
+                      key=lambda side: -apart[side])
+
+    def _movable(self, side) -> bool:
+        return self.swells[side] > self.unit \
+            or self.out[side] > -_TIGHT * self.unit
+
+    def yielding(self, boxes) -> set:
+        """boxes をよけるために引く辺。
+
+        斜めの隣には 2 つの辺が向くが、間の広い方だけを引けば離れられる。
+        両方を引くと、何にも触れていない辺まで平らになる。
+        """
+        return {next((side for side in sides if self._movable(side)), sides[0])
+                for sides in map(self.facing, boxes) if sides}
 
     def shrink(self, sides) -> bool:
         """辺 sides の膨らみを少し減らす。減らせたか。"""
@@ -255,11 +269,11 @@ def wrap_areas(areas, loose, clear, unit) -> list:
             break
         moved = False
         for index, boxes in pushed.items():
-            one, sides = made[index], [made[index].facing(box) for box in boxes]
+            one = made[index]
             if one.lost:
                 moved = True
-            elif all(sides) or one.is_circle:
-                moved |= one.shrink({side for some in sides for side in some})
+            elif one.is_circle or all(map(one.facing, boxes)):
+                moved |= one.shrink(one.yielding(boxes))
             else:
                 moved = one.lost = True
         if pushed and not moved:
